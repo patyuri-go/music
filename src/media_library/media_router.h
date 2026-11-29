@@ -90,13 +90,16 @@ public:
                                                const CallContext &ctx) = 0;
   virtual Result<Sourced<Lyrics>> resolve_lyrics(const TrackRef &ref,
                                                  const CallContext &ctx) = 0;
-  virtual Result<Sourced<PlaybackSource>>
-  resolve_stream(const TrackRef &ref, const CallContext &ctx) = 0;
+  // metadata-only 时 stream 为空；OpenStream 时返回已探测的流。
+  virtual Result<Sourced<ResolvedStream>>
+  resolve_stream(const TrackRef &ref, StreamIntent intent,
+                 const CallContext &ctx) = 0;
   virtual Result<Sourced<ArtworkRef>> resolve_artwork(const SourceRef &owner,
                                                       const CallContext &ctx) = 0;
   // 封面的“描述 + 字节位置”：与 resolve_stream 对称，失败可按优先级回退。
-  virtual Result<Sourced<PlaybackSource>>
-  resolve_artwork_source(const SourceRef &owner, const CallContext &ctx) = 0;
+  virtual Result<Sourced<ResolvedStream>>
+  resolve_artwork_source(const SourceRef &owner, StreamIntent intent,
+                         const CallContext &ctx) = 0;
   // 信息（描述）也属 metadata 方面：顺序与 resolve_track 同一套。
   virtual Result<Sourced<AlbumInfo>> resolve_album_info(const AlbumRef &ref,
                                                         const CallContext &ctx) = 0;
@@ -142,12 +145,13 @@ public:
                                        const CallContext &ctx) override;
   Result<Sourced<Lyrics>> resolve_lyrics(const TrackRef &ref,
                                          const CallContext &ctx) override;
-  Result<Sourced<PlaybackSource>>
-  resolve_stream(const TrackRef &ref, const CallContext &ctx) override;
+  Result<Sourced<ResolvedStream>>
+  resolve_stream(const TrackRef &ref, StreamIntent intent,
+                 const CallContext &ctx) override;
   Result<Sourced<ArtworkRef>> resolve_artwork(const SourceRef &owner,
                                               const CallContext &ctx) override;
-  Result<Sourced<PlaybackSource>>
-  resolve_artwork_source(const SourceRef &owner,
+  Result<Sourced<ResolvedStream>>
+  resolve_artwork_source(const SourceRef &owner, StreamIntent intent,
                          const CallContext &ctx) override;
   Result<Sourced<AlbumInfo>> resolve_album_info(const AlbumRef &ref,
                                                 const CallContext &ctx) override;

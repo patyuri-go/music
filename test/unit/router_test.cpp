@@ -13,6 +13,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -22,9 +24,7 @@
 
 namespace {
 
-using media_library::AccessMode;
 using media_library::ArtworkBytes;
-using media_library::ArtworkLocation;
 using media_library::ArtworkProvider;
 using media_library::ArtworkRef;
 using media_library::Aspect;
@@ -49,31 +49,55 @@ using media_library::LinkedRef;
 using media_library::make_library_registry;
 using media_library::make_memory_aggregate_priority;
 using media_library::make_router;
-using media_library::PlaybackKind;
-using media_library::PlaybackSource;
 using media_library::Result;
 using media_library::Router;
 using media_library::SourceRef;
+using media_library::ByteStream;
+using media_library::ResolvedStream;
 using media_library::Status;
+using media_library::StreamInfo;
+using media_library::StreamIntent;
 using media_library::StreamResolver;
 using media_library::TrackRef;
 
 // ---- 假实现 ---------------------------------------------------------------
 
+// 只用于验证“OpenStream 的库必须自己 prepare()”这条契约。
+class FakeByteStream final : public ByteStream {
+public:
+  StreamInfo info() const override {
+    return StreamInfo{"audio/wav", 1234, true};
+  }
+  Status prepare() override {
+    ++prepare_calls;
+    return Status::success();
+  }
+  Result<std::vector<std::byte>> read(std::size_t) override {
+    return Result<std::vector<std::byte>>::success({});
+  }
+  Status seek(std::int64_t) override { return Status::success(); }
+
+  int prepare_calls = 0;
+};
+
 // 结果由 std::function 决定，测试里逐例替换；同时记录调用过的 library_id。
 class FakeStreamResolver final : public StreamResolver {
 public:
-  std::function<Result<PlaybackSource>(const TrackRef &)> handler;
+  std::function<Result<ResolvedStream>(const TrackRef &, StreamIntent)>
+      stream_handler;
   std::vector<std::string> calls;
+  std::vector<StreamIntent> intents;
 
-  Result<PlaybackSource> resolve_playback(const TrackRef &ref,
-                                          const CallContext &) override {
+  Result<ResolvedStream>
+  resolve_playback(const TrackRef &ref, StreamIntent intent,
+                   const CallContext &) override {
     calls.push_back(ref.library_id);
-    if (!handler) {
-      return Result<PlaybackSource>::failure(
-          Error::make(ErrorCode::NotFound, "no handler"));
+    intents.push_back(intent);
+    if (!stream_handler) {
+      return Result<ResolvedStream>::failure(
+          Error::make(ErrorCode::Unsupported, "no stream handler"));
     }
-    return handler(ref);
+    return stream_handler(ref, intent);
   }
 };
 
@@ -95,17 +119,21 @@ public:
 
 class FakeArtworkBytes final : public ArtworkBytes {
 public:
-  std::function<Result<ArtworkLocation>(const ArtworkRef &)> handler;
+  std::function<Result<ResolvedStream>(const ArtworkRef &, StreamIntent)>
+      handler;
   std::vector<std::string> calls;
+  std::vector<StreamIntent> intents;
 
-  Result<ArtworkLocation> artwork_location(const ArtworkRef &ref,
-                                           const CallContext &) override {
+  Result<ResolvedStream>
+  artwork_location(const ArtworkRef &ref, StreamIntent intent,
+                   const CallContext &) override {
     calls.push_back(ref.owner.library_id);
+    intents.push_back(intent);
     if (!handler) {
-      return Result<ArtworkLocation>::failure(
+      return Result<ResolvedStream>::failure(
           Error::make(ErrorCode::NotFound, "no artwork bytes handler"));
     }
-    return handler(ref);
+    return handler(ref, intent);
   }
 };
 
@@ -231,18 +259,29 @@ TrackRef trackRef(const std::string &library_id, const std::string &entity_id) {
   return SourceRef{library_id, EntityType::Track, entity_id};
 }
 
-Result<PlaybackSource> playable(const TrackRef &ref) {
-  PlaybackSource source;
-  source.owner = ref;
-  source.kind = PlaybackKind::RemoteStream;
-  source.mime_type = "audio/wav";
-  source.access_mode = AccessMode::Proxy;
-  source.internal_locator = "test://" + ref.library_id;
-  return Result<PlaybackSource>::success(std::move(source));
+
+
+// OpenStream 的库必须自己探测；这里用一个假流记录 prepare() 次数。
+Result<ResolvedStream> streamFor(const TrackRef &ref, StreamIntent intent,
+                                 int *prepare_calls = nullptr) {
+  ResolvedStream out;
+  out.metadata.owner = ref;
+  out.metadata.mime_type = "audio/wav";
+  out.metadata.content_length = 1234;
+  out.metadata.range_supported = true;
+  if (intent == StreamIntent::OpenStream) {
+    auto stream = std::make_unique<FakeByteStream>();
+    EXPECT_TRUE(stream->prepare().ok());
+    if (prepare_calls != nullptr) {
+      *prepare_calls = stream->prepare_calls;
+    }
+    out.stream = std::move(stream);
+  }
+  return Result<ResolvedStream>::success(std::move(out));
 }
 
-Result<PlaybackSource> failWith(ErrorCode code) {
-  return Result<PlaybackSource>::failure(Error::make(code, "test failure"));
+Result<ResolvedStream> streamFailWith(ErrorCode code) {
+  return Result<ResolvedStream>::failure(Error::make(code, "stream test failure"));
 }
 
 std::shared_ptr<FakeLibrary> addLibrary(
@@ -334,7 +373,8 @@ TEST(RouterTest, StreamAspectRejectsAlbumReferences) {
   env.build();
 
   const auto result = env.router->resolve_playback(
-      SourceRef{"local-main", EntityType::Album, "2"}, CallContext{});
+      SourceRef{"local-main", EntityType::Album, "2"},
+      StreamIntent::OpenStream, CallContext{});
   ASSERT_FALSE(result.ok());
   EXPECT_EQ(result.error().code, ErrorCode::Unsupported);
 }
@@ -343,7 +383,10 @@ TEST(RouterTest, StreamAspectRejectsAlbumReferences) {
 TEST(RouterTest, DisabledAndUnsupportedLibrariesAreFiltered) {
   Env env;
   const auto local = addLibrary(env.registry, "local-main");
-  local->resolver().handler = playable;
+  local->resolver().stream_handler =
+      [](const TrackRef &ref, StreamIntent intent) {
+        return streamFor(ref, intent);
+      };
   addLibrary(env.registry, "netease-main", /*enabled=*/false);
   addLibrary(env.registry, "other-main", /*enabled=*/true, {CapabilityId::CatalogRead});
   env.links->members = {trackRef("local-main", "10"),
@@ -353,7 +396,8 @@ TEST(RouterTest, DisabledAndUnsupportedLibrariesAreFiltered) {
   env.build();
 
   const auto result =
-      env.router->resolve_playback(trackRef("local-main", "10"), CallContext{});
+      env.router->resolve_playback(trackRef("local-main", "10"),
+                                   StreamIntent::OpenStream, CallContext{});
   ASSERT_TRUE(result.ok());
   EXPECT_EQ(result.value().source.library_id, "local-main");
   // 只有一个可用候选，所以没有发生替换，也没有失败尝试。
@@ -366,17 +410,22 @@ TEST(RouterTest, ProviderUnavailableFallsBackToNextCandidate) {
   Env env;
   const auto local = addLibrary(env.registry, "local-main");
   const auto remote = addLibrary(env.registry, "netease-main");
-  local->resolver().handler = [](const TrackRef &) {
-    return failWith(ErrorCode::ProviderUnavailable);
-  };
-  remote->resolver().handler = playable;
+  local->resolver().stream_handler =
+      [](const TrackRef &, StreamIntent) {
+        return streamFailWith(ErrorCode::ProviderUnavailable);
+      };
+  remote->resolver().stream_handler =
+      [](const TrackRef &ref, StreamIntent intent) {
+        return streamFor(ref, intent);
+      };
   env.links->members = {trackRef("local-main", "10"),
                         trackRef("netease-main", "n-10")};
   env.links->order = {"local-main", "netease-main"};
   env.build();
 
   const auto result =
-      env.router->resolve_playback(trackRef("local-main", "10"), CallContext{});
+      env.router->resolve_playback(trackRef("local-main", "10"),
+                                   StreamIntent::OpenStream, CallContext{});
   ASSERT_TRUE(result.ok());
   EXPECT_EQ(result.value().source.library_id, "netease-main");
   EXPECT_TRUE(result.value().substituted);
@@ -395,17 +444,22 @@ TEST(RouterTest, PermissionDeniedDoesNotFallBack) {
   Env env;
   const auto local = addLibrary(env.registry, "local-main");
   const auto remote = addLibrary(env.registry, "netease-main");
-  local->resolver().handler = [](const TrackRef &) {
-    return failWith(ErrorCode::PermissionDenied);
-  };
-  remote->resolver().handler = playable;
+  local->resolver().stream_handler =
+      [](const TrackRef &, StreamIntent) {
+        return streamFailWith(ErrorCode::PermissionDenied);
+      };
+  remote->resolver().stream_handler =
+      [](const TrackRef &ref, StreamIntent intent) {
+        return streamFor(ref, intent);
+      };
   env.links->members = {trackRef("local-main", "10"),
                         trackRef("netease-main", "n-10")};
   env.links->order = {"local-main", "netease-main"};
   env.build();
 
   const auto result =
-      env.router->resolve_playback(trackRef("local-main", "10"), CallContext{});
+      env.router->resolve_playback(trackRef("local-main", "10"),
+                                   StreamIntent::OpenStream, CallContext{});
   ASSERT_FALSE(result.ok());
   EXPECT_EQ(result.error().code, ErrorCode::PermissionDenied);
   EXPECT_EQ(remote->resolver().calls.size(), 0u);
@@ -416,17 +470,22 @@ TEST(RouterTest, NotFoundFallsBackToNextCandidate) {
   Env env;
   const auto local = addLibrary(env.registry, "local-main");
   const auto remote = addLibrary(env.registry, "netease-main");
-  local->resolver().handler = [](const TrackRef &) {
-    return failWith(ErrorCode::NotFound);
-  };
-  remote->resolver().handler = playable;
+  local->resolver().stream_handler =
+      [](const TrackRef &, StreamIntent) {
+        return streamFailWith(ErrorCode::NotFound);
+      };
+  remote->resolver().stream_handler =
+      [](const TrackRef &ref, StreamIntent intent) {
+        return streamFor(ref, intent);
+      };
   env.links->members = {trackRef("local-main", "10"),
                         trackRef("netease-main", "n-10")};
   env.links->order = {"local-main", "netease-main"};
   env.build();
 
   const auto result =
-      env.router->resolve_playback(trackRef("local-main", "10"), CallContext{});
+      env.router->resolve_playback(trackRef("local-main", "10"),
+                                   StreamIntent::OpenStream, CallContext{});
   ASSERT_TRUE(result.ok());
   EXPECT_EQ(result.value().source.library_id, "netease-main");
   EXPECT_TRUE(result.value().substituted);
@@ -443,7 +502,8 @@ TEST(RouterTest, EmptyCandidatesReportUnsupportedWithContext) {
   env.build();
 
   const auto result =
-      env.router->resolve_playback(trackRef("local-main", "10"), CallContext{});
+      env.router->resolve_playback(trackRef("local-main", "10"),
+                                   StreamIntent::OpenStream, CallContext{});
   ASSERT_FALSE(result.ok());
   EXPECT_EQ(result.error().code, ErrorCode::Unsupported);
   EXPECT_EQ(result.error().library_id, "local-main");
@@ -479,20 +539,25 @@ TEST(RouterTest, CandidatesAreCappedAtThree) {
   std::vector<std::shared_ptr<FakeLibrary>> libraries;
   for (const std::string &id : {"lib-a", "lib-b", "lib-c", "lib-d"}) {
     auto library = addLibrary(env.registry, id);
-    library->resolver().handler = [](const TrackRef &) {
-      return failWith(ErrorCode::ProviderUnavailable);
-    };
+    library->resolver().stream_handler =
+        [](const TrackRef &, StreamIntent) {
+          return streamFailWith(ErrorCode::ProviderUnavailable);
+        };
     libraries.push_back(std::move(library));
   }
   // 第 4 个库本来能出流；候选被截断，所以它不该被调用。
-  libraries[3]->resolver().handler = playable;
+  libraries[3]->resolver().stream_handler =
+      [](const TrackRef &ref, StreamIntent intent) {
+        return streamFor(ref, intent);
+      };
   env.links->members = {trackRef("lib-a", "1"), trackRef("lib-b", "2"),
                         trackRef("lib-c", "3"), trackRef("lib-d", "4")};
   env.links->order = {"lib-a", "lib-b", "lib-c", "lib-d"};
   env.build();
 
   const auto result =
-      env.router->resolve_playback(trackRef("lib-a", "1"), CallContext{});
+      env.router->resolve_playback(trackRef("lib-a", "1"),
+                                   StreamIntent::OpenStream, CallContext{});
   ASSERT_FALSE(result.ok());
   EXPECT_EQ(result.error().code, ErrorCode::ProviderUnavailable);
   for (std::size_t i = 0; i < 3; ++i) {
@@ -501,7 +566,83 @@ TEST(RouterTest, CandidatesAreCappedAtThree) {
   EXPECT_EQ(libraries[3]->resolver().calls.size(), 0u);
 }
 
-// ---- 封面：get_artwork + artwork_location 合成 PlaybackSource --------------
+// ---- 新流契约：StreamIntent / ResolvedStream ------------------------------
+
+TEST(RouterTest, StreamMetadataOnlyReturnsNoStream) {
+  Env env;
+  const auto local = addLibrary(env.registry, "local-main");
+  local->resolver().stream_handler = [](const TrackRef &ref, StreamIntent intent) {
+    return streamFor(ref, intent);
+  };
+  env.links->members = {trackRef("local-main", "10")};
+  env.links->order = {"local-main"};
+  env.build();
+
+  const auto result = env.router->resolve_playback(
+      trackRef("local-main", "10"), StreamIntent::MetadataOnly, CallContext{});
+  ASSERT_TRUE(result.ok()) << result.error().message;
+  EXPECT_EQ(result.value().source.library_id, "local-main");
+  EXPECT_EQ(result.value().value.metadata.owner.library_id, "local-main");
+  EXPECT_EQ(result.value().value.metadata.mime_type, "audio/wav");
+  EXPECT_EQ(result.value().value.metadata.content_length, 1234);
+  EXPECT_EQ(result.value().value.stream, nullptr);
+  ASSERT_EQ(local->resolver().intents.size(), 1u);
+  EXPECT_EQ(static_cast<int>(local->resolver().intents[0]),
+            static_cast<int>(StreamIntent::MetadataOnly));
+}
+
+TEST(RouterTest, StreamOpenReturnsPreparedStream) {
+  Env env;
+  const auto local = addLibrary(env.registry, "local-main");
+  int prepare_calls = 0;
+  local->resolver().stream_handler =
+      [&prepare_calls](const TrackRef &ref, StreamIntent intent) {
+        return streamFor(ref, intent, &prepare_calls);
+      };
+  env.links->members = {trackRef("local-main", "10")};
+  env.links->order = {"local-main"};
+  env.build();
+
+  const auto result = env.router->resolve_playback(
+      trackRef("local-main", "10"), StreamIntent::OpenStream, CallContext{});
+  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_NE(result.value().value.stream, nullptr);
+  EXPECT_EQ(prepare_calls, 1);
+  ASSERT_EQ(local->resolver().intents.size(), 1u);
+  EXPECT_EQ(static_cast<int>(local->resolver().intents[0]),
+            static_cast<int>(StreamIntent::OpenStream));
+}
+
+TEST(RouterTest, StreamOpenProbeFailureFallsBackToNextCandidate) {
+  Env env;
+  const auto local = addLibrary(env.registry, "local-main");
+  const auto remote = addLibrary(env.registry, "netease-main");
+  local->resolver().stream_handler = [](const TrackRef &, StreamIntent) {
+    return streamFailWith(ErrorCode::ProviderUnavailable);
+  };
+  remote->resolver().stream_handler = [](const TrackRef &ref, StreamIntent intent) {
+    return streamFor(ref, intent);
+  };
+  env.links->members = {trackRef("local-main", "10"),
+                        trackRef("netease-main", "n-10")};
+  env.links->order = {"local-main", "netease-main"};
+  env.build();
+
+  const auto result = env.router->resolve_playback(
+      trackRef("local-main", "10"), StreamIntent::OpenStream, CallContext{});
+  ASSERT_TRUE(result.ok()) << result.error().message;
+  EXPECT_EQ(result.value().source.library_id, "netease-main");
+  EXPECT_TRUE(result.value().substituted);
+  ASSERT_EQ(result.value().attempts.size(), 2u);
+  EXPECT_FALSE(result.value().attempts[0].ok);
+  EXPECT_EQ(*result.value().attempts[0].error,
+            ErrorCode::ProviderUnavailable);
+  EXPECT_TRUE(result.value().attempts[1].ok);
+  ASSERT_EQ(local->resolver().intents.size(), 1u);
+  ASSERT_EQ(remote->resolver().intents.size(), 1u);
+}
+
+// ---- 封面：get_artwork + artwork_location 合成 ResolvedStream --------------
 
 Result<ArtworkRef> artworkFor(const SourceRef &owner, std::string cache_tag = {}) {
   ArtworkRef ref;
@@ -510,89 +651,101 @@ Result<ArtworkRef> artworkFor(const SourceRef &owner, std::string cache_tag = {}
   return Result<ArtworkRef>::success(std::move(ref));
 }
 
-Result<ArtworkLocation> locationFor(std::string locator, std::string mime,
-                                    std::optional<std::int64_t> size) {
-  ArtworkLocation location;
-  location.locator = std::move(locator);
-  location.mime_type = std::move(mime);
-  location.size_bytes = size;
-  return Result<ArtworkLocation>::success(std::move(location));
+Result<ResolvedStream> artworkStreamFor(const SourceRef &owner,
+                                        StreamIntent intent,
+                                        std::string mime = "image/jpeg",
+                                        std::int64_t size = -1,
+                                        int *prepare_calls = nullptr) {
+  ResolvedStream out;
+  out.metadata.owner = owner;
+  out.metadata.mime_type = std::move(mime);
+  out.metadata.content_length = size;
+  out.metadata.range_supported = true;
+  if (intent == StreamIntent::OpenStream) {
+    auto stream = std::make_unique<FakeByteStream>();
+    EXPECT_TRUE(stream->prepare().ok());
+    if (prepare_calls != nullptr) {
+      *prepare_calls = stream->prepare_calls;
+    }
+    out.stream = std::move(stream);
+  }
+  return Result<ResolvedStream>::success(std::move(out));
 }
 
-// 12. 封面解析成功：owner、mime、长度、ETag、image_cache 键与打开策略都要
-//     原样带进 PlaybackSource；文件 locator 推断为 LocalFile。
-TEST(RouterTest, ArtworkSourceCarriesLocationFields) {
+Result<ResolvedStream> artworkStreamFailWith(ErrorCode code) {
+  return Result<ResolvedStream>::failure(
+      Error::make(code, "artwork stream test failure"));
+}
+
+// 12. MetadataOnly：只回元数据，不建流、不探测。
+TEST(RouterTest, ArtworkMetadataOnlyReturnsNoStream) {
   Env env;
   const auto local =
       addLibrary(env.registry, "local-main", true, {CapabilityId::ArtworkRead});
   local->artwork_provider().handler = [](const SourceRef &owner) {
     return artworkFor(owner, "etag-local");
   };
-  local->artwork_bytes().handler = [](const ArtworkRef &) {
-    ArtworkLocation location;
-    location.locator = "/tmp/cover.jpg";
-    location.mime_type = "image/jpeg";
-    location.size_bytes = 1234;
-    location.cache_virtual_path = "local/cover.jpg";
-    location.open_timeout_ms = 1500;
-    location.max_redirects = 5;
-    return Result<ArtworkLocation>::success(std::move(location));
+  local->artwork_bytes().handler = [](const ArtworkRef &ref,
+                                      StreamIntent intent) {
+    return artworkStreamFor(ref.owner, intent, "image/jpeg", 1234);
   };
   const SourceRef owner{"local-main", EntityType::Album, "2"};
   env.links->members = {owner};
   env.links->order = {"local-main"};
   env.build();
 
-  const auto result = env.router->resolve_artwork_source(owner, CallContext{});
+  const auto result = env.router->resolve_artwork_source(
+      owner, StreamIntent::MetadataOnly, CallContext{});
   ASSERT_TRUE(result.ok()) << result.error().message;
   EXPECT_EQ(result.value().source.library_id, "local-main");
   EXPECT_FALSE(result.value().substituted);
 
-  const PlaybackSource &source = result.value().value;
-  EXPECT_EQ(source.owner, owner);
-  EXPECT_EQ(source.kind, PlaybackKind::LocalFile);
-  EXPECT_EQ(source.internal_locator, "/tmp/cover.jpg");
-  EXPECT_EQ(source.mime_type, "image/jpeg");
-  ASSERT_TRUE(source.content_length.has_value());
-  EXPECT_EQ(*source.content_length, 1234);
-  EXPECT_EQ(source.cache_tag, "etag-local");
-  ASSERT_TRUE(source.cache_virtual_path.has_value());
-  EXPECT_EQ(*source.cache_virtual_path, "local/cover.jpg");
-  EXPECT_EQ(source.open_timeout_ms, 1500);
-  EXPECT_EQ(source.max_redirects, 5);
+  const ResolvedStream &resolved = result.value().value;
+  EXPECT_EQ(resolved.metadata.owner, owner);
+  EXPECT_EQ(resolved.metadata.mime_type, "image/jpeg");
+  EXPECT_EQ(resolved.metadata.content_length, 1234);
+  EXPECT_TRUE(resolved.metadata.range_supported);
+  EXPECT_EQ(resolved.stream, nullptr);
+  ASSERT_EQ(local->artwork_bytes().intents.size(), 1u);
+  EXPECT_EQ(static_cast<int>(local->artwork_bytes().intents[0]),
+            static_cast<int>(StreamIntent::MetadataOnly));
 }
 
-// 16. 库返回的字节来自 image_cache 产物时用 kind=Cache 表达，
-//     路由层不再关心缓存如何命中。
-TEST(RouterTest, ArtworkSourceFromCacheUsesCacheKind) {
+// 16. OpenStream：库自己建流并探测，路由层只搬流。
+TEST(RouterTest, ArtworkOpenReturnsPreparedStream) {
   Env env;
   const auto local =
       addLibrary(env.registry, "local-main", true, {CapabilityId::ArtworkRead});
   local->artwork_provider().handler = [](const SourceRef &owner) {
     return artworkFor(owner, "etag-cache");
   };
-  local->artwork_bytes().handler = [](const ArtworkRef &) {
-    ArtworkLocation location;
-    location.locator = "/tmp/cache/cover.jpg";
-    location.from_cache = true;
-    return Result<ArtworkLocation>::success(std::move(location));
+  int prepare_calls = 0;
+  local->artwork_bytes().handler = [&prepare_calls](const ArtworkRef &ref,
+                                                    StreamIntent intent) {
+    return artworkStreamFor(ref.owner, intent, "image/png", 4321,
+                            &prepare_calls);
   };
   const SourceRef owner{"local-main", EntityType::Album, "2"};
   env.links->members = {owner};
   env.links->order = {"local-main"};
   env.build();
 
-  const auto result = env.router->resolve_artwork_source(owner, CallContext{});
+  const auto result = env.router->resolve_artwork_source(
+      owner, StreamIntent::OpenStream, CallContext{});
   ASSERT_TRUE(result.ok()) << result.error().message;
-  const PlaybackSource &source = result.value().value;
-  EXPECT_EQ(source.kind, PlaybackKind::Cache);
-  EXPECT_EQ(source.internal_locator, "/tmp/cache/cover.jpg");
   EXPECT_FALSE(result.value().substituted);
+  ASSERT_NE(result.value().value.stream, nullptr);
+  EXPECT_EQ(prepare_calls, 1);
+  EXPECT_EQ(result.value().value.metadata.mime_type, "image/png");
+  EXPECT_EQ(result.value().value.metadata.content_length, 4321);
+  ASSERT_EQ(local->artwork_bytes().intents.size(), 1u);
+  EXPECT_EQ(static_cast<int>(local->artwork_bytes().intents[0]),
+            static_cast<int>(StreamIntent::OpenStream));
 }
 
 // 13. 本地 artwork_location 返回 NotFound（典型：专辑有封面路径但没有
-//     entity id）时换下一个库；远端 http locator 推断为 RemoteStream。
-TEST(RouterTest, ArtworkLocationNotFoundFallsBackToNextCandidate) {
+//     entity id）时换下一个库；远端成功返回自己的 ResolvedStream。
+TEST(RouterTest, ArtworkStreamNotFoundFallsBackToNextCandidate) {
   Env env;
   const auto local =
       addLibrary(env.registry, "local-main", true, {CapabilityId::ArtworkRead});
@@ -601,15 +754,14 @@ TEST(RouterTest, ArtworkLocationNotFoundFallsBackToNextCandidate) {
   local->artwork_provider().handler = [](const SourceRef &owner) {
     return artworkFor(owner);
   };
-  local->artwork_bytes().handler = [](const ArtworkRef &) {
-    return Result<ArtworkLocation>::failure(
-        Error::make(ErrorCode::NotFound, "album has no entity id"));
+  local->artwork_bytes().handler = [](const ArtworkRef &, StreamIntent) {
+    return artworkStreamFailWith(ErrorCode::NotFound);
   };
   remote->artwork_provider().handler = [](const SourceRef &owner) {
     return artworkFor(owner, "etag-remote");
   };
-  remote->artwork_bytes().handler = [](const ArtworkRef &) {
-    return locationFor("https://cdn.example.com/cover.jpg", "image/jpeg", 4321);
+  remote->artwork_bytes().handler = [](const ArtworkRef &ref, StreamIntent intent) {
+    return artworkStreamFor(ref.owner, intent, "image/jpeg", 4321);
   };
   const SourceRef owner{"local-main", EntityType::Album, "2"};
   const SourceRef remote_owner{"netease-main", EntityType::Album, "b-2"};
@@ -617,7 +769,8 @@ TEST(RouterTest, ArtworkLocationNotFoundFallsBackToNextCandidate) {
   env.links->order = {"local-main", "netease-main"};
   env.build();
 
-  const auto result = env.router->resolve_artwork_source(owner, CallContext{});
+  const auto result = env.router->resolve_artwork_source(
+      owner, StreamIntent::OpenStream, CallContext{});
   ASSERT_TRUE(result.ok()) << result.error().message;
   EXPECT_EQ(result.value().source.library_id, "netease-main");
   EXPECT_TRUE(result.value().substituted);
@@ -626,14 +779,11 @@ TEST(RouterTest, ArtworkLocationNotFoundFallsBackToNextCandidate) {
   ASSERT_TRUE(result.value().attempts[0].error.has_value());
   EXPECT_EQ(*result.value().attempts[0].error, ErrorCode::NotFound);
 
-  const PlaybackSource &source = result.value().value;
-  EXPECT_EQ(source.owner, remote_owner);
-  EXPECT_EQ(source.kind, PlaybackKind::RemoteStream);
-  EXPECT_EQ(source.internal_locator, "https://cdn.example.com/cover.jpg");
-  EXPECT_EQ(source.mime_type, "image/jpeg");
-  EXPECT_EQ(source.cache_tag, "etag-remote");
-  EXPECT_EQ(source.open_timeout_ms, 0);
-  EXPECT_EQ(source.max_redirects, 0);
+  const ResolvedStream &resolved = result.value().value;
+  EXPECT_EQ(resolved.metadata.owner, remote_owner);
+  EXPECT_EQ(resolved.metadata.mime_type, "image/jpeg");
+  EXPECT_EQ(resolved.metadata.content_length, 4321);
+  ASSERT_NE(resolved.stream, nullptr);
 }
 
 // 14. get_artwork 返回 ProviderUnavailable 时同样换源。
@@ -650,8 +800,8 @@ TEST(RouterTest, ArtworkProviderUnavailableFallsBackToNextCandidate) {
   remote->artwork_provider().handler = [](const SourceRef &owner) {
     return artworkFor(owner);
   };
-  remote->artwork_bytes().handler = [](const ArtworkRef &) {
-    return locationFor("https://cdn.example.com/cover.jpg", "image/jpeg", 10);
+  remote->artwork_bytes().handler = [](const ArtworkRef &ref, StreamIntent intent) {
+    return artworkStreamFor(ref.owner, intent, "image/jpeg", 10);
   };
   const SourceRef owner{"local-main", EntityType::Album, "2"};
   const SourceRef remote_owner{"netease-main", EntityType::Album, "b-2"};
@@ -659,7 +809,8 @@ TEST(RouterTest, ArtworkProviderUnavailableFallsBackToNextCandidate) {
   env.links->order = {"local-main", "netease-main"};
   env.build();
 
-  const auto result = env.router->resolve_artwork_source(owner, CallContext{});
+  const auto result = env.router->resolve_artwork_source(
+      owner, StreamIntent::OpenStream, CallContext{});
   ASSERT_TRUE(result.ok()) << result.error().message;
   EXPECT_EQ(result.value().source.library_id, "netease-main");
   EXPECT_TRUE(result.value().substituted);
@@ -680,8 +831,8 @@ TEST(RouterTest, MissingArtworkCapabilityFallsBackAsProviderUnavailable) {
   remote->artwork_provider().handler = [](const SourceRef &owner) {
     return artworkFor(owner);
   };
-  remote->artwork_bytes().handler = [](const ArtworkRef &) {
-    return locationFor("https://cdn.example.com/cover.jpg", "image/jpeg", 10);
+  remote->artwork_bytes().handler = [](const ArtworkRef &ref, StreamIntent intent) {
+    return artworkStreamFor(ref.owner, intent, "image/jpeg", 10);
   };
   const SourceRef owner{"local-main", EntityType::Album, "2"};
   const SourceRef remote_owner{"netease-main", EntityType::Album, "b-2"};
@@ -689,7 +840,8 @@ TEST(RouterTest, MissingArtworkCapabilityFallsBackAsProviderUnavailable) {
   env.links->order = {"local-main", "netease-main"};
   env.build();
 
-  const auto result = env.router->resolve_artwork_source(owner, CallContext{});
+  const auto result = env.router->resolve_artwork_source(
+      owner, StreamIntent::OpenStream, CallContext{});
   ASSERT_TRUE(result.ok()) << result.error().message;
   EXPECT_EQ(result.value().source.library_id, "netease-main");
   ASSERT_EQ(result.value().attempts.size(), 2u);

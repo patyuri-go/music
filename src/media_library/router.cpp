@@ -818,18 +818,19 @@ Result<AspectResult<Lyrics>> Router::resolve_lyrics(const TrackRef &ref,
       });
 }
 
-Result<AspectResult<PlaybackSource>>
-Router::resolve_playback(const TrackRef &ref, const CallContext &ctx) {
-  return run_aspect<PlaybackSource>(
+Result<AspectResult<ResolvedStream>>
+Router::resolve_playback(const TrackRef &ref, StreamIntent intent,
+                         const CallContext &ctx) {
+  return run_aspect<ResolvedStream>(
       ref, Aspect::Stream, ctx,
-      [](Library &library, const SourceRef &candidate,
-         const CallContext &call_ctx) -> Result<PlaybackSource> {
+      [intent](Library &library, const SourceRef &candidate,
+               const CallContext &call_ctx) -> Result<ResolvedStream> {
         auto resolver = library.capability<StreamResolver>();
         if (!resolver.has_value()) {
-          return Result<PlaybackSource>::failure(
+          return Result<ResolvedStream>::failure(
               Error::make(ErrorCode::Unsupported, "no stream resolver"));
         }
-        return resolver->get().resolve_playback(candidate, call_ctx);
+        return resolver->get().resolve_playback(candidate, intent, call_ctx);
       });
 }
 
@@ -848,55 +849,35 @@ Result<AspectResult<ArtworkRef>> Router::resolve_artwork(const SourceRef &owner,
       });
 }
 
-Result<AspectResult<PlaybackSource>>
-Router::resolve_artwork_source(const SourceRef &owner, const CallContext &ctx) {
-  return run_aspect<PlaybackSource>(
+Result<AspectResult<ResolvedStream>>
+Router::resolve_artwork_source(const SourceRef &owner, StreamIntent intent,
+                               const CallContext &ctx) {
+  return run_aspect<ResolvedStream>(
       owner, Aspect::Artwork, ctx,
-      [](Library &library, const SourceRef &candidate,
-         const CallContext &call_ctx) -> Result<PlaybackSource> {
+      [intent](Library &library, const SourceRef &candidate,
+               const CallContext &call_ctx) -> Result<ResolvedStream> {
         auto provider = library.capability<ArtworkProvider>();
         if (!provider.has_value()) {
           // 缺能力必须按可回退错误上报：库声明了 ArtworkRead 但没注册
           // provider 属于配置问题，不应让整条链接直接失败。
-          return Result<PlaybackSource>::failure(
+          return Result<ResolvedStream>::failure(
               Error::make(ErrorCode::ProviderUnavailable,
                           "no artwork provider"));
         }
         Result<ArtworkRef> artwork =
             provider->get().get_artwork(candidate, call_ctx);
         if (!artwork.ok()) {
-          return Result<PlaybackSource>::failure(artwork.error());
+          return Result<ResolvedStream>::failure(artwork.error());
         }
 
         auto bytes = library.capability<ArtworkBytes>();
         if (!bytes.has_value()) {
-          return Result<PlaybackSource>::failure(
+          return Result<ResolvedStream>::failure(
               Error::make(ErrorCode::ProviderUnavailable,
                           "no artwork bytes"));
         }
-        Result<ArtworkLocation> located =
-            bytes->get().artwork_location(artwork.value(), call_ctx);
-        if (!located.ok()) {
-          return Result<PlaybackSource>::failure(located.error());
-        }
-
-        const ArtworkLocation &location = located.value();
-        PlaybackSource source;
-        source.owner = candidate;
-        source.internal_locator = location.locator;
-        source.kind = location.from_cache
-                          ? PlaybackKind::Cache
-                          : ((location.locator.rfind("http://", 0) == 0 ||
-                              location.locator.rfind("https://", 0) == 0)
-                                 ? PlaybackKind::RemoteStream
-                                 : PlaybackKind::LocalFile);
-        source.mime_type = location.mime_type;
-        source.content_length = location.size_bytes;
-        source.cache_tag = artwork.value().cache_tag;
-        source.cache_virtual_path = location.cache_virtual_path;
-        source.open_timeout_ms = location.open_timeout_ms;
-        source.max_redirects = location.max_redirects;
-        return Result<PlaybackSource>::success(std::move(source));
+        return bytes->get().artwork_location(artwork.value(), intent,
+                                             call_ctx);
       });
 }
 

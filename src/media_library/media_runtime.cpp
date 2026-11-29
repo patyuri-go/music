@@ -22,7 +22,6 @@ struct Runtime {
   std::shared_ptr<Router> router;
   std::shared_ptr<MediaRouter> media_router;
   std::shared_ptr<PlaylistDirectory> playlist_directory;
-  std::shared_ptr<PlaybackService> playback;
   std::shared_ptr<ArtworkService> artwork;
 };
 
@@ -126,8 +125,6 @@ void initialize_media_runtime_impl(std::vector<LibrarySetup> libraries,
                             next.aggregate_priority);
   next.media_router = make_media_router(next.router);
   next.playlist_directory = make_playlist_directory(next.registry);
-  next.playback =
-      make_playback_service(next.media_router, make_system_clock());
   next.artwork = make_artwork_service(next.media_router, next.registry);
 
   std::lock_guard<std::mutex> lock(mutex());
@@ -162,11 +159,6 @@ std::shared_ptr<LibraryRegistry> library_registry_ptr() noexcept {
 std::shared_ptr<EntityLinkResolver> entity_links_ptr() noexcept {
   std::lock_guard<std::mutex> lock(mutex());
   return state().links;
-}
-
-std::shared_ptr<PlaybackService> playback_service_ptr() noexcept {
-  std::lock_guard<std::mutex> lock(mutex());
-  return state().playback;
 }
 
 std::shared_ptr<ArtworkService> artwork_service_ptr() noexcept {
@@ -204,14 +196,6 @@ EntityLinkResolver &entity_links() {
     throw std::runtime_error("media_runtime 未初始化");
   }
   return *state().links;
-}
-
-PlaybackService &playback_service() {
-  std::lock_guard<std::mutex> lock(mutex());
-  if (state().playback == nullptr) {
-    throw std::runtime_error("media_runtime 未初始化");
-  }
-  return *state().playback;
 }
 
 ArtworkService &artwork_service() {

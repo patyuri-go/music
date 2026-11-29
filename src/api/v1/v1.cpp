@@ -286,42 +286,27 @@ Json::Value lyrics_json(const Lyrics &lyrics) {
 }
 
 // internal_locator 是进程内定位符，绝不写进响应（5.4.4）。
-Json::Value stream_json(const PlaybackSource &source) {
+Json::Value stream_json(const StreamMetadata &metadata) {
   Json::Value out;
-  out["track"] = ref_json(source.owner);
-  switch (source.kind) {
-  case PlaybackKind::LocalFile:
-    out["kind"] = "local_file";
-    break;
-  case PlaybackKind::WebDav:
-    out["kind"] = "webdav";
-    break;
-  case PlaybackKind::RemoteStream:
-    out["kind"] = "remote_stream";
-    break;
-  case PlaybackKind::Cache:
-    out["kind"] = "cache";
-    break;
-  }
-  out["quality"] = source.quality.has_value()
-                       ? Json::Value(*source.quality)
-                       : Json::Value(Json::nullValue);
-  out["bitrate_kbps"] = source.bitrate_kbps.has_value()
-                            ? Json::Value(*source.bitrate_kbps)
+  out["track"] = ref_json(metadata.owner);
+  out["quality"] = metadata.quality.empty()
+                       ? Json::Value(Json::nullValue)
+                       : Json::Value(metadata.quality);
+  out["bitrate_kbps"] = metadata.bitrate_kbps > 0
+                            ? Json::Value(metadata.bitrate_kbps)
                             : Json::Value(Json::nullValue);
-  out["mime_type"] = source.mime_type;
-  out["content_length"] = source.content_length.has_value()
-                              ? Json::Value(*source.content_length)
+  out["mime_type"] = metadata.mime_type;
+  out["content_length"] = metadata.content_length > 0
+                              ? Json::Value(static_cast<Json::Int64>(
+                                    metadata.content_length))
                               : Json::Value(Json::nullValue);
-  out["range_supported"] = source.range_supported;
-  out["expires_at"] = source.expires_at.has_value()
-                          ? Json::Value(*source.expires_at)
-                          : Json::Value(Json::nullValue);
-  out["access_mode"] =
-      source.access_mode == AccessMode::Redirect ? "redirect" : "proxy";
-  out["cacheable"] = source.cacheable;
-  out["restrictions"] = restrictions_json(source.restrictions);
+  out["range_supported"] = metadata.range_supported;
+  out["restrictions"] = restrictions_json(metadata.restrictions);
   return out;
+}
+
+Json::Value resolved_stream_json(const ResolvedStream &resolved) {
+  return stream_json(resolved.metadata);
 }
 
 Json::Value hit_json(const SearchHit &hit) {
@@ -442,30 +427,6 @@ Json::Value routed_page_json(const RoutedPage<T> &page, Fn fn) {
                            : Json::Value(Json::nullValue);
   out["has_more"] = page.has_more;
   out["sources"] = sources_json(page.sources);
-  return out;
-}
-
-// 7.1 会话序列化：这里没有 locator，也没有 internal_locator 的任何形态。
-Json::Value session_json(const PlaybackSession &session) {
-  Json::Value summary;
-  summary["track"] = ref_json(session.stream.value.track);
-  summary["mime_type"] = session.stream.value.mime_type;
-  summary["bitrate_kbps"] = session.stream.value.bitrate_kbps;
-  summary["duration_ms"] = session.stream.value.duration_ms;
-  summary["seekable"] = session.stream.value.seekable;
-
-  Json::Value stream;
-  stream["value"] = std::move(summary);
-  stream["origin"] = origin_json(session.stream.origin);
-
-  Json::Value out;
-  out["session_id"] = session.session_id;
-  out["started_at_ms"] = session.started_at_ms;
-  out["expires_at_ms"] = session.expires_at_ms;
-  out["track"] = sourced_json(session.track, track_json);
-  out["stream"] = std::move(stream);
-  out["stream_url"] =
-      "/api/v1/playback/" + session.session_id + "/stream";
   return out;
 }
 
@@ -710,12 +671,14 @@ http_server::ResponsePtr track_aspect(const http_server::RequestPtr &req,
   }
 
   if (aspect == "stream") {
-    Result<Sourced<PlaybackSource>> result = router->resolve_stream(*ref, ctx);
+    Result<Sourced<ResolvedStream>> result =
+        router->resolve_stream(*ref, StreamIntent::MetadataOnly, ctx);
     if (!result.ok()) {
       return fail(result.error());
     }
     return http_util::jsonResponse(
-        200, json_util::dump(sourced_json(result.value(), stream_json)));
+        200, json_util::dump(
+                 sourced_json(result.value(), resolved_stream_json)));
   }
 
   if (aspect == "lyrics") {
@@ -1258,78 +1221,4 @@ http_server::ResponsePtr entity_link_clear_override(const http_server::RequestPt
 // 播放会话（7.1–7.4）。字节只从会话出；locator 不出进程。
 // ---------------------------------------------------------------------------
 
-namespace {
-
-std::shared_ptr<PlaybackService> playback_or_null() {
-  return media_library::playback_service_ptr();
-}
-
-} // namespace
-
-http_server::ResponsePtr playback_open(const http_server::RequestPtr &req,
-                             const std::string &ref_text) {
-  const std::shared_ptr<PlaybackService> service = playback_or_null();
-  if (service == nullptr) {
-    return unavailable();
-  }
-  const std::optional<SourceRef> ref = parse_ref_param(ref_text);
-  if (!ref.has_value()) {
-    return bad_ref();
-  }
-  if (ref->entity_type != EntityType::Track) {
-    return invalid("expected a track reference");
-  }
-  Result<PlaybackSession> session = service->open_playback(*ref, context_of(req));
-  if (!session.ok()) {
-    return fail(session.error());
-  }
-  return http_util::jsonResponse(201, json_util::dump(session_json(session.value())));
-}
-
-http_server::ResponsePtr playback_session(const http_server::RequestPtr &,
-                                const std::string &session_id) {
-  const std::shared_ptr<PlaybackService> service = playback_or_null();
-  if (service == nullptr) {
-    return unavailable();
-  }
-  Result<PlaybackSession> session = service->session(session_id);
-  if (!session.ok()) {
-    return fail(session.error());
-  }
-  return http_util::jsonResponse(200, json_util::dump(session_json(session.value())));
-}
-
-http_server::ResponsePtr playback_refresh(const http_server::RequestPtr &req,
-                                const std::string &session_id) {
-  const std::shared_ptr<PlaybackService> service = playback_or_null();
-  if (service == nullptr) {
-    return unavailable();
-  }
-  Result<PlaybackSession> session =
-      service->refresh(session_id, context_of(req));
-  if (!session.ok()) {
-    return fail(session.error());
-  }
-  return http_util::jsonResponse(200, json_util::dump(session_json(session.value())));
-}
-
-http_server::ResponsePtr playback_close(const http_server::RequestPtr &,
-                              const std::string &session_id) {
-  const std::shared_ptr<PlaybackService> service = playback_or_null();
-  if (service == nullptr) {
-    return unavailable();
-  }
-  Status status = service->close(session_id);
-  if (!status.ok()) {
-    return fail(status.error());
-  }
-  return http_server::textResponse(204, "");
-}
-
-void playback_stream(const http_server::RequestPtr &req,
-                     const std::string &session_id,
-                     std::function<void(const http_server::ResponsePtr &)> callback) {
-  stream_http::serve_session_async(req, session_id, req && req->isHead(),
-                                   std::move(callback));
-}
 } // namespace api_v1

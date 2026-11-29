@@ -71,8 +71,9 @@ public:
   Result<Page<SearchHit>> search(const SearchQuery &query,
                                  const CallContext &ctx) override;
 
-  // StreamResolver：给出直链描述，locator 只进会话表，不进 HTTP 响应。
-  Result<PlaybackSource> resolve_playback(const TrackRef &ref,
+  // StreamResolver：库内部构造并探测流，locator 不出库。
+  Result<ResolvedStream> resolve_playback(const TrackRef &ref,
+                                          StreamIntent intent,
                                           const CallContext &ctx) override;
 
   // N4：歌词（§9）与封面（§5）。
@@ -87,9 +88,10 @@ public:
   Result<Playlist> get_playlist(const PlaylistRef &ref,
                                 const CallContext &ctx) override;
 
-  // 封面字节出口：locator 是远端 http 图片地址，只进 ArtworkService。
-  Result<ArtworkLocation> artwork_location(const ArtworkRef &ref,
-                                           const CallContext &ctx) override;
+  // 封面字节出口：内部构造并探测远端 http 图片流，locator 不出库。
+  Result<ResolvedStream> artwork_location(const ArtworkRef &ref,
+                                          StreamIntent intent,
+                                          const CallContext &ctx) override;
 
   // 探测一次登录状态并写入内部健康快照，供 media_runtime 作为注册初始健康。
   // 不抛异常：探测失败只是把库标成 Unavailable。

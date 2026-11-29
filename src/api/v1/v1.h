@@ -47,18 +47,6 @@ http_server::ResponsePtr entity_link_clear_override(const http_server::RequestPt
                                           const std::string &ref,
                                           const std::string &aspect);
 
-// 播放会话（7.1–7.4）：字节只从会话出，locator 不出进程。
-http_server::ResponsePtr playback_open(const http_server::RequestPtr &req, const std::string &ref);
-http_server::ResponsePtr playback_session(const http_server::RequestPtr &req,
-                                const std::string &session_id);
-http_server::ResponsePtr playback_refresh(const http_server::RequestPtr &req,
-                                const std::string &session_id);
-http_server::ResponsePtr playback_close(const http_server::RequestPtr &req,
-                              const std::string &session_id);
-void playback_stream(const http_server::RequestPtr &req,
-                     const std::string &session_id,
-                     std::function<void(const http_server::ResponsePtr &)> callback);
-
 } // namespace api_v1
 
 #endif // API_V1_V1_H

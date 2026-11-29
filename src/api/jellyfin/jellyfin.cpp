@@ -929,26 +929,24 @@ http_server::ResponsePtr handlePlaybackInfo(const http_server::RequestPtr &,
       ref->entity_type != media_library::EntityType::Track) {
     return problem_response(404, "not_found");
   }
-  const auto service = media_library::playback_service_ptr();
-  if (service == nullptr) {
-    return stream_http::error_response_for(
-        stream_http::Protocol::Jellyfin,
-        media_library::Error::make(media_library::ErrorCode::ProviderUnavailable,
-                                   "media runtime is not initialized"));
-  }
-  // 用会话拿一次摘要，随后立刻关闭：这里只需要「能不能播、多大、多久」。
-  auto session = service->open_playback(*ref, media_library::CallContext{});
-  if (!session.ok()) {
+  auto track_result = media_library::media_router().resolve_track(
+      *ref, media_library::CallContext{});
+  if (!track_result.ok()) {
     return stream_http::error_response_for(stream_http::Protocol::Jellyfin,
-                                          session.error());
+                                          track_result.error());
   }
-  const media_library::Track &t = session.value().track.value;
-  const media_library::PlaybackSourceSummary &summary =
-      session.value().stream.value;
-  service->close(session.value().session_id);
+  auto stream_result = media_library::media_router().resolve_stream(
+      *ref, media_library::StreamIntent::MetadataOnly,
+      media_library::CallContext{});
+  if (!stream_result.ok()) {
+    return stream_http::error_response_for(stream_http::Protocol::Jellyfin,
+                                          stream_result.error());
+  }
+  const media_library::Track &t = track_result.value().value;
+  const auto &metadata = stream_result.value().value.metadata;
 
-  const long long durationMs = summary.duration_ms;
-  const int bitrateKbps = summary.bitrate_kbps;
+  const long long durationMs = t.duration_ms.value_or(0);
+  const int bitrateKbps = metadata.bitrate_kbps;
   const std::string url =
       "/Audio/" + idstr + "/stream?static=true&mediaSourceId=" + idstr;
   const long long bitrate_bps = static_cast<long long>(bitrateKbps) * 1000LL;

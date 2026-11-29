@@ -26,8 +26,6 @@ namespace {
 using media_library::ByteStream;
 using media_library::Error;
 using media_library::ErrorCode;
-using media_library::PlaybackService;
-using media_library::PlaybackSession;
 using media_library::Result;
 using media_library::StreamInfo;
 
@@ -91,10 +89,6 @@ Json::Value error_json(const Error &error) {
   Json::Value body;
   body["error"] = std::move(detail);
   return body;
-}
-
-std::shared_ptr<PlaybackService> playback() {
-  return media_library::playback_service_ptr();
 }
 
 // Subsonic：错误一律 HTTP 200（规范如此），错误只在信封里。
@@ -526,35 +520,6 @@ ResponsePtr error_response_for(Protocol protocol, const Error &error) {
   return res;
 }
 
-void serve_session_async(const RequestPtr &req, const std::string &session_id,
-                         bool head_only, AsyncCallback callback) {
-  serve_on_pool(
-      /*image=*/false, req, Protocol::Native,
-      [req, session_id, head_only]() -> Prepared {
-        const std::shared_ptr<PlaybackService> service = playback();
-        if (service == nullptr) {
-          return {error_response(Error::make(
-                      ErrorCode::ProviderUnavailable,
-                      "media runtime is not initialized")),
-                  {}};
-        }
-        Result<PlaybackSession> session = service->session(session_id);
-        if (!session.ok()) {
-          return {error_response(session.error()), {}};
-        }
-        Result<std::unique_ptr<ByteStream>> opened =
-            service->open_stream(session_id, media_library::CallContext{});
-        if (!opened.ok()) {
-          return {error_response(opened.error()), {}};
-        }
-        std::shared_ptr<ByteStream> stream(std::move(opened).value());
-        return prepare(req, std::move(stream),
-                       session.value().stream.origin.library_id, head_only,
-                       Protocol::Native, send_timeout_ms());
-      },
-      std::move(callback));
-}
-
 void serve_track_async(const RequestPtr &req,
                        const media_library::TrackRef &track, bool head_only,
                        Protocol protocol, AsyncCallback callback) {
@@ -564,22 +529,33 @@ void serve_track_async(const RequestPtr &req,
   serve_on_pool(
       /*image=*/false, req, protocol,
       [req, track, head_only, protocol]() -> Prepared {
-        const std::shared_ptr<PlaybackService> service = playback();
-        if (service == nullptr) {
+        const std::shared_ptr<media_library::MediaRouter> router =
+            media_library::media_router_ptr();
+        if (router == nullptr) {
           return {error_response_for(protocol, Error::make(
                                                     ErrorCode::ProviderUnavailable,
                                                     "media runtime is not "
                                                     "initialized")),
                   {}};
         }
-        Result<media_library::OpenedStream> opened =
-            service->open_stream_for(track, media_library::CallContext{});
-        if (!opened.ok()) {
-          return {error_response_for(protocol, opened.error()), {}};
+        Result<media_library::Sourced<media_library::ResolvedStream>> resolved =
+            router->resolve_stream(track, media_library::StreamIntent::OpenStream,
+                                   media_library::CallContext{});
+        if (!resolved.ok()) {
+          return {error_response_for(protocol, resolved.error()), {}};
         }
-        media_library::OpenedStream value = std::move(opened).value();
-        return prepare(req, std::move(value.stream), value.library_id,
-                       head_only, protocol, send_timeout_ms());
+        media_library::Sourced<media_library::ResolvedStream> sourced =
+            std::move(resolved).value();
+        if (!sourced.value.stream) {
+          return {error_response_for(
+                      protocol,
+                      Error::make(ErrorCode::Internal,
+                                  "resolved stream is null")),
+                  {}};
+        }
+        return prepare(req, std::move(sourced.value.stream),
+                       std::move(sourced.origin.library_id), head_only,
+                       protocol, send_timeout_ms());
       },
       std::move(callback));
 }
@@ -612,6 +588,7 @@ void serve_artwork_async(const RequestPtr &req,
         }
         media_library::OpenedArtwork value = std::move(opened).value();
         const media_library::ArtworkInfo &info = value.info;
+        const media_library::StreamMetadata &meta = value.resolved.metadata;
         const std::string &etag = info.etag;
         if (!etag.empty() && req) {
           const std::string request_etag = req->getHeader("If-None-Match");
@@ -624,15 +601,15 @@ void serve_artwork_async(const RequestPtr &req,
           }
         }
 
-        // HEAD 时没有流：用元信息自行拼一个只回头部的响应。
-        if (head_only || value.stream == nullptr) {
+        // HEAD / metadata-only：没有流，用元信息自行拼一个只回头部的响应。
+        if (head_only || value.resolved.stream == nullptr) {
           ResponsePtr res = drogon::HttpResponse::newHttpResponse();
           res->setStatusCode(drogon::k200OK);
           res->setContentTypeString(
-              info.mime_type.empty() ? std::string("application/octet-stream")
-                                     : info.mime_type);
-          if (info.size_bytes >= 0) {
-            res->addHeader("Content-Length", std::to_string(info.size_bytes));
+              meta.mime_type.empty() ? std::string("application/octet-stream")
+                                     : meta.mime_type);
+          if (meta.content_length >= 0) {
+            res->addHeader("Content-Length", std::to_string(meta.content_length));
             res->addHeader("Accept-Ranges", "bytes");
           } else {
             res->addHeader("Accept-Ranges", "none");
@@ -647,7 +624,7 @@ void serve_artwork_async(const RequestPtr &req,
           return {res, {}};
         }
 
-        std::shared_ptr<ByteStream> stream(std::move(value.stream));
+        std::shared_ptr<ByteStream> stream(std::move(value.resolved.stream));
         Prepared prepared =
             prepare(req, std::move(stream), info.library_id, head_only, protocol,
                     send_timeout_ms());

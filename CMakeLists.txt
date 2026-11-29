@@ -87,7 +87,6 @@ add_executable(musicd
   ./src/media_library/media_runtime.cpp
   ./src/media_library/library_directory.cpp
   ./src/media_library/byte_stream.cpp
-  ./src/media_library/playback.cpp
   ./src/media_library/artwork.cpp
   ./src/media_library/netease_library.cpp
   ./src/media_library/lyric_parser.cpp

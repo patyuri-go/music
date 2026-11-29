@@ -224,15 +224,17 @@ MediaRouterImpl::resolve_lyrics(const TrackRef &ref, const CallContext &ctx) {
       sourced_resolved(std::move(resolved.value), resolved, Aspect::Lyrics));
 }
 
-Result<Sourced<PlaybackSource>>
-MediaRouterImpl::resolve_stream(const TrackRef &ref, const CallContext &ctx) {
-  Result<AspectResult<PlaybackSource>> result =
-      router_->resolve_playback(ref, ctx);
+
+Result<Sourced<ResolvedStream>>
+MediaRouterImpl::resolve_stream(const TrackRef &ref, StreamIntent intent,
+                                const CallContext &ctx) {
+  Result<AspectResult<ResolvedStream>> result =
+      router_->resolve_playback(ref, intent, ctx);
   if (!result.ok()) {
-    return Result<Sourced<PlaybackSource>>::failure(result.error());
+    return Result<Sourced<ResolvedStream>>::failure(result.error());
   }
-  AspectResult<PlaybackSource> resolved = std::move(result).value();
-  return Result<Sourced<PlaybackSource>>::success(
+  AspectResult<ResolvedStream> resolved = std::move(result).value();
+  return Result<Sourced<ResolvedStream>>::success(
       sourced_resolved(std::move(resolved.value), resolved, Aspect::Stream));
 }
 
@@ -248,17 +250,18 @@ MediaRouterImpl::resolve_artwork(const SourceRef &owner,
       sourced_resolved(std::move(resolved.value), resolved, Aspect::Artwork));
 }
 
-Result<Sourced<PlaybackSource>>
+Result<Sourced<ResolvedStream>>
 MediaRouterImpl::resolve_artwork_source(const SourceRef &owner,
+                                        StreamIntent intent,
                                         const CallContext &ctx) {
-  Result<AspectResult<PlaybackSource>> result =
-      router_->resolve_artwork_source(owner, ctx);
+  Result<AspectResult<ResolvedStream>> result =
+      router_->resolve_artwork_source(owner, intent, ctx);
   if (!result.ok()) {
-    return Result<Sourced<PlaybackSource>>::failure(result.error());
+    return Result<Sourced<ResolvedStream>>::failure(result.error());
   }
-  AspectResult<PlaybackSource> resolved = std::move(result).value();
-  return Result<Sourced<PlaybackSource>>::success(sourced_resolved(
-      std::move(resolved.value), resolved, Aspect::Artwork));
+  AspectResult<ResolvedStream> resolved = std::move(result).value();
+  return Result<Sourced<ResolvedStream>>::success(
+      sourced_resolved(std::move(resolved.value), resolved, Aspect::Artwork));
 }
 
 Result<Sourced<AlbumInfo>>

@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
@@ -73,6 +74,21 @@ std::string mime_for(const std::string &format) {
     return "audio/wav";
   }
   return "application/octet-stream";
+}
+
+// CallContext 的 deadline 与 steady_clock 同一时基；探测超时取剩余时间，
+// 至少 1ms，避免 deadline 已过时把 0 传给 libcurl（0 表示不限制）。
+std::int64_t open_timeout_for(const CallContext &ctx,
+                              std::int64_t fallback_ms) {
+  if (!ctx.deadline_ms.has_value()) {
+    return fallback_ms;
+  }
+  using namespace std::chrono;
+  const std::int64_t now =
+      duration_cast<milliseconds>(steady_clock::now().time_since_epoch())
+          .count();
+  const std::int64_t left = *ctx.deadline_ms - now;
+  return left > 0 ? left : 1;
 }
 
 bool contains_name(const std::vector<ArtistLink> &links,
@@ -803,73 +819,63 @@ Result<Page<SearchHit>> LocalLibrary::search(const SearchQuery &query,
   return Result<Page<SearchHit>>::success(std::move(page));
 }
 
-Result<PlaybackSource> LocalLibrary::resolve_playback(const TrackRef &ref,
-                                                      const CallContext &) {
+Result<ResolvedStream>
+LocalLibrary::resolve_playback(const TrackRef &ref, StreamIntent intent,
+                               const CallContext &ctx) {
+  using R = Result<ResolvedStream>;
   if (ref.entity_type != EntityType::Track || ref.library_id != library_id_) {
-    return Result<PlaybackSource>::failure(
+    return R::failure(
         Error::make(ErrorCode::InvalidRequest, "invalid track reference"));
   }
   const auto internal_id = internal_id_of(ref);
   if (!internal_id) {
-    return Result<PlaybackSource>::failure(
-        Error::make(ErrorCode::NotFound, "track not found"));
+    return R::failure(Error::make(ErrorCode::NotFound, "track not found"));
   }
   repo::TrackRepo tracks(db());
   const auto row = tracks.byId(*internal_id);
   if (!row) {
-    return Result<PlaybackSource>::failure(
-        Error::make(ErrorCode::NotFound, "track not found"));
+    return R::failure(Error::make(ErrorCode::NotFound, "track not found"));
   }
-
   if (row->entity_id.empty()) {
-    return Result<PlaybackSource>::failure(
+    return R::failure(
         Error::make(ErrorCode::NotFound, "track has no entity id"));
   }
 
-  PlaybackSource source;
-  source.owner = ref;
-  // 本地库不再读本地文件/WebDAV：字节统一由存储服务按实体 id 提供。
-  source.internal_locator = storage_client::content_url(row->entity_id);
-  source.kind = PlaybackKind::RemoteStream;
-  source.mime_type = mime_for(row->format);
-  // DB 未填 size_bytes 时是 0，不能当成「零字节文件」：那会产出
-  // `Content-Range: bytes 0--1/0`。<= 0 一律视为未知，交给探测补齐。
-  source.content_length =
-      row->size_bytes > 0 ? std::optional<std::int64_t>(row->size_bytes)
-                          : std::nullopt;
-  source.range_supported = true;
-  source.cacheable = false;
-  source.access_mode = AccessMode::Proxy;
-  source.open_timeout_ms = storage_client::timeout_ms();
-  // 存储节点可以把上游直链以 302 交出来（实体位置 redirect=true）。
-  // 本地库声明跟随，否则会把 302 当成打不开。
-  source.max_redirects = 5;
+  StreamMetadata metadata;
+  metadata.owner = ref;
+  metadata.mime_type = mime_for(row->format);
+  metadata.content_length = row->size_bytes > 0 ? row->size_bytes : -1;
+  metadata.range_supported = true;
 
-  // 只查表就宣布「可出流」是不诚实的：存储服务可能不可达。这里先探一次
-  // （Range 0- 只取响应头，不拉正文），失败按 Timeout/ProviderUnavailable
-  // 上报，让 Router 换库；成功后真正的流由会话按需再开。
-  auto probe = make_http_stream(source.internal_locator, source.mime_type,
-                               source.content_length, source.range_supported,
-                               source.open_timeout_ms, source.max_redirects);
+  if (intent == StreamIntent::MetadataOnly) {
+    return R::success(ResolvedStream{std::move(metadata), nullptr});
+  }
+
+  const std::string locator = storage_client::content_url(row->entity_id);
+  const std::int64_t timeout =
+      open_timeout_for(ctx, storage_client::timeout_ms());
+  auto probe = make_http_stream(
+      locator, metadata.mime_type,
+      metadata.content_length > 0
+          ? std::optional<std::int64_t>(metadata.content_length)
+          : std::nullopt,
+      metadata.range_supported, timeout, 5);
   if (!probe.ok()) {
-    return Result<PlaybackSource>::failure(probe.error());
+    return R::failure(probe.error());
   }
   const Status ready = probe.value()->prepare();
   if (!ready.ok()) {
-    return Result<PlaybackSource>::failure(ready.error());
+    return R::failure(ready.error());
   }
-
-  // 探测结果写回：存储服务才知道真实长度与类型，让上层少一次猜。
-  // 只在值可信时覆盖，绝不把已知值改成未知。
-  const media_library::StreamInfo probed = probe.value()->info();
-  if (probed.size_bytes > 0) {
-    source.content_length = probed.size_bytes;
+  const StreamInfo info = probe.value()->info();
+  if (info.size_bytes > 0) {
+    metadata.content_length = info.size_bytes;
   }
-  if (!probed.mime_type.empty()) {
-    source.mime_type = probed.mime_type;
+  if (!info.mime_type.empty()) {
+    metadata.mime_type = info.mime_type;
   }
-
-  return Result<PlaybackSource>::success(std::move(source));
+  return R::success(
+      ResolvedStream{std::move(metadata), std::move(probe).value()});
 }
 
 Result<Lyrics> LocalLibrary::get_lyrics(const TrackRef &ref,
@@ -987,51 +993,85 @@ Result<ArtworkRef> LocalLibrary::get_artwork(const SourceRef &owner,
   return Result<ArtworkRef>::success(std::move(artwork));
 }
 
-Result<ArtworkLocation> LocalLibrary::artwork_location(const ArtworkRef &ref,
-                                                       const CallContext &) {
+Result<ResolvedStream>
+LocalLibrary::artwork_location(const ArtworkRef &ref, StreamIntent intent,
+                               const CallContext &ctx) {
+  using R = Result<ResolvedStream>;
   const CoverSource cover = cover_source_of(ref.owner);
   if (cover.path.empty() && cover.entity_id.empty()) {
-    return Result<ArtworkLocation>::failure(
-        Error::make(ErrorCode::NotFound, "artwork not found"));
+    return R::failure(Error::make(ErrorCode::NotFound, "artwork not found"));
   }
 
-  // 缓存优先：库自己知道封面有没有本地缓存产物，命中时直接把缓存文件
-  // 交给路由层，由 PlaybackKind::Cache 表达，ArtworkService 不再判断。
+  StreamMetadata metadata;
+  metadata.owner = ref.owner;
+  metadata.range_supported = true;
+  metadata.cache_tag = ref.cache_tag;
+
+  // 缓存优先：命中时直接返回本地文件流；MetadataOnly 只返回元数据。
   if (!cover.path.empty()) {
     if (auto cache = image_cache::get()) {
       std::string error;
       if (const auto hit = cache->ensure(cover.path, "original", error)) {
-        ArtworkLocation location;
-        location.locator = hit->string();
-        location.from_cache = true;
-        location.cache_virtual_path = cover.path;
+        const std::string mime =
+            http_util::mimeType(std::filesystem::path(*hit));
+        metadata.mime_type = mime;
         std::error_code ec;
         const std::uintmax_t size = std::filesystem::file_size(*hit, ec);
         if (!ec) {
-          location.size_bytes = static_cast<std::int64_t>(size);
+          metadata.content_length = static_cast<std::int64_t>(size);
         }
-        return Result<ArtworkLocation>::success(std::move(location));
+        if (intent == StreamIntent::MetadataOnly) {
+          return R::success(ResolvedStream{std::move(metadata), nullptr});
+        }
+        auto stream = make_file_stream(hit->string(), mime);
+        if (stream.ok()) {
+          return R::success(
+              ResolvedStream{std::move(metadata), std::move(stream).value()});
+        }
+        // 缓存文件打不开时回退到存储服务的原始封面。
+        metadata = StreamMetadata{};
+        metadata.owner = ref.owner;
+        metadata.range_supported = true;
+        metadata.cache_tag = ref.cache_tag;
       }
       // 缓存生成失败不影响出图：回退到存储服务的原始封面。
     }
   }
 
   if (cover.entity_id.empty()) {
-    return Result<ArtworkLocation>::failure(
+    return R::failure(
         Error::make(ErrorCode::NotFound, "album has no entity id"));
   }
-
   if (!storage_client::enabled()) {
-    return Result<ArtworkLocation>::failure(Error::make(
+    return R::failure(Error::make(
         ErrorCode::ProviderUnavailable, "storage service is not configured"));
   }
 
-  ArtworkLocation location;
-  location.locator = storage_client::content_url(cover.entity_id);
-  location.open_timeout_ms = storage_client::timeout_ms();
-  // 存储节点可以把上游直链以 302 交出来，和本地库音频保持一致。
-  location.max_redirects = 5;
-  return Result<ArtworkLocation>::success(std::move(location));
+  if (intent == StreamIntent::MetadataOnly) {
+    return R::success(ResolvedStream{std::move(metadata), nullptr});
+  }
+
+  const std::string locator = storage_client::content_url(cover.entity_id);
+  const std::int64_t timeout =
+      open_timeout_for(ctx, storage_client::timeout_ms());
+  auto probe = make_http_stream(locator, metadata.mime_type, std::nullopt,
+                                metadata.range_supported, timeout, 5);
+  if (!probe.ok()) {
+    return R::failure(probe.error());
+  }
+  const Status ready = probe.value()->prepare();
+  if (!ready.ok()) {
+    return R::failure(ready.error());
+  }
+  const StreamInfo info = probe.value()->info();
+  if (info.size_bytes > 0) {
+    metadata.content_length = info.size_bytes;
+  }
+  if (!info.mime_type.empty()) {
+    metadata.mime_type = info.mime_type;
+  }
+  return R::success(
+      ResolvedStream{std::move(metadata), std::move(probe).value()});
 }
 
 CatalogSnapshot LocalLibrary::snapshot() {

@@ -165,27 +165,23 @@ int main(int argc, char **argv) {
     }
   }
 
-  std::cout << "\n== 会话路由与回退链 ==\n";
-  const Response opened = post(cfg, "/api/v1/playback/" + linked_ref);
-  check(opened.status == 201, "POST playback -> 201（实际 " +
-                                  std::to_string(opened.status) + "）");
-  Json::Value session;
-  const bool session_parsed = parseJson(opened.body, session);
-  check(session_parsed, "会话响应是 JSON");
-
-  std::string stream_url;
-  if (session_parsed) {
-    check(session["track"]["origin"]["library_id"].asString() == "local-main",
-          "元数据来自本地（实际 " +
-              session["track"]["origin"]["library_id"].asString() + "）");
-    check(session["stream"]["origin"]["library_id"].asString() ==
+  std::cout << "\n== 流解析与回退链 ==\n";
+  const Response resolved =
+      get(cfg, "/api/v1/tracks/" + linked_ref + "?aspect=stream");
+  check(resolved.status == 200, "GET aspect=stream -> 200（实际 " +
+                                    std::to_string(resolved.status) + "）");
+  Json::Value stream_body;
+  const bool stream_parsed = parseJson(resolved.body, stream_body);
+  check(stream_parsed, "流解析响应是 JSON");
+  if (stream_parsed) {
+    check(stream_body["origin"]["library_id"].asString() ==
               fixture::kNeteaseLibraryId,
           "流来自网易云（实际 " +
-              session["stream"]["origin"]["library_id"].asString() + "）");
-    check(session["stream"]["origin"]["substituted"].asBool(),
+              stream_body["origin"]["library_id"].asString() + "）");
+    check(stream_body["origin"]["substituted"].asBool(),
           "流标记为已替换来源");
 
-    const Json::Value &chain = session["stream"]["origin"]["chain"];
+    const Json::Value &chain = stream_body["origin"]["chain"];
     check(chain.size() == 2, "回退链 2 跳（实际 " +
                                  std::to_string(chain.size()) + "）");
     if (chain.size() == 2) {
@@ -199,31 +195,27 @@ int main(int argc, char **argv) {
             "第 2 跳是网易云");
       check(chain[1]["ok"].asBool(), "第 2 跳成功");
     }
-    stream_url = session["stream_url"].asString();
   }
 
   std::cout << "\n== 远端字节代理 ==\n";
-  if (!stream_url.empty()) {
-    const Response media = get(cfg, stream_url);
-    check(media.status == 200, "GET 会话流 -> 200（实际 " +
-                                   std::to_string(media.status) + "）");
-    check(media.header("x-musicd-origin") == fixture::kNeteaseLibraryId,
-          "X-Musicd-Origin 指向网易云（实际 " +
-              media.header("x-musicd-origin") + "）");
-    // 远端字节走 chunked 推送：不承诺 Content-Length（整段也不攒内存），
-    // 但必须声明 Transfer-Encoding 与 Accept-Ranges。
-    check(media.header("content-length").empty(),
-          "远端流不得带 Content-Length（实际 " +
-              media.header("content-length") + "）");
-    check(media.header("transfer-encoding") == "chunked",
-          "远端流是 chunked（实际 " + media.header("transfer-encoding") + "）");
-    check(media.header("accept-ranges") == "bytes",
-          "远端流声明 Accept-Ranges: bytes（实际 " +
-              media.header("accept-ranges") + "）");
-    check(media.body == fixture::kNeteaseAudioBytes(), "字节与假 API 一致");
-  } else {
-    check(false, "会话没有 stream_url，后续字节断言跳过");
-  }
+  const Response media =
+      get(cfg, "/api/v1/tracks/" + linked_ref + "/stream");
+  check(media.status == 200, "GET 跨库流 -> 200（实际 " +
+                                 std::to_string(media.status) + "）");
+  check(media.header("x-musicd-origin") == fixture::kNeteaseLibraryId,
+        "X-Musicd-Origin 指向网易云（实际 " +
+            media.header("x-musicd-origin") + "）");
+  // 远端字节走 chunked 推送：不承诺 Content-Length（整段也不攒内存），
+  // 但必须声明 Transfer-Encoding 与 Accept-Ranges。
+  check(media.header("content-length").empty(),
+        "远端流不得带 Content-Length（实际 " +
+            media.header("content-length") + "）");
+  check(media.header("transfer-encoding") == "chunked",
+        "远端流是 chunked（实际 " + media.header("transfer-encoding") + "）");
+  check(media.header("accept-ranges") == "bytes",
+        "远端流声明 Accept-Ranges: bytes（实际 " +
+            media.header("accept-ranges") + "）");
+  check(media.body == fixture::kNeteaseAudioBytes(), "字节与假 API 一致");
 
   std::cout << "\n== 直连远程引用 ==\n";
   const Response remote = get(cfg, "/api/v1/tracks/" + remote_ref + "/stream");
@@ -235,7 +227,8 @@ int main(int argc, char **argv) {
         "直连流字节与假 API 一致");
 
   std::cout << "\n== 失败分支 ==\n";
-  const Response blocked = post(cfg, "/api/v1/playback/" + blocked_ref);
+  const Response blocked =
+      get(cfg, "/api/v1/tracks/" + blocked_ref + "?aspect=stream");
   check(blocked.status == 403, "版权不可用 -> 403（实际 " +
                                    std::to_string(blocked.status) + "）");
 
@@ -257,30 +250,30 @@ int main(int argc, char **argv) {
   const Response broke = controlStorage(cfg, entity_id, R"({"status":500})");
   check(broke.status == 200, "把本地曲目的存储状态改成 500");
 
-  const Response entity_opened = post(cfg, "/api/v1/playback/" + entity_ref);
-  check(entity_opened.status == 201, "存储 500 时 POST playback -> 201（实际 " +
-                                         std::to_string(entity_opened.status) +
-                                         "）");
-  Json::Value entity_session;
-  const bool entity_parsed = parseJson(entity_opened.body, entity_session);
-  check(entity_parsed, "存储 500 的会话响应是 JSON");
+  const Response entity_resolved =
+      get(cfg, "/api/v1/tracks/" + entity_ref + "?aspect=stream");
+  check(entity_resolved.status == 200,
+        "存储 500 时 GET aspect=stream -> 200（实际 " +
+            std::to_string(entity_resolved.status) + "）");
+  Json::Value entity_stream_body;
+  const bool entity_parsed =
+      parseJson(entity_resolved.body, entity_stream_body);
+  check(entity_parsed, "存储 500 的流解析响应是 JSON");
   if (entity_parsed) {
-    check(entity_session["stream"]["origin"]["library_id"].asString() ==
-              fixture::kNeteaseLibraryId,
-          "存储 500 时流应回退到网易云（实际 " +
-              entity_session["stream"]["origin"]["library_id"].asString() + "）");
-    const std::string entity_stream = entity_session["stream_url"].asString();
-    check(!entity_stream.empty(), "存储 500 的会话有 stream_url");
-    if (!entity_stream.empty()) {
-      const Response media = get(cfg, entity_stream);
-      check(media.status == 200, "存储 500 后取流 -> 200（实际 " +
-                                     std::to_string(media.status) + "）");
-      check(media.header("x-musicd-origin") == fixture::kNeteaseLibraryId,
-            "存储 500 后取流的来源是网易云（实际 " +
-                media.header("x-musicd-origin") + "）");
-      check(media.body == fixture::kNeteaseEntityAudioBytes(),
-            "存储 500 后拿到的是备份源的字节");
-    }
+    // metadata-only 不探测存储：本地库仍然回答元数据；真正的回退发生在
+    // 下面的 OpenStream 请求里。
+    check(entity_stream_body["origin"]["library_id"].asString() == "local-main",
+          "metadata-only 不探测存储，仍报本地（实际 " +
+              entity_stream_body["origin"]["library_id"].asString() + "）");
+    const Response media =
+        get(cfg, "/api/v1/tracks/" + entity_ref + "/stream");
+    check(media.status == 200, "存储 500 后取流 -> 200（实际 " +
+                                   std::to_string(media.status) + "）");
+    check(media.header("x-musicd-origin") == fixture::kNeteaseLibraryId,
+          "存储 500 后取流的来源是网易云（实际 " +
+              media.header("x-musicd-origin") + "）");
+    check(media.body == fixture::kNeteaseEntityAudioBytes(),
+          "存储 500 后拿到的是备份源的字节");
   }
 
   // 无状态入口（客户端最常用的 /tracks/<ref>/stream）也必须在同一次请求里换源。

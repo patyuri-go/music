@@ -1,6 +1,7 @@
 #include "media_library/netease_library.h"
 
 #include "api/api-enhanced/ids.h"
+#include "media_library/byte_stream.h"
 #include "media_library/lyric_parser.h"
 
 #include <algorithm>
@@ -21,6 +22,20 @@ std::int64_t now_ms() {
   using namespace std::chrono;
   return duration_cast<milliseconds>(system_clock::now().time_since_epoch())
       .count();
+}
+
+// 探测流的等待上限：有 deadline 时只给剩余时间，避免把整个请求拖死。
+std::int64_t open_timeout_for(const CallContext &ctx,
+                              std::int64_t fallback_ms) {
+  if (!ctx.deadline_ms.has_value()) {
+    return fallback_ms;
+  }
+  using namespace std::chrono;
+  const std::int64_t now =
+      duration_cast<milliseconds>(steady_clock::now().time_since_epoch())
+          .count();
+  const std::int64_t left = *ctx.deadline_ms - now;
+  return left > 0 ? left : 1;
 }
 
 // 封面身份用图片 URL 的哈希：同一张图得到同一个 tag，不同图必然不同。
@@ -890,9 +905,10 @@ Result<Page<SearchHit>> NeteaseLibrary::search(const SearchQuery &query,
   return R::success(std::move(out));
 }
 
-Result<PlaybackSource>
-NeteaseLibrary::resolve_playback(const TrackRef &ref, const CallContext &ctx) {
-  using R = Result<PlaybackSource>;
+Result<ResolvedStream>
+NeteaseLibrary::resolve_playback(const TrackRef &ref, StreamIntent intent,
+                                 const CallContext &ctx) {
+  using R = Result<ResolvedStream>;
   if (ref.entity_type != EntityType::Track || ref.library_id != library_id_) {
     return R::failure(
         Error::make(ErrorCode::InvalidRequest, "invalid track reference"));
@@ -935,7 +951,6 @@ NeteaseLibrary::resolve_playback(const TrackRef &ref, const CallContext &ctx) {
     return R::failure(url.error());
   }
   if (url.value().url.empty()) {
-    // 平台明确表示「这首播不了」：版权/会员/地区，属于限制不是故障。
     Error error = Error::make(ErrorCode::PermissionDenied,
                               "netease track is not playable");
     error.restriction = url.value().fee == 1
@@ -944,10 +959,7 @@ NeteaseLibrary::resolve_playback(const TrackRef &ref, const CallContext &ctx) {
     return R::failure(std::move(error));
   }
 
-  // §4.6：VIP 曲 + 非会员 = 不可播。未登录时平台会给一段 45 秒试听直链
-  // （freeTrialInfo 非空），但按 §4.6 的限制矩阵这仍是「拒绝」，不是
-  // 「播一段」。会员用户拿到的试听片段（例如超出其音质权的等级）才按
-  // 试听处理（见下方 §8.1 的 trial 分支）。
+  // §4.6：VIP 曲 + 非会员 = 不可播；试听直链仍按拒绝处理。
   if (url.value().free_trial && url.value().fee == 1 && !member_active()) {
     Error error = Error::make(ErrorCode::PermissionDenied,
                               "netease track requires a vip membership");
@@ -955,37 +967,49 @@ NeteaseLibrary::resolve_playback(const TrackRef &ref, const CallContext &ctx) {
     return R::failure(std::move(error));
   }
 
-  PlaybackSource source;
-  source.owner = ref;
-  source.kind = PlaybackKind::RemoteStream;
-  source.quality = url.value().level_name.empty()
-                       ? std::optional<std::string>(level)
-                       : std::optional<std::string>(url.value().level_name);
+  StreamMetadata metadata;
+  metadata.owner = ref;
+  metadata.quality =
+      url.value().level_name.empty() ? level : url.value().level_name;
   if (url.value().bitrate > 0) {
-    source.bitrate_kbps = static_cast<int>(url.value().bitrate / 1000);
+    metadata.bitrate_kbps = static_cast<int>(url.value().bitrate / 1000);
   }
-  source.mime_type = mime_of(url.value().type);
+  metadata.mime_type = mime_of(url.value().type);
   if (url.value().size > 0) {
-    source.content_length = url.value().size;
+    metadata.content_length = url.value().size;
   }
-  source.range_supported = true;
-  source.access_mode = AccessMode::Proxy;
-  // 直链是短时凭据，绝不缓存进任何持久层。
-  source.cacheable = false;
-
-  // 留 60 秒余量，且至少给 60 秒，避免 expi 异常小导致立刻过期。
-  const std::int64_t ttl_ms =
-      std::max<std::int64_t>(60000, url.value().expi_seconds * 1000 - 60000);
-  source.expires_at = now_ms() + ttl_ms;
-
+  metadata.range_supported = true;
   if (url.value().free_trial) {
-    source.restrictions.push_back(
+    metadata.restrictions.push_back(
         Restriction{RestrictionCode::VipRequired, "仅可试听"});
   }
 
-  // locator 只进会话表，不出进程、不进 HTTP 响应。
-  source.internal_locator = url.value().url;
-  return R::success(std::move(source));
+  if (intent == StreamIntent::MetadataOnly) {
+    return R::success(ResolvedStream{std::move(metadata), nullptr});
+  }
+
+  auto probe = make_http_stream(
+      url.value().url, metadata.mime_type,
+      metadata.content_length > 0
+          ? std::optional<std::int64_t>(metadata.content_length)
+          : std::nullopt,
+      true, open_timeout_for(ctx, 8000), 0);
+  if (!probe.ok()) {
+    return R::failure(probe.error());
+  }
+  const Status ready = probe.value()->prepare();
+  if (!ready.ok()) {
+    return R::failure(ready.error());
+  }
+  const StreamInfo info = probe.value()->info();
+  if (info.size_bytes > 0) {
+    metadata.content_length = info.size_bytes;
+  }
+  if (!info.mime_type.empty()) {
+    metadata.mime_type = info.mime_type;
+  }
+  return R::success(
+      ResolvedStream{std::move(metadata), std::move(probe).value()});
 }
 
 std::optional<std::string>
@@ -1088,23 +1112,46 @@ Result<ArtworkRef> NeteaseLibrary::get_artwork(const SourceRef &owner,
       ArtworkRef{target, "primary", std::nullopt, cache_tag_of(*picture)});
 }
 
-Result<ArtworkLocation>
-NeteaseLibrary::artwork_location(const ArtworkRef &ref,
+Result<ResolvedStream>
+NeteaseLibrary::artwork_location(const ArtworkRef &ref, StreamIntent intent,
                                  const CallContext &ctx) {
+  using R = Result<ResolvedStream>;
   const std::optional<std::string> picture = picture_of(ref.owner, ctx);
   if (!picture.has_value() || picture->empty()) {
-    return Result<ArtworkLocation>::failure(
+    return R::failure(
         Error::make(ErrorCode::NotFound, "netease artwork not found"));
   }
-  ArtworkLocation location;
-  // locator 只进 ArtworkService；cache_virtual_path
-  // 留空（远端没有本地缓存键）。
-  location.locator = *picture;
-  location.mime_type = "image/jpeg";
-  // 网易云封面本轮保持直连语义（不跟随 302），与音频侧的已知缺口一致。
-  location.open_timeout_ms = 0;
-  location.max_redirects = 0;
-  return Result<ArtworkLocation>::success(std::move(location));
+
+  StreamMetadata metadata;
+  metadata.owner = ref.owner;
+  metadata.mime_type = "image/jpeg";
+  metadata.content_length = -1; // 远端封面长度未知，OpenStream 探测后再补
+  metadata.range_supported = true;
+  metadata.cache_tag = ref.cache_tag;
+
+  if (intent == StreamIntent::MetadataOnly) {
+    return R::success(ResolvedStream{std::move(metadata), nullptr});
+  }
+
+  const std::int64_t timeout = open_timeout_for(ctx, 8000);
+  auto probe = make_http_stream(*picture, metadata.mime_type, std::nullopt,
+                                metadata.range_supported, timeout, 0);
+  if (!probe.ok()) {
+    return R::failure(probe.error());
+  }
+  const Status ready = probe.value()->prepare();
+  if (!ready.ok()) {
+    return R::failure(ready.error());
+  }
+  const StreamInfo info = probe.value()->info();
+  if (info.size_bytes > 0) {
+    metadata.content_length = info.size_bytes;
+  }
+  if (!info.mime_type.empty()) {
+    metadata.mime_type = info.mime_type;
+  }
+  return R::success(
+      ResolvedStream{std::move(metadata), std::move(probe).value()});
 }
 
 Result<Lyrics> NeteaseLibrary::get_lyrics(const TrackRef &ref,

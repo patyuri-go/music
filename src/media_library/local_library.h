@@ -71,7 +71,8 @@ public:
   Result<Page<SearchHit>> search(const SearchQuery &query,
                                  const CallContext &ctx) override;
 
-  Result<PlaybackSource> resolve_playback(const TrackRef &ref,
+  Result<ResolvedStream> resolve_playback(const TrackRef &ref,
+                                          StreamIntent intent,
                                           const CallContext &ctx) override;
 
   Result<Lyrics> get_lyrics(const TrackRef &ref,
@@ -80,10 +81,11 @@ public:
   Result<ArtworkRef> get_artwork(const SourceRef &owner,
                                  const CallContext &ctx) override;
 
-  // 把封面描述变成可打开的字节位置（ArtworkService 消费）。
-  // `locator` 与 cache_virtual_path 都是内部定位信息，不出进程。
-  Result<ArtworkLocation> artwork_location(const ArtworkRef &ref,
-                                           const CallContext &ctx) override;
+  // 把封面描述变成元数据 +（按 intent）已探测的字节流（ArtworkService 消费）。
+  // locator / cache 路径都留在库内部，不出进程。
+  Result<ResolvedStream> artwork_location(const ArtworkRef &ref,
+                                          StreamIntent intent,
+                                          const CallContext &ctx) override;
 
   // 封面文件路径；仅传输层使用。
   std::optional<std::string> artwork_path(const SourceRef &owner) const;

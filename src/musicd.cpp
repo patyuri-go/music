@@ -694,37 +694,6 @@ transport.min_request_interval_ms = cfg.netease.min_request_interval_ms;
         return api_v1::entity_link_clear_override(req, ref, aspect);
       });
 
-  // ---- 播放会话：open / 查询 / 刷新 / 关闭 / 字节流 ----
-  MUSICD_ROUTE(app, "/api/v1/playback/<string>")
-      .methods(drogon::Post)([](const http_server::RequestPtr &req, std::string ref) {
-        return api_v1::playback_open(req, ref);
-      });
-  MUSICD_ROUTE(app, "/api/v1/playback/<string>")([](const http_server::RequestPtr &req,
-                                                 std::string session_id) {
-    return api_v1::playback_session(req, session_id);
-  });
-  MUSICD_ROUTE(app, "/api/v1/playback/<string>")
-      .methods(drogon::Delete)([](const http_server::RequestPtr &req,
-                                   std::string session_id) {
-        return api_v1::playback_close(req, session_id);
-      });
-  MUSICD_ROUTE(app, "/api/v1/playback/<string>/refresh")
-      .methods(drogon::Post)([](const http_server::RequestPtr &req,
-                                 std::string session_id) {
-        return api_v1::playback_refresh(req, session_id);
-      });
-  MUSICD_ROUTE(app, "/api/v1/playback/<string>/refresh")([](const http_server::RequestPtr &req,
-                                                         std::string session_id) {
-    return api_v1::playback_refresh(req, session_id);
-  });
-  MUSICD_ROUTE(app, "/api/v1/playback/<string>/stream")
-      .methods(drogon::Get, drogon::Head)
-      .async([](const http_server::RequestPtr &req,
-                std::function<void(const http_server::ResponsePtr &)> callback,
-                std::string session_id) {
-        api_v1::playback_stream(req, session_id, std::move(callback));
-      });
-
   MUSICD_ROUTE(app, "/api/query")
       .methods(drogon::Post)([](const http_server::RequestPtr &req) {
         const Json::Value json = json_util::parseOrNull(req->body());

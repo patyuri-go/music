@@ -6,7 +6,6 @@
 #include "media_library/byte_stream.h"
 #include "media_library/domain.h"
 #include "media_library/error.h"
-#include "media_library/playback.h"
 
 #include <functional>
 #include <memory>
@@ -14,8 +13,8 @@
 
 // HTTP 侧的字节出口：把 ByteStream 按 Range 语义写成响应。
 //
-// 这是全进程唯一允许「把 locator 变成字节」的地方；locator 只经 PlaybackService
-// 或 ArtworkService 流进来，不会出现在响应头或响应体里。
+// 这是全进程唯一允许「把 locator 变成字节」的地方；locator 只经 MediaRouter
+// （音频）或 ArtworkService（封面）流进来，不会出现在响应头或响应体里。
 //
 // 所有出字节的路由都走这里的 async 形态：由音频池/图片池的 worker 打开上游、
 // 探总长、建响应，再用 Drogon 的异步流逐块推送。IO 线程只做参数解析与入队。
@@ -57,13 +56,9 @@ ResponsePtr error_response(const media_library::Error &error);
 ResponsePtr error_response_for(Protocol protocol,
                                const media_library::Error &error);
 
-// 播放会话出流（/api/v1/playback/<id>/stream）。只有原生门面用到。
-void serve_session_async(const RequestPtr &req, const std::string &session_id,
-                         bool head_only, AsyncCallback callback);
-
-// 一步式无状态出流：open_stream_for -> prepare -> push。给只认「一个 URL
-// 出音频」的旧客户端（/api/v1/tracks/<ref>/stream、Jellyfin /Audio/...、
-// Subsonic stream/download）用。
+// 一步式无状态出流：MediaRouter::resolve_stream(OpenStream) -> prepare -> push。
+// 给只认「一个 URL 出音频」的旧客户端（/api/v1/tracks/<ref>/stream、
+// Jellyfin /Audio/...、Subsonic stream/download）用。
 void serve_track_async(const RequestPtr &req,
                        const media_library::TrackRef &track, bool head_only,
                        Protocol protocol, AsyncCallback callback);
