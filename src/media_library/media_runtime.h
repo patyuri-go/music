@@ -2,6 +2,7 @@
 #define MEDIA_LIBRARY_MEDIA_RUNTIME_H
 
 #include "media_library/artwork.h"
+#include "cache/cache_library.h"
 #include "media_library/entity_link.h"
 #include "media_library/library.h"
 #include "media_library/media_router.h"
@@ -54,7 +55,16 @@ struct PriorityOrder {
 void initialize_media_runtime(std::vector<LibrarySetup> libraries,
                               const std::vector<PriorityOrder> &orders);
 
+// 带共享图片缓存的组合根。缓存库在这里创建、初始化并注入每个实现了
+// CacheLibraryAware 的库；初始化失败只降级为不缓存，不阻断启动。
+void initialize_media_runtime(std::vector<LibrarySetup> libraries,
+                              const std::vector<PriorityOrder> &orders,
+                              const CacheLibraryOptions &cache_options);
+
 bool media_runtime_initialized() noexcept;
+
+// 共享图片缓存库；未初始化或缓存初始化失败时为空。
+std::shared_ptr<CacheLibrary> cache_library_ptr() noexcept;
 
 // 返回空表示运行期尚未初始化。HTTP 层用这个判断，避免异常穿过请求处理。
 std::shared_ptr<MediaRouter> media_router_ptr() noexcept;

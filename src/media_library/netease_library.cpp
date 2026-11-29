@@ -1,6 +1,7 @@
 #include "media_library/netease_library.h"
 
 #include "api/api-enhanced/ids.h"
+#include "cache/artwork_cache.h"
 #include "media_library/byte_stream.h"
 #include "media_library/lyric_parser.h"
 
@@ -234,10 +235,15 @@ bool contains_name(const std::vector<AlbumArtistLink> &links,
 
 NeteaseLibrary::NeteaseLibrary(
     std::string library_id, std::string display_name,
-    std::shared_ptr<api_enhanced::NeteaseClient> client, std::string uid)
+    std::shared_ptr<api_enhanced::NeteaseClient> client, std::string uid,
+    std::shared_ptr<CacheLibrary> cache)
     : library_id_(std::move(library_id)),
       display_name_(std::move(display_name)), client_(std::move(client)),
-      uid_(std::move(uid)) {}
+      uid_(std::move(uid)), cache_library_(std::move(cache)) {}
+
+void NeteaseLibrary::set_cache_library(std::shared_ptr<CacheLibrary> cache) {
+  cache_library_ = std::move(cache);
+}
 
 void NeteaseLibrary::initialize() {
   auto self = shared_from_this();
@@ -1116,42 +1122,84 @@ Result<ResolvedStream>
 NeteaseLibrary::artwork_location(const ArtworkRef &ref, StreamIntent intent,
                                  const CallContext &ctx) {
   using R = Result<ResolvedStream>;
-  const std::optional<std::string> picture = picture_of(ref.owner, ctx);
-  if (!picture.has_value() || picture->empty()) {
-    return R::failure(
-        Error::make(ErrorCode::NotFound, "netease artwork not found"));
+
+  // 已带有 URL 哈希时不要在命中路径上再查一次封面 URL；只有 tag 缺失时
+  // 才需要先取一次 picture 计算它。
+  std::string cache_tag = ref.cache_tag;
+  if (cache_tag.empty()) {
+    const std::optional<std::string> picture = picture_of(ref.owner, ctx);
+    if (!picture.has_value() || picture->empty()) {
+      return R::failure(
+          Error::make(ErrorCode::NotFound, "netease artwork not found"));
+    }
+    cache_tag = cache_tag_of(*picture);
   }
 
+  const std::string mime = "image/jpeg";
   StreamMetadata metadata;
   metadata.owner = ref.owner;
-  metadata.mime_type = "image/jpeg";
+  metadata.mime_type = mime;
   metadata.content_length = -1; // 远端封面长度未知，OpenStream 探测后再补
   metadata.range_supported = true;
-  metadata.cache_tag = ref.cache_tag;
+  metadata.cache_tag = cache_tag;
 
   if (intent == StreamIntent::MetadataOnly) {
     return R::success(ResolvedStream{std::move(metadata), nullptr});
   }
 
   const std::int64_t timeout = open_timeout_for(ctx, 8000);
-  auto probe = make_http_stream(*picture, metadata.mime_type, std::nullopt,
-                                metadata.range_supported, timeout, 0);
-  if (!probe.ok()) {
-    return R::failure(probe.error());
+  // source 懒打开：命中时完全不请求网易云元数据；未命中才取 picture URL。
+  auto source_factory = [this, owner = ref.owner, ctx, mime, timeout]()
+      -> Result<std::unique_ptr<ByteStream>> {
+    const std::optional<std::string> picture = picture_of(owner, ctx);
+    if (!picture.has_value() || picture->empty()) {
+      return Result<std::unique_ptr<ByteStream>>::failure(Error::make(
+          ErrorCode::NotFound, "netease artwork not found"));
+    }
+    return make_http_stream(*picture, mime, std::nullopt, true, timeout, 0);
+  };
+
+  std::unique_ptr<ByteStream> stream;
+  std::shared_ptr<CacheLibrary> cache = cache_library_;
+  if (cache != nullptr && cache->enabled()) {
+    const ImageCacheDescriptor descriptor = image_cache_descriptor_for(ref);
+    auto opened = cache->open(descriptor, cache_tag, source_factory, mime);
+    if (opened.ok()) {
+      stream = std::move(opened).value();
+    } else {
+      // 缓存层失败不能影响出图：回退到源流。
+      auto direct = source_factory();
+      if (!direct.ok()) {
+        return R::failure(direct.error());
+      }
+      stream = std::move(direct).value();
+    }
+  } else {
+    auto direct = source_factory();
+    if (!direct.ok()) {
+      return R::failure(direct.error());
+    }
+    stream = std::move(direct).value();
   }
-  const Status ready = probe.value()->prepare();
+
+  if (stream == nullptr) {
+    return R::failure(
+        Error::make(ErrorCode::Internal, "artwork stream is not available"));
+  }
+  const Status ready = stream->prepare();
   if (!ready.ok()) {
     return R::failure(ready.error());
   }
-  const StreamInfo info = probe.value()->info();
-  if (info.size_bytes > 0) {
+  const StreamInfo info = stream->info();
+  if (info.size_bytes >= 0) {
     metadata.content_length = info.size_bytes;
   }
   if (!info.mime_type.empty()) {
     metadata.mime_type = info.mime_type;
   }
+  metadata.range_supported = info.seekable;
   return R::success(
-      ResolvedStream{std::move(metadata), std::move(probe).value()});
+      ResolvedStream{std::move(metadata), std::move(stream)});
 }
 
 Result<Lyrics> NeteaseLibrary::get_lyrics(const TrackRef &ref,
@@ -1339,7 +1387,8 @@ make_netease_library(const std::string &library_id,
                      const std::string &display_name,
                      const api_enhanced::NeteaseTransportOptions &transport,
                      const api_enhanced::NeteaseClientOptions &client_options,
-                     const std::string &uid) {
+                     const std::string &uid,
+                     std::shared_ptr<CacheLibrary> cache) {
   auto http = api_enhanced::make_http_transport(transport);
   if (http == nullptr) {
     return Result<std::shared_ptr<NeteaseLibrary>>::failure(
@@ -1358,8 +1407,8 @@ make_netease_library(const std::string &library_id,
 
   auto client = std::make_shared<api_enhanced::NeteaseClient>(
       std::move(throttled), client_options);
-  auto library = std::make_shared<NeteaseLibrary>(library_id, display_name,
-                                                  std::move(client), uid);
+  auto library = std::make_shared<NeteaseLibrary>(
+      library_id, display_name, std::move(client), uid, std::move(cache));
   library->initialize();
   library->probe_health(CallContext{});
 

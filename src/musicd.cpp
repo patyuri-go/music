@@ -7,7 +7,6 @@
 #include "db.h"
 #include "http_server.h"
 #include "http_util.h"
-#include "image_cache.h"
 #include "jellyfin.h"
 #include "api/subsonic/subsonic.h"
 #include "media_library/error.h"
@@ -493,18 +492,14 @@ int main(int argc, char *argv[]) {
               << std::endl;
   }
 
-  image_cache::Options cache_options;
+  // 图片缓存的配置在这里汇总；实际 CacheLibrary 由 MediaRuntime 创建并
+  // 注入 LocalLibrary / NeteaseLibrary。
+  media_library::CacheLibraryOptions cache_options;
   cache_options.enabled = cfg.image_cache.enabled;
-  cache_options.dir = cfg.image_cache.dir;
+  cache_options.directory = cfg.image_cache.dir;
   cache_options.max_bytes = cfg.image_cache.max_bytes;
-  cache_options.max_file_bytes = cfg.image_cache.max_file_bytes;
   cache_options.ttl_days = cfg.image_cache.ttl_days;
   cache_options.gc_interval_seconds = cfg.image_cache.gc_interval_seconds;
-  cache_options.revalidate_seconds = cfg.image_cache.revalidate_seconds;
-  std::string cache_error;
-  if (!image_cache::init(cache_options, cache_error)) {
-    std::cerr << "[image_cache] disabled: " << cache_error << std::endl;
-  }
 
   // 主服务与 Jellyfin 兼容层共用同一个 Library 对象。
   try {
@@ -573,7 +568,7 @@ transport.min_request_interval_ms = cfg.netease.min_request_interval_ms;
 
   try {
     media_library::initialize_media_runtime(std::move(setups),
-                                            priority_orders);
+                                            priority_orders, cache_options);
   } catch (const std::exception &e) {
     std::cerr << "[fatal] 媒体库路由初始化失败: " << e.what() << std::endl;
     return 1;
@@ -1322,6 +1317,5 @@ transport.min_request_interval_ms = cfg.netease.min_request_interval_ms;
   storage_client::shutdown();
   media_library::shutdown_media_runtime();
   media_library::shutdown_library();
-  image_cache::shutdown();
   return 0;
 }

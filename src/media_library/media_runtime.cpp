@@ -15,6 +15,7 @@ namespace media_library {
 namespace {
 
 struct Runtime {
+  std::shared_ptr<CacheLibrary> cache_library;
   std::shared_ptr<LibraryRegistry> registry;
   std::shared_ptr<AspectPriority> aspect_priority;
   std::shared_ptr<EntityLinkResolver> links;
@@ -38,13 +39,22 @@ Runtime &state() {
 } // namespace
 
 void initialize_media_runtime_impl(std::vector<LibrarySetup> libraries,
-                                   const std::vector<PriorityOrder> &orders) {
+                                   const std::vector<PriorityOrder> &orders,
+                                   const CacheLibraryOptions &cache_options) {
   if (libraries.empty()) {
     throw std::invalid_argument(
         "initialize_media_runtime: no library to register");
   }
 
   Runtime next;
+  auto cache = std::make_shared<CacheLibrary>(cache_options);
+  std::string cache_error;
+  if (!cache->init(cache_error)) {
+    // 缓存失败只降级为不缓存：媒体库仍然可用。
+    std::cerr << "[cache] disabled: " << cache_error << std::endl;
+  } else {
+    next.cache_library = std::move(cache);
+  }
   next.registry = make_library_registry();
 
   for (LibrarySetup &setup : libraries) {
@@ -55,6 +65,11 @@ void initialize_media_runtime_impl(std::vector<LibrarySetup> libraries,
     if (setup.options.library_id.empty()) {
       throw std::invalid_argument(
           "initialize_media_runtime: library_id is empty");
+    }
+
+    // 共享缓存必须在 HTTP 启动前注入；库构造后、注册前是唯一安全窗口。
+    if (auto *aware = dynamic_cast<CacheLibraryAware *>(setup.library.get())) {
+      aware->set_cache_library(next.cache_library);
     }
 
     LibraryRegistration registration;
@@ -133,12 +148,25 @@ void initialize_media_runtime_impl(std::vector<LibrarySetup> libraries,
 
 void initialize_media_runtime(std::vector<LibrarySetup> libraries,
                               const std::vector<PriorityOrder> &orders) {
-  initialize_media_runtime_impl(std::move(libraries), orders);
+  CacheLibraryOptions options;
+  options.enabled = false;
+  initialize_media_runtime_impl(std::move(libraries), orders, options);
+}
+
+void initialize_media_runtime(std::vector<LibrarySetup> libraries,
+                              const std::vector<PriorityOrder> &orders,
+                              const CacheLibraryOptions &cache_options) {
+  initialize_media_runtime_impl(std::move(libraries), orders, cache_options);
 }
 
 bool media_runtime_initialized() noexcept {
   std::lock_guard<std::mutex> lock(mutex());
   return state().media_router != nullptr;
+}
+
+std::shared_ptr<CacheLibrary> cache_library_ptr() noexcept {
+  std::lock_guard<std::mutex> lock(mutex());
+  return state().cache_library;
 }
 
 std::shared_ptr<MediaRouter> media_router_ptr() noexcept {
@@ -288,6 +316,9 @@ void shutdown_media_runtime() noexcept {
   // 关闭动作放在锁外：close() 可能阻塞，也可能回调注册表。
   if (previous.registry != nullptr) {
     previous.registry->shutdown();
+  }
+  if (previous.cache_library != nullptr) {
+    previous.cache_library->shutdown();
   }
 }
 

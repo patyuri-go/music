@@ -1,6 +1,7 @@
 # 单元测试（GTest）。
 #
-# 这里的测试只依赖纯函数，不读 config.json、不连数据库、不访问网络；
+# 这里的测试不读 config.json、不连主库、不访问网络；缓存库用例只使用
+# 每个用例自己的临时目录与临时 SQLite 文件。
 # 后续新增模块测试时，把源文件加到 unit_tests 即可，CTest 会自动发现用例。
 
 # jsoncpp 是网易云客户端的直接依赖；生产构建通过 Drogon 传递拿到它，
@@ -17,13 +18,27 @@ add_executable(unit_tests
   ./http_stream_buffer_test.cpp
   ./stream_plan_test.cpp
   ./stream_scheduler_test.cpp
+  ./cache_library_test.cpp
+  ./artwork_cache_test.cpp
+  ./netease_artwork_cache_test.cpp
   ${PROJECT_SOURCE_DIR}/src/api/api-enhanced/client.cpp
+  ${PROJECT_SOURCE_DIR}/src/api/api-enhanced/ids.cpp
+  ${PROJECT_SOURCE_DIR}/src/api/api-enhanced/transport.cpp
   ${PROJECT_SOURCE_DIR}/src/json_util.cpp
+  ${PROJECT_SOURCE_DIR}/src/db.cpp
+  ${PROJECT_SOURCE_DIR}/src/db/session.cpp
+  ${PROJECT_SOURCE_DIR}/src/db/soci_session.cpp
   ${PROJECT_SOURCE_DIR}/src/media_library/source_ref.cpp
   ${PROJECT_SOURCE_DIR}/src/media_library/aspect.cpp
   ${PROJECT_SOURCE_DIR}/src/media_library/registry.cpp
   ${PROJECT_SOURCE_DIR}/src/media_library/router.cpp
   ${PROJECT_SOURCE_DIR}/src/media_library/byte_stream.cpp
+  ${PROJECT_SOURCE_DIR}/src/cache/artwork_cache.cpp
+  ${PROJECT_SOURCE_DIR}/src/cache/cache_descriptor.cpp
+  ${PROJECT_SOURCE_DIR}/src/cache/cache_library.cpp
+  ${PROJECT_SOURCE_DIR}/src/media_library/lyric_parser.cpp
+  ${PROJECT_SOURCE_DIR}/src/media_library/netease_library.cpp
+  ${PROJECT_SOURCE_DIR}/src/cache/sha256.cpp
   ${PROJECT_SOURCE_DIR}/src/http_client.cpp
   ${PROJECT_SOURCE_DIR}/src/http_stream_buffer.cpp
   ${PROJECT_SOURCE_DIR}/src/stream_plan.cpp
@@ -40,6 +55,9 @@ target_link_libraries(unit_tests PRIVATE
   JsonCpp::JsonCpp
   pugixml::pugixml
   CURL::libcurl
+  SOCI::SOCI
+  unofficial::sqlite3::sqlite3
+  OpenSSL::Crypto
 )
 
 set_target_properties(unit_tests PROPERTIES

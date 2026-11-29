@@ -2,12 +2,14 @@
 #define MEDIA_LIBRARY_LOCAL_LIBRARY_H
 
 #include "media_library/domain.h"
+#include "cache/cache_library.h"
 #include "media_library/library.h"
 #include "media_library/snapshot.h"
 
 #include "database.h"
 #include "db/session.h"
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -25,9 +27,11 @@ class LocalLibrary : public Library,
                      public LyricsProvider,
                      public ArtworkProvider,
                      public ArtworkBytes,
+                     public CacheLibraryAware,
                      public std::enable_shared_from_this<LocalLibrary> {
 public:
-  LocalLibrary(std::string library_id, std::string display_name);
+  LocalLibrary(std::string library_id, std::string display_name,
+               std::shared_ptr<CacheLibrary> cache = nullptr);
 
   // 必须在 make_shared 之后调用：注册能力接口。
   void initialize();
@@ -87,6 +91,8 @@ public:
                                           StreamIntent intent,
                                           const CallContext &ctx) override;
 
+  void set_cache_library(std::shared_ptr<CacheLibrary> cache) override;
+
   // 封面文件路径；仅传输层使用。
   std::optional<std::string> artwork_path(const SourceRef &owner) const;
 
@@ -134,6 +140,8 @@ private:
   std::string cover_path_of(const SourceRef &owner) const;
   std::string library_id_;
   std::string display_name_;
+  // 共享图片缓存；由 MediaRuntime 注入，可为空（不缓存）。
+  std::shared_ptr<CacheLibrary> cache_library_;
   // 每次取当前线程的主库会话；不能缓存引用，session 是 thread_local。
   db::Session &db() const;
 };

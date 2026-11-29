@@ -13,10 +13,8 @@ struct ImageCacheConfig {
   bool enabled{true};
   fs::path dir{"./img_tmp"};
   std::uintmax_t max_bytes{2ull * 1024 * 1024 * 1024};
-  std::uintmax_t max_file_bytes{20ull * 1024 * 1024};
   int ttl_days{30};
   int gc_interval_seconds{3600};
-  int revalidate_seconds{300};
 };
 
 // 本地媒体库：全局只允许一个，id 可配（默认 local-main）。
@@ -128,7 +126,7 @@ struct HttpStreamConfig {
   int upstream_buffer_bytes{1024 * 1024};
 };
 
-// 主库配置。主库只支持 PostgreSQL；SQLite 仅用于图片缓存索引
+// 主库配置。主库只支持 PostgreSQL；SQLite 仅用于本地缓存库
 // （见 db::openSqliteSession）。
 struct DatabaseConfig {
   DatabasePostgresConfig postgres;

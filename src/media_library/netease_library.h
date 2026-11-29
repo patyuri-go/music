@@ -3,6 +3,7 @@
 
 #include "api/api-enhanced/client.h"
 #include "api/api-enhanced/transport.h"
+#include "cache/cache_library.h"
 #include "media_library/domain.h"
 #include "media_library/error.h"
 #include "media_library/library.h"
@@ -33,11 +34,13 @@ class NeteaseLibrary : public Library,
                        public ArtworkProvider,
                        public ArtworkBytes,
                        public PlaylistReader,
+                       public CacheLibraryAware,
                        public std::enable_shared_from_this<NeteaseLibrary> {
 public:
   NeteaseLibrary(std::string library_id, std::string display_name,
                  std::shared_ptr<api_enhanced::NeteaseClient> client,
-                 std::string uid = {});
+                 std::string uid = {},
+                 std::shared_ptr<CacheLibrary> cache = nullptr);
 
   // 必须在 make_shared 之后调用：内部要 shared_from_this 注册能力。
   void initialize();
@@ -93,6 +96,8 @@ public:
                                           StreamIntent intent,
                                           const CallContext &ctx) override;
 
+  void set_cache_library(std::shared_ptr<CacheLibrary> cache) override;
+
   // 探测一次登录状态并写入内部健康快照，供 media_runtime 作为注册初始健康。
   // 不抛异常：探测失败只是把库标成 Unavailable。
   void probe_health(const CallContext &ctx);
@@ -120,6 +125,8 @@ private:
   std::shared_ptr<api_enhanced::NeteaseClient> client_;
   // 「我的歌单」需要的用户 id；留空则 list_playlists 明确报 InvalidRequest。
   std::string uid_;
+  // 共享图片缓存；由 MediaRuntime 注入，可为空（不缓存）。
+  std::shared_ptr<CacheLibrary> cache_library_;
 
   mutable std::mutex mutex_;
   HealthSnapshot health_;
@@ -134,7 +141,8 @@ make_netease_library(const std::string &library_id,
                      const std::string &display_name,
                      const api_enhanced::NeteaseTransportOptions &transport,
                      const api_enhanced::NeteaseClientOptions &client,
-                     const std::string &uid = {});
+                     const std::string &uid = {},
+                     std::shared_ptr<CacheLibrary> cache = nullptr);
 
 } // namespace media_library
 

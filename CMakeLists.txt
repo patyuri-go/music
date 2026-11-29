@@ -66,7 +66,6 @@ add_executable(musicd
   ./src/schema.cpp
   ./src/schema_pg.cpp
   ./src/storage.cpp
-  ./src/image_cache.cpp
   ./src/database.cpp
   ./src/service.cpp
   ./src/metadata.cpp
@@ -88,6 +87,10 @@ add_executable(musicd
   ./src/media_library/library_directory.cpp
   ./src/media_library/byte_stream.cpp
   ./src/media_library/artwork.cpp
+  ./src/cache/artwork_cache.cpp
+  ./src/cache/cache_descriptor.cpp
+  ./src/cache/cache_library.cpp
+  ./src/cache/sha256.cpp
   ./src/media_library/netease_library.cpp
   ./src/media_library/lyric_parser.cpp
   ./src/tools/lyrics_ttml.cpp

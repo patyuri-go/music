@@ -3,13 +3,13 @@
 #include "config.h"
 #include "db.h"
 #include "http_util.h"
-#include "image_cache.h"
 #include "storage_client.h"
 #include "schema.h"
 #include "storage.h"
 
 #include "api/playlist/playlist.h"
 #include "json_util.h"
+#include "cache/artwork_cache.h"
 #include "media_library/byte_stream.h"
 #include "media_library/lyric_parser.h"
 
@@ -151,9 +151,15 @@ std::string text_at(const db::Row &row, std::size_t index) {
 
 } // namespace
 
-LocalLibrary::LocalLibrary(std::string library_id, std::string display_name)
+LocalLibrary::LocalLibrary(std::string library_id, std::string display_name,
+                           std::shared_ptr<CacheLibrary> cache)
     : library_id_(std::move(library_id)),
-      display_name_(std::move(display_name)) {}
+      display_name_(std::move(display_name)),
+      cache_library_(std::move(cache)) {}
+
+void LocalLibrary::set_cache_library(std::shared_ptr<CacheLibrary> cache) {
+  cache_library_ = std::move(cache);
+}
 
 void LocalLibrary::initialize() {
   auto self = shared_from_this();
@@ -1002,76 +1008,120 @@ LocalLibrary::artwork_location(const ArtworkRef &ref, StreamIntent intent,
     return R::failure(Error::make(ErrorCode::NotFound, "artwork not found"));
   }
 
+  // cover.path 是存储虚拟路径；先解析成真实文件。真实文件不存在时回退到
+  // 存储服务的实体 id（与旧取流顺序一致）。
+  const std::string resolved_path =
+      cover.path.empty() ? std::string{} : storage::resolve(cover.path);
+  std::error_code ec;
+  const bool local_file = !resolved_path.empty() &&
+                          std::filesystem::is_regular_file(resolved_path, ec) &&
+                          !ec;
+
+  std::string mime = "image/jpeg";
+  std::int64_t content_length = -1;
+  std::string cache_tag;
+  if (local_file) {
+    const std::string detected =
+        http_util::mimeType(std::filesystem::path(resolved_path));
+    if (!detected.empty()) {
+      mime = detected;
+    }
+    const std::uintmax_t size = std::filesystem::file_size(resolved_path, ec);
+    if (!ec) {
+      content_length = static_cast<std::int64_t>(size);
+    }
+    if (const auto tag = local_file_cache_tag(resolved_path)) {
+      cache_tag = *tag;
+    }
+  } else if (!cover.entity_id.empty()) {
+    // 存储服务按实体 id 提供内容；实体 id 是比虚拟路径更稳定的身份。
+    cache_tag = std::to_string(std::hash<std::string>{}(cover.entity_id));
+  }
+  if (cache_tag.empty()) {
+    cache_tag = ref.cache_tag;
+  }
+  if (cache_tag.empty()) {
+    const std::string identity = local_file
+                                     ? resolved_path
+                                     : (cover.entity_id.empty() ? cover.path
+                                                                : cover.entity_id);
+    cache_tag = std::to_string(std::hash<std::string>{}(identity));
+  }
+
   StreamMetadata metadata;
   metadata.owner = ref.owner;
+  metadata.mime_type = mime;
+  metadata.content_length = content_length;
   metadata.range_supported = true;
-  metadata.cache_tag = ref.cache_tag;
+  metadata.cache_tag = cache_tag;
 
-  // 缓存优先：命中时直接返回本地文件流；MetadataOnly 只返回元数据。
-  if (!cover.path.empty()) {
-    if (auto cache = image_cache::get()) {
-      std::string error;
-      if (const auto hit = cache->ensure(cover.path, "original", error)) {
-        const std::string mime =
-            http_util::mimeType(std::filesystem::path(*hit));
-        metadata.mime_type = mime;
-        std::error_code ec;
-        const std::uintmax_t size = std::filesystem::file_size(*hit, ec);
-        if (!ec) {
-          metadata.content_length = static_cast<std::int64_t>(size);
-        }
-        if (intent == StreamIntent::MetadataOnly) {
-          return R::success(ResolvedStream{std::move(metadata), nullptr});
-        }
-        auto stream = make_file_stream(hit->string(), mime);
-        if (stream.ok()) {
-          return R::success(
-              ResolvedStream{std::move(metadata), std::move(stream).value()});
-        }
-        // 缓存文件打不开时回退到存储服务的原始封面。
-        metadata = StreamMetadata{};
-        metadata.owner = ref.owner;
-        metadata.range_supported = true;
-        metadata.cache_tag = ref.cache_tag;
-      }
-      // 缓存生成失败不影响出图：回退到存储服务的原始封面。
-    }
-  }
-
-  if (cover.entity_id.empty()) {
-    return R::failure(
-        Error::make(ErrorCode::NotFound, "album has no entity id"));
-  }
-  if (!storage_client::enabled()) {
-    return R::failure(Error::make(
-        ErrorCode::ProviderUnavailable, "storage service is not configured"));
-  }
-
+  // MetadataOnly 不打开缓存，也不建立上游连接。
   if (intent == StreamIntent::MetadataOnly) {
     return R::success(ResolvedStream{std::move(metadata), nullptr});
   }
 
-  const std::string locator = storage_client::content_url(cover.entity_id);
+  if (!local_file && cover.entity_id.empty()) {
+    return R::failure(
+        Error::make(ErrorCode::NotFound, "album has no entity id"));
+  }
+  if (!local_file && !storage_client::enabled()) {
+    return R::failure(Error::make(
+        ErrorCode::ProviderUnavailable, "storage service is not configured"));
+  }
+
   const std::int64_t timeout =
       open_timeout_for(ctx, storage_client::timeout_ms());
-  auto probe = make_http_stream(locator, metadata.mime_type, std::nullopt,
-                                metadata.range_supported, timeout, 5);
-  if (!probe.ok()) {
-    return R::failure(probe.error());
+  const std::string locator =
+      local_file ? std::string{} : storage_client::content_url(cover.entity_id);
+  auto source_factory = [local_file, resolved_path, locator, mime, timeout]()
+      -> Result<std::unique_ptr<ByteStream>> {
+    if (local_file) {
+      return make_file_stream(resolved_path, mime);
+    }
+    return make_http_stream(locator, mime, std::nullopt, true, timeout, 5);
+  };
+
+  std::unique_ptr<ByteStream> stream;
+  std::shared_ptr<CacheLibrary> cache = cache_library_;
+  if (cache != nullptr && cache->enabled()) {
+    const ImageCacheDescriptor descriptor = image_cache_descriptor_for(ref);
+    auto opened = cache->open(descriptor, cache_tag, source_factory, mime);
+    if (opened.ok()) {
+      stream = std::move(opened).value();
+    } else {
+      // 缓存层失败不能影响出图：回退到源流。
+      auto direct = source_factory();
+      if (!direct.ok()) {
+        return R::failure(direct.error());
+      }
+      stream = std::move(direct).value();
+    }
+  } else {
+    auto direct = source_factory();
+    if (!direct.ok()) {
+      return R::failure(direct.error());
+    }
+    stream = std::move(direct).value();
   }
-  const Status ready = probe.value()->prepare();
+
+  if (stream == nullptr) {
+    return R::failure(
+        Error::make(ErrorCode::Internal, "artwork stream is not available"));
+  }
+  const Status ready = stream->prepare();
   if (!ready.ok()) {
     return R::failure(ready.error());
   }
-  const StreamInfo info = probe.value()->info();
-  if (info.size_bytes > 0) {
-    metadata.content_length = info.size_bytes;
-  }
+  const StreamInfo info = stream->info();
   if (!info.mime_type.empty()) {
     metadata.mime_type = info.mime_type;
   }
+  if (info.size_bytes >= 0) {
+    metadata.content_length = info.size_bytes;
+  }
+  metadata.range_supported = info.seekable;
   return R::success(
-      ResolvedStream{std::move(metadata), std::move(probe).value()});
+      ResolvedStream{std::move(metadata), std::move(stream)});
 }
 
 CatalogSnapshot LocalLibrary::snapshot() {

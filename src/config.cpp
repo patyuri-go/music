@@ -250,13 +250,6 @@ const Config &load(const std::string &file) {
               static_cast<std::uintmax_t>(value);
         }
       }
-      if (cache.isMember("max_file_bytes")) {
-        const long long value = cache["max_file_bytes"].asInt64();
-        if (value >= 0) {
-          loaded.image_cache.max_file_bytes =
-              static_cast<std::uintmax_t>(value);
-        }
-      }
       if (cache.isMember("ttl_days")) {
         loaded.image_cache.ttl_days =
             static_cast<int>(cache["ttl_days"].asInt64());
@@ -264,10 +257,6 @@ const Config &load(const std::string &file) {
       if (cache.isMember("gc_interval_seconds")) {
         loaded.image_cache.gc_interval_seconds =
             static_cast<int>(cache["gc_interval_seconds"].asInt64());
-      }
-      if (cache.isMember("revalidate_seconds")) {
-        loaded.image_cache.revalidate_seconds =
-            static_cast<int>(cache["revalidate_seconds"].asInt64());
       }
     }
     if (json.isMember("http_stream")) {
@@ -574,9 +563,6 @@ const Config &load(const std::string &file) {
   }
   if (loaded.image_cache.gc_interval_seconds < 1) {
     throw std::runtime_error("image_cache.gc_interval_seconds 必须为正数");
-  }
-  if (loaded.image_cache.revalidate_seconds < 0) {
-    throw std::runtime_error("image_cache.revalidate_seconds 不能为负数");
   }
   if (loaded.http_stream.audio_workers < 1 ||
       loaded.http_stream.audio_workers > 64) {

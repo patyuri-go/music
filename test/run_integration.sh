@@ -77,6 +77,13 @@ if [[ $SOURCE_CONFIG_MISSING -eq 1 ]]; then
     { "type": "netease", "id": "netease-main", "enabled": true,
       "api_base": "http://127.0.0.1:3000", "uid": 17688534379 }
   ],
+  "image_cache": {
+    "enabled": true,
+    "dir": "./img_tmp",
+    "max_bytes": 2147483648,
+    "ttl_days": 30,
+    "gc_interval_seconds": 3600
+  },
   "library_priority": [
     { "aspect": "stream", "priority": ["netease-main", "local-main"] }
   ]
@@ -123,6 +130,7 @@ sed \
   -e "s/\"port\":[[:space:]]*4533/\"port\": 14533/" \
   -e "s/\"storage_port\":[[:space:]]*[0-9]\+/\"storage_port\": $STORAGE_PORT/" \
   -e "s/\"storage_timeout_ms\":[[:space:]]*[0-9]\+/\"storage_timeout_ms\": 1200/" \
+  -e "s#\"dir\":[[:space:]]*\"\./img_tmp\"#\"dir\": \"$TMP_DIR/cache\"#" \
   -e "s#postgresql://[^\"]*#postgresql://127.0.0.1:$PG_PORT/music#" \
   -e "s#\"api_base\":[[:space:]]*\"[^\"]*\"#\"api_base\": \"http://127.0.0.1:$NETEASE_PORT\"#" \
   "$SOURCE_CONFIG" > "$TMP_CONFIG"

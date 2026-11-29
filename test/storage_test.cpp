@@ -187,6 +187,19 @@ int main(int argc, char **argv) {
   check(cached.header("cache-control").find("max-age") != std::string::npos,
         "304 保留 Cache-Control");
 
+  // 首次 GET 已填缓存：把存储实体切到 500 后再次无条件取图，应仍从缓存
+  // 返回完整字节；否则会暴露为 503/空 body。
+  const std::string album_entity = env("FIXTURE_ALBUM_ENTITY");
+  control(cfg, album_entity, "{\"status\":500}");
+  const Response cache_hit =
+      get(cfg, "/api/album/" + album_ref + "/cover");
+  check(cache_hit.status == 200,
+        "缓存命中不访问上游 -> 200（实际 " +
+            std::to_string(cache_hit.status) + "）");
+  check(cache_hit.body == cover.body, "缓存命中字节与首次一致");
+  check(cache_hit.header("etag") == cover_etag, "缓存命中保留 ETag");
+  resetStorage(cfg);
+
   std::cout << "\n== 空 entity_id 硬失败 ==\n";
   // 12 号曲目挂到了跨库链接上（见 cross_library_test），这里用 14 号：
   // 同样 entity_id 为 NULL，但没有链接，所以仍应硬失败。

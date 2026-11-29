@@ -18,9 +18,10 @@ std::shared_ptr<LocalLibrary> &runtime_holder() {
 
 } // namespace
 
-void initialize_library(std::string library_id, std::string display_name) {
-  auto created = std::make_shared<LocalLibrary>(std::move(library_id),
-                                               std::move(display_name));
+void initialize_library(std::string library_id, std::string display_name,
+                        std::shared_ptr<CacheLibrary> cache) {
+  auto created = std::make_shared<LocalLibrary>(
+      std::move(library_id), std::move(display_name), std::move(cache));
   created->initialize();
 
   std::lock_guard<std::mutex> lock(runtime_mutex());

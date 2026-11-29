@@ -22,7 +22,7 @@ void init(const config::DatabaseConfig &options);
 Session &mainSession();
 
 /// 打开一个独立的本地 SQLite 会话（不参与主库后端选择）。
-/// 只用于图片缓存索引（image_cache 的 index.db）。
+/// 用于缓存库等本地状态（不再用于旧 image_cache 的 index.db）。
 std::unique_ptr<Session> openSqliteSession(const std::string &path);
 
 /// 打开一个独立的 PostgreSQL 会话（不参与主库后端选择），
