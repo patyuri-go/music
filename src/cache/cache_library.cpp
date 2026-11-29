@@ -1042,8 +1042,7 @@ CacheLibrary::create(const ImageCacheDescriptor &desc, Overwrite overwrite) {
 }
 
 Result<std::unique_ptr<ByteStream>>
-CacheLibrary::open(const ImageCacheDescriptor &desc,
-                   std::string expected_cache_tag,
+CacheLibrary::open(const ImageCacheDescriptor &desc, std::string cache_tag,
                    SourceFactory source_factory, std::string mime_type) {
   if (!core_->ready.load()) {
     return Result<std::unique_ptr<ByteStream>>::failure(
@@ -1064,21 +1063,18 @@ CacheLibrary::open(const ImageCacheDescriptor &desc,
     }
   }
 
-  // 先把命中句柄释放掉，再创建写对象；写者自己的 match 句柄绝不能计入
-  // commit 冲突的 refcount。
+  // 命中直接读缓存，不再比较 cache_tag；tag 只作为新条目的 metadata 保存。
+  // 命中句柄在返回后由读流持有，写者不会在这里创建写对象。
   {
     auto matched = match(desc);
     if (matched.ok()) {
       std::shared_ptr<const CacheObject> object =
           std::move(matched).value();
-      if (expected_cache_tag.empty() ||
-          object->cache_tag() == expected_cache_tag) {
-        return object->open_read();
-      }
+      return object->open_read();
     }
   }
 
-  auto writer = create_writer(desc, Overwrite::Yes, expected_cache_tag);
+  auto writer = create_writer(desc, Overwrite::Yes, std::move(cache_tag));
   if (!writer.ok()) {
     return Result<std::unique_ptr<ByteStream>>::failure(writer.error());
   }

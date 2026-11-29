@@ -984,38 +984,6 @@ TEST(CacheTeeTest, CacheWriteFailureDoesNotBreakClientStream) {
   EXPECT_EQ(rowCount(library.database_path()), 0);
 }
 
-TEST(CacheTeeTest, TeeCommitConflictKeepsClientBytesAndOldEntry) {
-  const TempCacheDir dir;
-  CacheLibraryOptions options;
-  options.directory = dir.path();
-
-  CacheLibrary library(options);
-  std::string error;
-  ASSERT_TRUE(library.init(error)) << error;
-
-  const ImageCacheDescriptor desc{"owner:7", "primary"};
-  ASSERT_TRUE(commitViaOpen(library, desc, "old", "image/png", "v1"));
-
-  auto reader = library.match(desc);
-  ASSERT_TRUE(reader.ok()) << reader.error().message;
-
-  auto opened = library.open(desc, "v2", sourceFactory("new"), "image/png");
-  ASSERT_TRUE(opened.ok()) << opened.error().message;
-
-  std::string content;
-  ASSERT_TRUE(readAll(*opened.value(), content));
-  EXPECT_EQ(content, "new");
-
-  // commit 冲突只影响缓存；客户端字节完整，旧条目保持不变。
-  const auto entry = loadEntry(library.database_path(), desc);
-  ASSERT_TRUE(entry.has_value());
-  EXPECT_EQ(entry->bytes, 3);
-  EXPECT_EQ(entry->cache_tag, "v1");
-  EXPECT_EQ(readFile(entry->cache_file), "old");
-  EXPECT_EQ(rowCount(library.database_path()), 1);
-  EXPECT_EQ(countRegularFiles(dir.path() / "tmp"), 0u);
-}
-
 TEST(CacheTeeTest, MimeRoundTripsThroughCache) {
   const TempCacheDir dir;
   CacheLibraryOptions options;
@@ -1036,7 +1004,7 @@ TEST(CacheTeeTest, MimeRoundTripsThroughCache) {
   EXPECT_EQ(read.value()->info().mime_type, "image/webp");
 }
 
-TEST(CacheTeeTest, CacheTagMismatchTakesOverwritePath) {
+TEST(CacheTeeTest, CacheTagMismatchStillHitsExistingEntry) {
   const TempCacheDir dir;
   CacheLibraryOptions options;
   options.directory = dir.path();
@@ -1059,21 +1027,16 @@ TEST(CacheTeeTest, CacheTagMismatchTakesOverwritePath) {
 
   std::string content;
   ASSERT_TRUE(readAll(*opened.value(), content));
-  EXPECT_EQ(content, "new");
-  EXPECT_TRUE(probe->factory_called);
+  EXPECT_EQ(content, "old");
+  EXPECT_FALSE(probe->factory_called);
 
   const auto entry = loadEntry(library.database_path(), desc);
   ASSERT_TRUE(entry.has_value());
   EXPECT_EQ(entry->bytes, 3);
-  EXPECT_EQ(entry->cache_tag, "v2");
-  EXPECT_EQ(readFile(entry->cache_file), "new");
-
-  // 新 tag 命中时不再调用 source。
-  auto hit = library.open(desc, "v2", sourceFactory("unused"), "image/png");
-  ASSERT_TRUE(hit.ok()) << hit.error().message;
-  std::string hit_content;
-  ASSERT_TRUE(readAll(*hit.value(), hit_content));
-  EXPECT_EQ(hit_content, "new");
+  EXPECT_EQ(entry->cache_tag, "v1");
+  EXPECT_EQ(readFile(entry->cache_file), "old");
+  EXPECT_EQ(rowCount(library.database_path()), 1);
+  EXPECT_EQ(countRegularFiles(dir.path() / "tmp"), 0u);
 }
 
 TEST(CacheRefcountTest, GcSkipsLiveReaderAndEvictsAfterRelease) {

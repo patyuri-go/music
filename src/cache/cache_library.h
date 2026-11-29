@@ -72,12 +72,12 @@ public:
   virtual Result<std::shared_ptr<CacheObject>>
   create(const ImageCacheDescriptor &desc, Overwrite overwrite);
 
-  // 命中且 cache_tag 一致 -> 读缓存；未命中/tag 不一致 -> source_factory()
-  // 懒打开后返回 tee 写流。source_factory 在第一次需要 source 时调用。
+  // 命中 -> 直接读缓存；未命中 -> source_factory() 懒打开后返回 tee 写流。
+  // source_factory 在第一次需要 source 时调用。
   //
-  // 空 expected_cache_tag 表示不校验 tag（兼容只关心内容的调用方）。
+  // cache_tag 只作为新条目的 metadata 保存，不参与命中判断。
   virtual Result<std::unique_ptr<ByteStream>>
-  open(const ImageCacheDescriptor &desc, std::string expected_cache_tag,
+  open(const ImageCacheDescriptor &desc, std::string cache_tag,
        SourceFactory source_factory, std::string mime_type);
 
   virtual void gc();
