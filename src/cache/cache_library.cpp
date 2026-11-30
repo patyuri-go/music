@@ -1,5 +1,6 @@
 #include "cache/cache_library.h"
 
+#include "cache/sha256.h"
 #include "db.h"
 
 #include <atomic>
@@ -124,73 +125,160 @@ void removeOwnedFile(const fs::path &directory, const std::string &stored) {
   fs::remove(path, ec);
 }
 
-struct CacheRow {
-  std::string key;
-  std::string type;
+// 文件表：一行代表磁盘上一份按内容寻址的文件，被任意多个 descriptor 共享。
+struct CacheFileRow {
+  std::string content_sha256;
   std::string cache_file;
-  std::string mime_type;
   std::int64_t bytes = 0;
   std::int64_t created_at = 0;
   std::int64_t last_hit_at = 0;
 };
 
-std::optional<CacheRow> lookupRow(db::Session &database, const std::string &key,
-                                  const std::string &type) {
+// descriptor 表：一行代表一次「缓存什么」的查询，指向文件表的一行。
+struct CacheDescriptorRow {
+  std::string key;
+  std::string type;
+  std::string mime_type;
+  std::string content_sha256;
+  std::int64_t created_at = 0;
+};
+
+std::optional<CacheDescriptorRow>
+lookupDescriptor(db::Session &database, const std::string &key,
+                 const std::string &type) {
   const db::ResultSet result = database.query(
-      "SELECT key, type, cache_file, bytes, mime_type, "
-      "created_at, last_hit_at FROM cache_entries WHERE key=? AND type=?",
+      "SELECT key, type, mime_type, content_sha256, created_at "
+      "FROM cache_descriptors WHERE key=? AND type=?",
       {key, type});
   if (result.rows.empty()) {
     return std::nullopt;
   }
   const db::Row &row = result.rows.front();
-  CacheRow entry;
+  CacheDescriptorRow entry;
   entry.key = textAt(row, 0);
   entry.type = textAt(row, 1);
-  entry.cache_file = textAt(row, 2);
-  entry.bytes = intAt(row, 3);
-  entry.mime_type = textAt(row, 4);
-  entry.created_at = intAt(row, 5);
-  entry.last_hit_at = intAt(row, 6);
+  entry.mime_type = textAt(row, 2);
+  entry.content_sha256 = textAt(row, 3);
+  entry.created_at = intAt(row, 4);
+  return entry;
+}
+
+std::optional<CacheFileRow> lookupFile(db::Session &database,
+                                       const std::string &content_sha256) {
+  const db::ResultSet result = database.query(
+      "SELECT content_sha256, cache_file, bytes, created_at, last_hit_at "
+      "FROM cache_files WHERE content_sha256=?",
+      {content_sha256});
+  if (result.rows.empty()) {
+    return std::nullopt;
+  }
+  const db::Row &row = result.rows.front();
+  CacheFileRow entry;
+  entry.content_sha256 = textAt(row, 0);
+  entry.cache_file = textAt(row, 1);
+  entry.bytes = intAt(row, 2);
+  entry.created_at = intAt(row, 3);
+  entry.last_hit_at = intAt(row, 4);
   return entry;
 }
 
 void ensureSchema(db::Session &database) {
-  database.exec("CREATE TABLE IF NOT EXISTS cache_entries ("
-                "key TEXT PRIMARY KEY,"
-                "type TEXT NOT NULL,"
+  // 文件按内容寻址，可被多个 descriptor 共享；descriptor 只记录元数据。
+  database.exec("CREATE TABLE IF NOT EXISTS cache_files ("
+                "content_sha256 TEXT PRIMARY KEY,"
                 "cache_file TEXT NOT NULL,"
                 "bytes INTEGER NOT NULL,"
-                "mime_type TEXT NOT NULL DEFAULT '',"
                 "created_at INTEGER NOT NULL,"
                 "last_hit_at INTEGER NOT NULL)");
-  // GC 两条路径：按类型 + 最近命中淘汰；按类型扫描字节数做容量统计。
-  database.exec("CREATE INDEX IF NOT EXISTS idx_cache_entries_type_hit "
-                "ON cache_entries(type, last_hit_at)");
-  database.exec("CREATE INDEX IF NOT EXISTS idx_cache_entries_type_bytes "
-                "ON cache_entries(type, bytes)");
-  const db::ResultSet version = database.query("PRAGMA user_version");
-  const int value =
-      version.rows.empty() ? 0 : static_cast<int>(intAt(version.rows.front(), 0));
-  if (value == 0) {
-    database.exec("PRAGMA user_version=1");
-  }
+  database.exec("CREATE TABLE IF NOT EXISTS cache_descriptors ("
+                "key TEXT PRIMARY KEY,"
+                "type TEXT NOT NULL,"
+                "mime_type TEXT NOT NULL DEFAULT '',"
+                "content_sha256 TEXT NOT NULL,"
+                "created_at INTEGER NOT NULL)");
+  database.exec("CREATE INDEX IF NOT EXISTS idx_cache_files_hit "
+                "ON cache_files(last_hit_at)");
+  database.exec("CREATE INDEX IF NOT EXISTS idx_cache_descriptors_file "
+                "ON cache_descriptors(content_sha256)");
 }
+
+// 文件级引用表：句柄通过 RAII 的 FileRef 计数，GC 只清理没有句柄的文件。
+// 与 descriptor 无关，因为同一份内容可能被多个 descriptor 共享。
+class FileRefTable {
+public:
+  std::shared_ptr<const std::string> acquire(const std::string &path) {
+    const std::string key = canonicalString(path);
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto it = refs_.find(key);
+    if (it != refs_.end()) {
+      if (auto live = it->second.lock()) {
+        return live;
+      }
+    }
+    auto ref = std::make_shared<const std::string>(key);
+    refs_[key] = ref;
+    return ref;
+  }
+
+  // 表中只保留 weak_ptr，自己 lock 一份算出 use_count：>1 说明还有句柄。
+  bool referenced(const std::string &path) const {
+    const std::string key = canonicalString(path);
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto it = refs_.find(key);
+    if (it == refs_.end()) {
+      return false;
+    }
+    const auto live = it->second.lock();
+    if (!live) {
+      refs_.erase(it);
+      return false;
+    }
+    return live.use_count() > 1;
+  }
+
+  std::set<std::string> liveFiles() const {
+    std::set<std::string> files;
+    std::lock_guard<std::mutex> lock(mu_);
+    for (auto it = refs_.begin(); it != refs_.end();) {
+      const auto live = it->second.lock();
+      if (!live) {
+        it = refs_.erase(it);
+        continue;
+      }
+      files.insert(it->first);
+      ++it;
+    }
+    return files;
+  }
+
+private:
+  mutable std::mutex mu_;
+  mutable std::unordered_map<std::string,
+                             std::weak_ptr<const std::string>>
+      refs_;
+};
 
 // 已发布条目的共享状态。所有句柄（CacheObject / 读流）持有它；
 // 库内注册表只保留 weak_ptr，因此 use_count() > 1 即代表还有 live reader。
+//
+// file_ref 是文件级引用（FileRefTable 的 strong 句柄）：同一 descriptor 的
+// 多个句柄共享同一份状态，因此文件只算一次引用。
 struct CacheEntryState {
   std::string key;
   std::string type;
   std::string cache_file;
   std::string mime_type;
+  std::string content_sha256;
   std::int64_t bytes = 0;
+  // 文件级引用：句柄活着期间阻止 GC 清理该文件。
+  std::shared_ptr<const std::string> file_ref;
 };
 
 bool sameEntry(const std::shared_ptr<const CacheEntryState> &state,
                const CacheEntryState &other) {
   return state->key == other.key && state->cache_file == other.cache_file &&
-         state->bytes == other.bytes && state->mime_type == other.mime_type;
+         state->bytes == other.bytes && state->mime_type == other.mime_type &&
+         state->content_sha256 == other.content_sha256;
 }
 
 class CacheReadStream final : public ByteStream {
@@ -285,22 +373,31 @@ struct CacheLibrary::Core {
   }
 
   std::shared_ptr<const CacheEntryState>
-  acquireState(const CacheRow &row, const fs::path &path) {
-    const CacheEntryState candidate{row.key,       row.type,     path.string(),
-                                    row.mime_type, row.bytes};
-    std::lock_guard<std::mutex> lock(registry_mu);
-    const auto it = by_key.find(row.key);
-    if (it != by_key.end()) {
-      const auto live = it->second.lock();
-      if (live && sameEntry(live, candidate)) {
-        by_file[live->cache_file] = live;
-        return live;
+  acquireState(const CacheDescriptorRow &row, const CacheFileRow &file,
+               const fs::path &path) {
+    {
+      std::lock_guard<std::mutex> lock(registry_mu);
+      const auto it = by_key.find(row.key);
+      if (it != by_key.end()) {
+        const auto live = it->second.lock();
+        if (live && live->content_sha256 == row.content_sha256 &&
+            live->cache_file == path.string() &&
+            live->mime_type == row.mime_type) {
+          return live;
+        }
       }
     }
-    const auto state =
-        std::make_shared<const CacheEntryState>(candidate);
+    CacheEntryState candidate;
+    candidate.key = row.key;
+    candidate.type = row.type;
+    candidate.cache_file = path.string();
+    candidate.mime_type = row.mime_type;
+    candidate.content_sha256 = row.content_sha256;
+    candidate.bytes = file.bytes;
+    candidate.file_ref = file_refs.acquire(candidate.cache_file);
+    const auto state = std::make_shared<const CacheEntryState>(std::move(candidate));
+    std::lock_guard<std::mutex> lock(registry_mu);
     by_key[row.key] = state;
-    by_file[state->cache_file] = state;
     return state;
   }
 
@@ -309,17 +406,15 @@ struct CacheLibrary::Core {
   std::shared_ptr<const CacheEntryState>
   publishState(const std::shared_ptr<const CacheEntryState> &candidate) {
     std::lock_guard<std::mutex> lock(registry_mu);
-    pending_files.erase(candidate->cache_file);
+    pending_files.erase(canonicalString(candidate->cache_file));
     const auto it = by_key.find(candidate->key);
     if (it != by_key.end()) {
       const auto live = it->second.lock();
       if (live && sameEntry(live, *candidate)) {
-        by_file[live->cache_file] = live;
         return live;
       }
     }
     by_key[candidate->key] = candidate;
-    by_file[candidate->cache_file] = candidate;
     return candidate;
   }
 
@@ -333,18 +428,13 @@ struct CacheLibrary::Core {
     pending_files.erase(path);
   }
 
-  std::set<std::string> liveFiles() {
-    std::set<std::string> files;
+  bool fileReferenced(const std::string &path) const {
+    return file_refs.referenced(path);
+  }
+
+  std::set<std::string> liveFiles() const {
+    std::set<std::string> files = file_refs.liveFiles();
     std::lock_guard<std::mutex> lock(registry_mu);
-    for (auto it = by_file.begin(); it != by_file.end();) {
-      const auto live = it->second.lock();
-      if (!live) {
-        it = by_file.erase(it);
-        continue;
-      }
-      files.insert(canonicalString(it->first));
-      ++it;
-    }
     files.insert(pending_files.begin(), pending_files.end());
     return files;
   }
@@ -359,17 +449,16 @@ struct CacheLibrary::Core {
   std::condition_variable gc_cv;
   std::atomic<bool> gc_stop{false};
   std::thread gc_thread;
+  // key -> descriptor state；文件级引用在 FileRefTable 里单独统计。
   std::unordered_map<std::string,
                      std::weak_ptr<const CacheEntryState>>
       by_key;
-  std::unordered_map<std::string,
-                     std::weak_ptr<const CacheEntryState>>
-      by_file;
+  FileRefTable file_refs;
   std::unordered_set<std::string> pending_files;
 };
 
-// 可写条目：临时文件 -> commit 时 rename 到版本化正式文件 -> DB 指针。
-// 写对象在 commit 前不注册 refcount；commit 成功后才进入 weak registry。
+// 可写条目：临时文件 -> commit 时按内容 SHA-256 发布 -> descriptor 行指向文件行。
+// 写对象在 commit 前不注册引用；commit 成功后才进入 weak registry。
 class CacheWriteObject final : public CacheObject {
 public:
   CacheWriteObject(std::shared_ptr<CacheLibrary::Core> core, std::string key,
@@ -416,7 +505,7 @@ public:
       output_.open(temp_path_, std::ios::binary | std::ios::app);
       if (!output_) {
         failed_ = true;
-        removeFiles();
+        removeTemp();
         return Status::failure(cacheError(
             ErrorCode::Internal, "cannot open cache temp file"));
       }
@@ -427,10 +516,11 @@ public:
     if (!output_) {
       failed_ = true;
       output_.close();
-      removeFiles();
+      removeTemp();
       return Status::failure(
           cacheError(ErrorCode::Internal, "cache file write failed"));
     }
+    hasher_.update(data, size);
     bytes_ += static_cast<std::int64_t>(size);
     return Status::success();
   }
@@ -448,77 +538,117 @@ public:
           cacheError(ErrorCode::Internal, "cache object has failed"));
     }
 
-    // 覆盖冲突：旧条目还有别的 live reader 时，不替换、不删除旧文件。
+    // 覆盖冲突：同一 descriptor 还有别的 live reader 时，不替换它的视图。
     if (core_->hasLiveReader(key_)) {
       return Status::failure(cacheError(
           ErrorCode::Conflict, "cache entry has live readers"));
     }
 
     std::string error;
-    if (!renamed_) {
+    if (!published_) {
       if (!ensureTempFile(error)) {
         return Status::failure(cacheError(ErrorCode::Internal, error));
       }
       if (!flushOutput(error)) {
-        removeFiles();
+        removeTemp();
         return Status::failure(cacheError(ErrorCode::Internal, error));
       }
     }
 
-    if (final_path_.empty()) {
-      const std::string prefix =
-          key_.size() >= 2 ? key_.substr(0, 2) : std::string("00");
-      final_path_ = core_->options.directory / "objects" / prefix /
-                    (key_ + "." + randomHex(16));
+    // 内容哈希只在 commit 时定稿；同一写对象重试 commit 复用同一结果。
+    if (content_sha_.empty()) {
+      content_sha_ = hasher_.final_hex();
     }
 
-    if (!renamed_) {
-      std::error_code ec;
-      fs::create_directories(final_path_.parent_path(), ec);
-      if (ec) {
-        return Status::failure(cacheError(
-            ErrorCode::Internal,
-            "cannot create cache object directory: " + ec.message()));
-      }
-      const std::string pending = canonicalString(final_path_);
-      core_->markPending(pending);
-      fs::rename(temp_path_, final_path_, ec);
-      if (ec) {
-        core_->clearPending(pending);
-        return Status::failure(cacheError(
-            ErrorCode::Internal, "cannot publish cache file: " + ec.message()));
-      }
-      renamed_ = true;
-      temp_path_.clear();
-    }
+    const fs::path content_path =
+        core_->options.directory / "objects" /
+        (content_sha_.size() >= 2 ? content_sha_.substr(0, 2) : "00") /
+        content_sha_;
 
-    const std::int64_t now = nowSeconds();
+    // 先看是否已有同内容文件：有则丢弃临时文件，直接复用。
+    std::optional<CacheFileRow> existing;
     try {
       db::Session &database = openDb(core_->database_path);
-      std::lock_guard<std::mutex> lock(core_->write_mu);
-      database.execute(
-          "INSERT INTO cache_entries(key, type, cache_file, bytes, "
-          "mime_type, created_at, last_hit_at) "
-          "VALUES(?, ?, ?, ?, ?, ?, ?) "
-          "ON CONFLICT(key) DO UPDATE SET "
-          "type=excluded.type, cache_file=excluded.cache_file, "
-          "bytes=excluded.bytes, mime_type=excluded.mime_type, "
-          "last_hit_at=excluded.last_hit_at",
-          {key_, type_, final_path_.string(), bytes_, mime_type, now, now});
+      existing = lookupFile(database, content_sha_);
     } catch (const std::exception &ex) {
       return Status::failure(cacheError(
           ErrorCode::Internal,
           std::string("cache commit database failed: ") + ex.what()));
     }
 
-    auto state = std::make_shared<CacheEntryState>();
-    state->key = key_;
-    state->type = type_;
-    state->cache_file = final_path_.string();
-    state->mime_type = mime_type;
-    state->bytes = bytes_;
-    std::shared_ptr<const CacheEntryState> const_state = state;
-    state_ = core_->publishState(const_state);
+    bool reuse = false;
+    if (existing) {
+      const fs::path existing_path =
+          resolvePath(core_->options.directory, existing->cache_file);
+      std::error_code ec;
+      reuse = fs::is_regular_file(existing_path, ec) && !ec;
+    }
+
+    if (reuse) {
+      removeTemp();
+      final_path_ = resolvePath(core_->options.directory, existing->cache_file);
+      published_ = true;
+    } else if (!published_) {
+      std::error_code ec;
+      fs::create_directories(content_path.parent_path(), ec);
+      if (ec) {
+        return Status::failure(cacheError(
+            ErrorCode::Internal,
+            "cannot create cache object directory: " + ec.message()));
+      }
+      const std::string pending = canonicalString(content_path);
+      core_->markPending(pending);
+      fs::rename(temp_path_, content_path, ec);
+      if (ec) {
+        core_->clearPending(pending);
+        return Status::failure(cacheError(
+            ErrorCode::Internal, "cannot publish cache file: " + ec.message()));
+      }
+      published_ = true;
+      temp_path_.clear();
+      // 从内容寻址路径出发，pending 由 publishState 清除。
+      core_->clearPending(pending);
+      final_path_ = content_path;
+    }
+
+    const std::int64_t now = nowSeconds();
+    const std::string stored_path = final_path_.string();
+    try {
+      db::Session &database = openDb(core_->database_path);
+      std::lock_guard<std::mutex> lock(core_->write_mu);
+      db::Transaction txn(database, db::TransactionMode::Immediate);
+      database.execute(
+          "INSERT INTO cache_files(content_sha256, cache_file, bytes, "
+          "created_at, last_hit_at) VALUES(?, ?, ?, ?, ?) "
+          "ON CONFLICT(content_sha256) DO UPDATE SET "
+          "cache_file=excluded.cache_file, bytes=excluded.bytes, "
+          "last_hit_at=excluded.last_hit_at",
+          {content_sha_, stored_path, bytes_, now, now});
+      database.execute(
+          "INSERT INTO cache_descriptors(key, type, mime_type, "
+          "content_sha256, created_at) VALUES(?, ?, ?, ?, ?) "
+          "ON CONFLICT(key) DO UPDATE SET "
+          "type=excluded.type, mime_type=excluded.mime_type, "
+          "content_sha256=excluded.content_sha256",
+          {key_, type_, mime_type, content_sha_, now});
+      txn.commit();
+    } catch (const std::exception &ex) {
+      // 文件已发布不回收：留作孤儿由 GC 兜底，重试仍可复用。
+      return Status::failure(cacheError(
+          ErrorCode::Internal,
+          std::string("cache commit database failed: ") + ex.what()));
+    }
+
+    CacheEntryState state;
+    state.key = key_;
+    state.type = type_;
+    state.cache_file = stored_path;
+    state.mime_type = mime_type;
+    state.content_sha256 = content_sha_;
+    state.bytes = bytes_;
+    state.file_ref = core_->file_refs.acquire(stored_path);
+    auto candidate = std::make_shared<const CacheEntryState>(std::move(state));
+    state_ = core_->publishState(candidate);
     mime_ = std::move(mime_type);
     committed_ = true;
     return Status::success();
@@ -532,7 +662,7 @@ public:
     if (output_.is_open()) {
       output_.close();
     }
-    removeFiles();
+    removeTemp();
   }
 
   Result<std::unique_ptr<ByteStream>> open_read() const override {
@@ -566,7 +696,8 @@ private:
       error = "cannot create cache tmp directory: " + ec.message();
       return false;
     }
-    const fs::path candidate = tmp_dir / (randomHex(16) + ".part");
+    const fs::path candidate =
+        tmp_dir / (key_ + "." + randomHex(16) + ".part");
     std::ofstream probe(candidate, std::ios::binary | std::ios::trunc);
     if (!probe) {
       failed_ = true;
@@ -597,16 +728,14 @@ private:
     return true;
   }
 
-  void removeFiles() {
+  // 只删未发布的临时文件。正式文件按内容共享，写对象无权删除。
+  void removeTemp() {
+    if (temp_path_.empty()) {
+      return;
+    }
     std::error_code ec;
-    if (!temp_path_.empty()) {
-      fs::remove(temp_path_, ec);
-      temp_path_.clear();
-    }
-    if (!final_path_.empty()) {
-      core_->clearPending(canonicalString(final_path_));
-      fs::remove(final_path_, ec);
-    }
+    fs::remove(temp_path_, ec);
+    temp_path_.clear();
   }
 
   std::shared_ptr<CacheLibrary::Core> core_;
@@ -614,6 +743,8 @@ private:
   std::string type_;
   std::string mime_;
   std::ofstream output_;
+  Sha256 hasher_;
+  std::string content_sha_;
   fs::path temp_path_;
   fs::path final_path_;
   std::int64_t bytes_ = 0;
@@ -621,7 +752,7 @@ private:
   bool committed_ = false;
   bool aborted_ = false;
   bool failed_ = false;
-  bool renamed_ = false;
+  bool published_ = false;
 };
 
 namespace {
@@ -943,20 +1074,38 @@ CacheLibrary::match(const ImageCacheDescriptor &desc) {
     const std::string key = image_cache_key(desc);
     const std::string type(kImageCacheType);
     db::Session &database = openDb(core_->database_path);
-    const std::optional<CacheRow> row = lookupRow(database, key, type);
-    if (!row) {
+    const std::optional<CacheDescriptorRow> descriptor =
+        lookupDescriptor(database, key, type);
+    if (!descriptor) {
       return Result<std::shared_ptr<const CacheObject>>::failure(
           cacheError(ErrorCode::NotFound, "cache entry not found"));
     }
 
-    const fs::path path = resolvePath(core_->options.directory, row->cache_file);
-    std::error_code ec;
-    if (!fs::is_regular_file(path, ec) || ec) {
-      // 文件被外部删掉：清掉悬空行，按 miss 处理。
+    const std::optional<CacheFileRow> file =
+        lookupFile(database, descriptor->content_sha256);
+    if (!file) {
+      // descriptor 指向的文件行不见了：清掉 descriptor，按 miss 处理。
       {
         std::lock_guard<std::mutex> lock(core_->write_mu);
         database.execute(
-            "DELETE FROM cache_entries WHERE key=? AND type=?", {key, type});
+            "DELETE FROM cache_descriptors WHERE key=? AND type=?",
+            {key, type});
+      }
+      return Result<std::shared_ptr<const CacheObject>>::failure(
+          cacheError(ErrorCode::NotFound, "cache file is missing"));
+    }
+
+    const fs::path path = resolvePath(core_->options.directory, file->cache_file);
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec) || ec) {
+      // 文件被外部删掉：文件行和所有指向它的 descriptor 一并清掉。
+      {
+        std::lock_guard<std::mutex> lock(core_->write_mu);
+        database.execute(
+            "DELETE FROM cache_descriptors WHERE content_sha256=?",
+            {file->content_sha256});
+        database.execute("DELETE FROM cache_files WHERE content_sha256=?",
+                         {file->content_sha256});
       }
       return Result<std::shared_ptr<const CacheObject>>::failure(
           cacheError(ErrorCode::NotFound, "cache file is missing"));
@@ -966,11 +1115,11 @@ CacheLibrary::match(const ImageCacheDescriptor &desc) {
     {
       std::lock_guard<std::mutex> lock(core_->write_mu);
       database.execute(
-          "UPDATE cache_entries SET last_hit_at=? WHERE key=? AND type=?",
-          {now, key, type});
+          "UPDATE cache_files SET last_hit_at=? WHERE content_sha256=?",
+          {now, file->content_sha256});
     }
 
-    const auto state = core_->acquireState(*row, path);
+    const auto state = core_->acquireState(*descriptor, *file, path);
     std::shared_ptr<const CacheObject> object =
         std::make_shared<const StoredCacheObject>(state);
     return Result<std::shared_ptr<const CacheObject>>::success(
@@ -998,18 +1147,25 @@ CacheLibrary::create_writer(const ImageCacheDescriptor &desc,
     const std::string key = image_cache_key(desc);
     const std::string type(kImageCacheType);
     db::Session &database = openDb(core_->database_path);
-    const std::optional<CacheRow> row = lookupRow(database, key, type);
-    if (row && overwrite == Overwrite::No) {
-      const fs::path path =
-          resolvePath(core_->options.directory, row->cache_file);
-      std::error_code ec;
-      if (fs::is_regular_file(path, ec) && !ec) {
+    const std::optional<CacheDescriptorRow> descriptor =
+        lookupDescriptor(database, key, type);
+    if (descriptor && overwrite == Overwrite::No) {
+      const std::optional<CacheFileRow> file =
+          lookupFile(database, descriptor->content_sha256);
+      bool exists = false;
+      if (file) {
+        const fs::path path =
+            resolvePath(core_->options.directory, file->cache_file);
+        std::error_code ec;
+        exists = fs::is_regular_file(path, ec) && !ec;
+      }
+      if (exists) {
         return Result<std::shared_ptr<CacheObject>>::failure(
             cacheError(ErrorCode::Conflict, "cache entry already exists"));
       }
-      // 悬空行允许被新条目替换。
+      // 悬空 descriptor 允许被新条目替换。
       std::lock_guard<std::mutex> lock(core_->write_mu);
-      database.execute("DELETE FROM cache_entries WHERE key=? AND type=?",
+      database.execute("DELETE FROM cache_descriptors WHERE key=? AND type=?",
                        {key, type});
     }
 
@@ -1080,72 +1236,77 @@ void CacheLibrary::gc() {
     const std::int64_t now = nowSeconds();
     const std::string type(kImageCacheType);
 
+    // 按内容寻址的文件被任意多个 descriptor 共享，GC 一律以文件为粒度。
+    // 删除顺序：先删所有 descriptor 行，再删文件行，最后删磁盘文件。
+    auto evictFile = [&](const CacheFileRow &file) {
+      const std::string stored = file.cache_file;
+      if (core_->fileReferenced(stored)) {
+        return;
+      }
+      std::lock_guard<std::mutex> lock(core_->write_mu);
+      database.execute(
+          "DELETE FROM cache_descriptors WHERE content_sha256=?",
+          {file.content_sha256});
+      database.execute("DELETE FROM cache_files WHERE content_sha256=?",
+                       {file.content_sha256});
+      removeOwnedFile(core_->options.directory, stored);
+    };
+
+    using FileList = std::vector<CacheFileRow>;
+    auto listFiles = [&](const std::string &sql, const db::ParamList &params) {
+      FileList files;
+      const db::ResultSet result = database.query(sql, params);
+      files.reserve(result.rows.size());
+      for (const db::Row &row : result.rows) {
+        CacheFileRow file;
+        file.content_sha256 = textAt(row, 0);
+        file.cache_file = textAt(row, 1);
+        file.bytes = intAt(row, 2);
+        file.last_hit_at = intAt(row, 3);
+        files.push_back(std::move(file));
+      }
+      return files;
+    };
+
     if (core_->options.ttl_days > 0) {
       const std::int64_t cutoff =
           now - static_cast<std::int64_t>(core_->options.ttl_days) * 86400;
-      struct Victim {
-        std::string key;
-        std::string cache_file;
-      };
-      std::vector<Victim> victims;
-      {
-        const db::ResultSet result = database.query(
-            "SELECT key, cache_file FROM cache_entries "
-            "WHERE type=? AND last_hit_at < ?",
-            {type, cutoff});
-        victims.reserve(result.rows.size());
-        for (const db::Row &row : result.rows) {
-          victims.push_back({textAt(row, 0), textAt(row, 1)});
-        }
-      }
-      for (const Victim &victim : victims) {
-        if (core_->hasLiveReader(victim.key)) {
-          continue;
-        }
-        std::lock_guard<std::mutex> lock(core_->write_mu);
-        database.execute("DELETE FROM cache_entries WHERE key=?",
-                         {victim.key});
-        removeOwnedFile(core_->options.directory, victim.cache_file);
+      for (const CacheFileRow &file :
+           listFiles("SELECT content_sha256, cache_file, bytes, last_hit_at "
+                     "FROM cache_files WHERE last_hit_at < ?",
+                     {cutoff})) {
+        evictFile(file);
       }
     }
 
+    // 没有任何 descriptor 指向的文件：立即清理，不依赖 TTL 配置。
+    for (const CacheFileRow &file :
+         listFiles("SELECT f.content_sha256, f.cache_file, f.bytes, "
+                   "f.last_hit_at FROM cache_files f "
+                   "WHERE NOT EXISTS (SELECT 1 FROM cache_descriptors d "
+                   "WHERE d.content_sha256 = f.content_sha256)",
+                   {})) {
+      evictFile(file);
+    }
+
     if (core_->options.max_bytes > 0) {
-      struct Entry {
-        std::string key;
-        std::string cache_file;
-        std::int64_t bytes = 0;
-      };
-      std::vector<Entry> entries;
+      FileList files = listFiles(
+          "SELECT content_sha256, cache_file, bytes, last_hit_at "
+          "FROM cache_files ORDER BY last_hit_at ASC",
+          {});
       std::uintmax_t total = 0;
-      {
-        const db::ResultSet result = database.query(
-            "SELECT key, cache_file, bytes FROM cache_entries "
-            "WHERE type=? ORDER BY last_hit_at ASC",
-            {type});
-        entries.reserve(result.rows.size());
-        for (const db::Row &row : result.rows) {
-          Entry entry;
-          entry.key = textAt(row, 0);
-          entry.cache_file = textAt(row, 1);
-          entry.bytes = intAt(row, 2);
-          total += static_cast<std::uintmax_t>(entry.bytes);
-          entries.push_back(std::move(entry));
-        }
+      for (const CacheFileRow &file : files) {
+        total += static_cast<std::uintmax_t>(file.bytes);
       }
-      for (const Entry &entry : entries) {
+      for (const CacheFileRow &file : files) {
         if (total <= core_->options.max_bytes) {
           break;
         }
-        if (core_->hasLiveReader(entry.key)) {
+        if (core_->fileReferenced(file.cache_file)) {
           continue;
         }
-        {
-          std::lock_guard<std::mutex> lock(core_->write_mu);
-          database.execute("DELETE FROM cache_entries WHERE key=?",
-                           {entry.key});
-        }
-        removeOwnedFile(core_->options.directory, entry.cache_file);
-        const std::uintmax_t bytes = static_cast<std::uintmax_t>(entry.bytes);
+        evictFile(file);
+        const std::uintmax_t bytes = static_cast<std::uintmax_t>(file.bytes);
         total = bytes >= total ? 0 : total - bytes;
       }
     }
@@ -1154,7 +1315,7 @@ void CacheLibrary::gc() {
     std::set<std::string> referenced;
     {
       const db::ResultSet result =
-          database.query("SELECT cache_file FROM cache_entries", {});
+          database.query("SELECT cache_file FROM cache_files", {});
       for (const db::Row &row : result.rows) {
         referenced.insert(
             canonicalString(resolvePath(core_->options.directory, textAt(row, 0))));
@@ -1206,7 +1367,7 @@ Stats CacheLibrary::stats() const {
   try {
     db::Session &database = openDb(core_->database_path);
     const db::ResultSet query = database.query(
-        "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM cache_entries");
+        "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM cache_files");
     if (!query.rows.empty()) {
       result.entries =
           static_cast<std::uint64_t>(intAt(query.rows.front(), 0));

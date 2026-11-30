@@ -229,31 +229,59 @@ std::size_t countRegularFilesRecursive(const fs::path &dir) {
   return count;
 }
 
-void insertEntry(const fs::path &database_path,
-                 const ImageCacheDescriptor &desc,
-                 const std::string &cache_file, std::int64_t bytes,
-                 const std::string &mime_type, std::int64_t created_at,
-                 std::int64_t last_hit_at) {
+// 内容寻址缓存：文件表按内容 SHA-256 一行，descriptor 表指向它。
+void insertFileRow(const fs::path &database_path,
+                   const std::string &content_sha256,
+                   const std::string &cache_file, std::int64_t bytes,
+                   std::int64_t created_at, std::int64_t last_hit_at) {
   auto session = db::openSqliteSession(database_path.string());
   session->execute(
-      "INSERT INTO cache_entries(key, type, cache_file, bytes, mime_type, "
-      "created_at, last_hit_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO cache_files(content_sha256, cache_file, bytes, "
+      "created_at, last_hit_at) VALUES(?, ?, ?, ?, ?)",
+      {content_sha256, cache_file, bytes, created_at, last_hit_at});
+}
+
+void insertDescriptorRow(const fs::path &database_path,
+                         const ImageCacheDescriptor &desc,
+                         const std::string &mime_type,
+                         const std::string &content_sha256,
+                         std::int64_t created_at) {
+  auto session = db::openSqliteSession(database_path.string());
+  session->execute(
+      "INSERT INTO cache_descriptors(key, type, mime_type, content_sha256, "
+      "created_at) VALUES(?, ?, ?, ?, ?)",
       {media_library::image_cache_key(desc),
-       std::string(media_library::kImageCacheType), cache_file, bytes,
-       mime_type, created_at, last_hit_at});
+       std::string(media_library::kImageCacheType), mime_type,
+       content_sha256, created_at});
+}
+
+// 便捷插入：用 cache_file 的哈希当内容哈希，文件行 + descriptor 行一起写。
+std::string insertEntry(const fs::path &database_path,
+                        const ImageCacheDescriptor &desc,
+                        const std::string &cache_file, std::int64_t bytes,
+                        const std::string &mime_type, std::int64_t created_at,
+                        std::int64_t last_hit_at) {
+  const std::string content_sha = media_library::sha256_hex(cache_file);
+  insertFileRow(database_path, content_sha, cache_file, bytes, created_at,
+                last_hit_at);
+  insertDescriptorRow(database_path, desc, mime_type, content_sha, created_at);
+  return content_sha;
 }
 
 struct StoredEntry {
   std::string cache_file;
   std::int64_t bytes = 0;
   std::string mime_type;
+  std::string content_sha256;
 };
 
 std::optional<StoredEntry> loadEntry(const fs::path &database_path,
                                      const ImageCacheDescriptor &desc) {
   auto session = db::openSqliteSession(database_path.string());
   const auto rows = session->query(
-      "SELECT cache_file, bytes, mime_type FROM cache_entries WHERE key=?",
+      "SELECT f.cache_file, f.bytes, d.mime_type, f.content_sha256 "
+      "FROM cache_descriptors d JOIN cache_files f "
+      "ON f.content_sha256 = d.content_sha256 WHERE d.key=?",
       {media_library::image_cache_key(desc)});
   if (rows.rows.empty()) {
     return std::nullopt;
@@ -262,12 +290,21 @@ std::optional<StoredEntry> loadEntry(const fs::path &database_path,
   entry.cache_file = std::get<std::string>(rows.rows.front().at(0).value);
   entry.bytes = std::get<std::int64_t>(rows.rows.front().at(1).value);
   entry.mime_type = std::get<std::string>(rows.rows.front().at(2).value);
+  entry.content_sha256 = std::get<std::string>(rows.rows.front().at(3).value);
   return entry;
 }
 
 std::int64_t rowCount(const fs::path &database_path) {
   auto session = db::openSqliteSession(database_path.string());
-  const auto rows = session->query("SELECT COUNT(*) FROM cache_entries");
+  const auto rows = session->query("SELECT COUNT(*) FROM cache_files");
+  return rows.rows.empty()
+             ? -1
+             : std::get<std::int64_t>(rows.rows.front().at(0).value);
+}
+
+std::int64_t descriptorCount(const fs::path &database_path) {
+  auto session = db::openSqliteSession(database_path.string());
+  const auto rows = session->query("SELECT COUNT(*) FROM cache_descriptors");
   return rows.rows.empty()
              ? -1
              : std::get<std::int64_t>(rows.rows.front().at(0).value);
@@ -275,14 +312,22 @@ std::int64_t rowCount(const fs::path &database_path) {
 
 void recreateSchema(const fs::path &database_path) {
   auto session = db::openSqliteSession(database_path.string());
-  session->exec("CREATE TABLE IF NOT EXISTS cache_entries ("
-                "key TEXT PRIMARY KEY,"
-                "type TEXT NOT NULL,"
+  session->exec("CREATE TABLE IF NOT EXISTS cache_files ("
+                "content_sha256 TEXT PRIMARY KEY,"
                 "cache_file TEXT NOT NULL,"
                 "bytes INTEGER NOT NULL,"
-                "mime_type TEXT NOT NULL DEFAULT '',"
                 "created_at INTEGER NOT NULL,"
                 "last_hit_at INTEGER NOT NULL)");
+  session->exec("CREATE TABLE IF NOT EXISTS cache_descriptors ("
+                "key TEXT PRIMARY KEY,"
+                "type TEXT NOT NULL,"
+                "mime_type TEXT NOT NULL DEFAULT '',"
+                "content_sha256 TEXT NOT NULL,"
+                "created_at INTEGER NOT NULL)");
+  session->exec("CREATE INDEX IF NOT EXISTS idx_cache_files_hit "
+                "ON cache_files(last_hit_at)");
+  session->exec("CREATE INDEX IF NOT EXISTS idx_cache_descriptors_file "
+                "ON cache_descriptors(content_sha256)");
 }
 
 bool commitViaOpen(CacheLibrary &library, const ImageCacheDescriptor &desc,
@@ -376,24 +421,38 @@ TEST(CacheLibraryDbTest, InitCreatesSchema) {
   ASSERT_TRUE(fs::is_regular_file(library.database_path()));
 
   auto session = db::openSqliteSession(library.database_path().string());
-  const auto table = session->query(
+  const auto files_table = session->query(
       "SELECT name FROM sqlite_master WHERE type='table' "
-      "AND name='cache_entries'");
-  ASSERT_EQ(table.rows.size(), 1u);
+      "AND name='cache_files'");
+  ASSERT_EQ(files_table.rows.size(), 1u);
+  const auto descriptors_table = session->query(
+      "SELECT name FROM sqlite_master WHERE type='table' "
+      "AND name='cache_descriptors'");
+  ASSERT_EQ(descriptors_table.rows.size(), 1u);
 
-  const auto columns = session->query("PRAGMA table_info(cache_entries)");
-  ASSERT_EQ(columns.rows.size(), 7u);
+  const auto columns = session->query("PRAGMA table_info(cache_files)");
+  ASSERT_EQ(columns.rows.size(), 5u);
   const std::vector<std::string> expected = {
-      "key",       "type",      "cache_file", "bytes",
-      "mime_type", "created_at", "last_hit_at",
+      "content_sha256", "cache_file", "bytes", "created_at", "last_hit_at",
   };
   for (std::size_t i = 0; i < expected.size(); ++i) {
     EXPECT_EQ(std::get<std::string>(columns.rows[i].at(1).value), expected[i]);
   }
 
+  const auto descriptor_columns =
+      session->query("PRAGMA table_info(cache_descriptors)");
+  ASSERT_EQ(descriptor_columns.rows.size(), 5u);
+  const std::vector<std::string> descriptor_expected = {
+      "key", "type", "mime_type", "content_sha256", "created_at",
+  };
+  for (std::size_t i = 0; i < descriptor_expected.size(); ++i) {
+    EXPECT_EQ(std::get<std::string>(descriptor_columns.rows[i].at(1).value),
+              descriptor_expected[i]);
+  }
+
   const auto indexes = session->query(
       "SELECT name FROM sqlite_master WHERE type='index' "
-      "AND name LIKE 'idx_cache_entries_%'");
+      "AND name LIKE 'idx_cache_%'");
   EXPECT_EQ(indexes.rows.size(), 2u);
 
   EXPECT_EQ(library.stats().entries, 0u);
@@ -658,8 +717,9 @@ TEST(CacheObjectTest, CommitRenameFailureIsRetryable) {
   ASSERT_TRUE(library.init(error)) << error;
 
   const ImageCacheDescriptor desc{"owner:7", "primary"};
-  const std::string key = media_library::image_cache_key(desc);
-  const fs::path blocker = dir.path() / "objects" / key.substr(0, 2);
+  const std::string content_sha = media_library::sha256_hex("abc");
+  const fs::path blocker =
+      dir.path() / "objects" / content_sha.substr(0, 2);
   writeFile(blocker, "not a directory");
 
   auto created = library.create(desc, Overwrite::No);
@@ -699,14 +759,17 @@ TEST(CacheObjectTest, CommitDbFailureIsRetryable) {
 
   {
     auto session = db::openSqliteSession(library.database_path().string());
-    session->exec("DROP TABLE cache_entries");
+    session->exec("DROP TABLE cache_files");
+    session->exec("DROP TABLE cache_descriptors");
   }
 
   const auto failed = object->commit("image/png");
   ASSERT_FALSE(failed.ok());
   EXPECT_FALSE(object->path().has_value());
-  // rename 已成功，但 DB 未发布；文件保留供重试。
-  EXPECT_EQ(countRegularFilesRecursive(dir.path() / "objects"), 1u);
+  // 内容寻址先查 cache_files 再 rename；表被删后不会发布文件。
+  EXPECT_EQ(countRegularFilesRecursive(dir.path() / "objects"), 0u);
+  // 临时文件保留，供重建 schema 后重试。
+  EXPECT_EQ(countRegularFiles(dir.path() / "tmp"), 1u);
 
   recreateSchema(library.database_path());
   ASSERT_TRUE(object->commit("image/png").ok());
@@ -1130,7 +1193,8 @@ TEST(CacheLibraryTest, MatchReturnsCommittedEntryAndServesBytes) {
 
   auto session = db::openSqliteSession(library.database_path().string());
   const auto row = session->query(
-      "SELECT last_hit_at FROM cache_entries WHERE key=?",
+      "SELECT f.last_hit_at FROM cache_descriptors d JOIN cache_files f "
+      "ON f.content_sha256 = d.content_sha256 WHERE d.key=?",
       {media_library::image_cache_key(desc)});
   ASSERT_EQ(row.rows.size(), 1u);
   EXPECT_GT(std::get<std::int64_t>(row.rows.front().at(0).value), created);
@@ -1169,9 +1233,10 @@ TEST(CacheLibraryTest, MatchDropsRowWhenFileIsMissing) {
   EXPECT_EQ(miss.error().code, ErrorCode::NotFound);
 
   auto session = db::openSqliteSession(library.database_path().string());
-  const auto count = session->query("SELECT COUNT(*) FROM cache_entries");
+  const auto count = session->query("SELECT COUNT(*) FROM cache_descriptors");
   ASSERT_EQ(count.rows.size(), 1u);
   EXPECT_EQ(std::get<std::int64_t>(count.rows.front().at(0).value), 0);
+  EXPECT_EQ(rowCount(library.database_path()), 0);
 }
 
 TEST(CacheLibraryTest, CreateConflictsOnExistingEntryThenOverwrites) {
@@ -1254,10 +1319,16 @@ TEST(CacheLibraryTest, CreateReplacesDanglingRowWithoutOverwrite) {
   auto created = library.create(desc, Overwrite::No);
   ASSERT_TRUE(created.ok()) << created.error().message;
 
+  // create 只清掉悬空的 descriptor 行；文件行没有 descriptor 指向它，
+  // 由零引用 GC 处理。
   auto session = db::openSqliteSession(library.database_path().string());
-  const auto count = session->query("SELECT COUNT(*) FROM cache_entries");
+  const auto count = session->query("SELECT COUNT(*) FROM cache_descriptors");
   ASSERT_EQ(count.rows.size(), 1u);
   EXPECT_EQ(std::get<std::int64_t>(count.rows.front().at(0).value), 0);
+  EXPECT_EQ(rowCount(library.database_path()), 1);
+
+  library.gc();
+  EXPECT_EQ(rowCount(library.database_path()), 0);
 }
 
 TEST(CacheLibraryTest, MatchIsSafeFromMultipleThreads) {
@@ -1292,4 +1363,237 @@ TEST(CacheLibraryTest, MatchIsSafeFromMultipleThreads) {
     thread.join();
   }
   EXPECT_EQ(failures.load(), 0);
+}
+
+TEST(CacheDedupTest, SameContentAcrossDescriptorsStoresOneFile) {
+  const TempCacheDir dir;
+  CacheLibraryOptions options;
+  options.directory = dir.path();
+
+  CacheLibrary library(options);
+  std::string error;
+  ASSERT_TRUE(library.init(error)) << error;
+
+  const ImageCacheDescriptor a{"owner:1:artwork:1", "front"};
+  const ImageCacheDescriptor b{"owner:2:artwork:2", "front"};
+  auto first = commitViaWriter(library, a, "shared-bytes", "image/jpeg");
+  auto second = commitViaWriter(library, b, "shared-bytes", "image/webp");
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+
+  // 内容相同：只有一个文件行、一个磁盘文件，两个 descriptor 指向它。
+  EXPECT_EQ(rowCount(library.database_path()), 1);
+  EXPECT_EQ(descriptorCount(library.database_path()), 2);
+  EXPECT_EQ(countRegularFilesRecursive(dir.path() / "objects"), 1u);
+  const auto entry_a = loadEntry(library.database_path(), a);
+  const auto entry_b = loadEntry(library.database_path(), b);
+  ASSERT_TRUE(entry_a.has_value());
+  ASSERT_TRUE(entry_b.has_value());
+  EXPECT_EQ(entry_a->cache_file, entry_b->cache_file);
+  EXPECT_EQ(entry_a->content_sha256, entry_b->content_sha256);
+  EXPECT_EQ(entry_a->content_sha256,
+            media_library::sha256_hex("shared-bytes"));
+  // mime 是 descriptor 自己的属性，不因共享文件被覆盖。
+  EXPECT_EQ(entry_a->mime_type, "image/jpeg");
+  EXPECT_EQ(entry_b->mime_type, "image/webp");
+
+  // 两个 descriptor 都能读到同一份字节。
+  for (const ImageCacheDescriptor &desc : {a, b}) {
+    auto hit = library.match(desc);
+    ASSERT_TRUE(hit.ok()) << hit.error().message;
+    auto stream = hit.value()->open_read();
+    ASSERT_TRUE(stream.ok()) << stream.error().message;
+    std::string content;
+    ASSERT_TRUE(readAll(*stream.value(), content));
+    EXPECT_EQ(content, "shared-bytes");
+  }
+}
+
+TEST(CacheDedupTest, SameDescriptorSameContentReusesFile) {
+  const TempCacheDir dir;
+  CacheLibraryOptions options;
+  options.directory = dir.path();
+
+  CacheLibrary library(options);
+  std::string error;
+  ASSERT_TRUE(library.init(error)) << error;
+
+  const ImageCacheDescriptor desc{"owner:3", "primary"};
+  auto first = commitViaWriter(library, desc, "repeat", "image/png");
+  ASSERT_NE(first, nullptr);
+  const std::string first_path = *first->path();
+  first.reset();
+
+  auto second = commitViaWriter(library, desc, "repeat", "image/png");
+  ASSERT_NE(second, nullptr);
+  EXPECT_EQ(*second->path(), first_path);
+  EXPECT_EQ(rowCount(library.database_path()), 1);
+  EXPECT_EQ(descriptorCount(library.database_path()), 1);
+  EXPECT_EQ(countRegularFilesRecursive(dir.path() / "objects"), 1u);
+  EXPECT_EQ(countRegularFiles(dir.path() / "tmp"), 0u);
+}
+
+TEST(CacheDedupTest, SameDescriptorNewContentLeavesOldFileForZeroRefGc) {
+  const TempCacheDir dir;
+  CacheLibraryOptions options;
+  options.directory = dir.path();
+
+  CacheLibrary library(options);
+  std::string error;
+  ASSERT_TRUE(library.init(error)) << error;
+
+  const ImageCacheDescriptor desc{"owner:4", "primary"};
+  auto first = commitViaWriter(library, desc, "old-bytes", "image/png");
+  ASSERT_NE(first, nullptr);
+  const std::string old_path = *first->path();
+  first.reset();
+
+  auto second = commitViaWriter(library, desc, "new-bytes", "image/png");
+  ASSERT_NE(second, nullptr);
+  const std::string new_path = *second->path();
+  second.reset();
+  EXPECT_NE(old_path, new_path);
+
+  // descriptor 已指向新文件；旧文件没有 descriptor 指向，GC 后清掉。
+  EXPECT_EQ(descriptorCount(library.database_path()), 1);
+  EXPECT_EQ(rowCount(library.database_path()), 2);
+  EXPECT_TRUE(fs::exists(old_path));
+  library.gc();
+  EXPECT_EQ(rowCount(library.database_path()), 1);
+  EXPECT_FALSE(fs::exists(old_path));
+  EXPECT_TRUE(fs::exists(new_path));
+}
+
+TEST(CacheDedupTest, GcRemovesAllDescriptorsPointingAtEvictedFile) {
+  const TempCacheDir dir;
+  CacheLibraryOptions options;
+  options.directory = dir.path();
+  options.max_bytes = 1;
+
+  CacheLibrary library(options);
+  std::string error;
+  ASSERT_TRUE(library.init(error)) << error;
+
+  const ImageCacheDescriptor a{"owner:5:artwork:1", "front"};
+  const ImageCacheDescriptor b{"owner:6:artwork:2", "back"};
+  auto first = commitViaWriter(library, a, "shared", "image/png");
+  auto second = commitViaWriter(library, b, "shared", "image/png");
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  const std::string path = *first->path();
+  first.reset();
+  second.reset();
+  EXPECT_EQ(descriptorCount(library.database_path()), 2);
+
+  library.gc();
+  EXPECT_EQ(rowCount(library.database_path()), 0);
+  EXPECT_EQ(descriptorCount(library.database_path()), 0);
+  EXPECT_FALSE(fs::exists(path));
+}
+
+TEST(CacheDedupTest, SharedFileStaysWhileAnyDescriptorReaderLives) {
+  const TempCacheDir dir;
+  CacheLibraryOptions options;
+  options.directory = dir.path();
+  options.max_bytes = 1;
+
+  CacheLibrary library(options);
+  std::string error;
+  ASSERT_TRUE(library.init(error)) << error;
+
+  const ImageCacheDescriptor a{"owner:7:artwork:1", "front"};
+  const ImageCacheDescriptor b{"owner:8:artwork:2", "front"};
+  auto first = commitViaWriter(library, a, "shared-ref", "image/png");
+  auto second = commitViaWriter(library, b, "shared-ref", "image/png");
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  const std::string path = *first->path();
+  first.reset();
+  second.reset();
+
+  auto reader_a = library.match(a);
+  ASSERT_TRUE(reader_a.ok()) << reader_a.error().message;
+  auto reader_b = library.match(b);
+  ASSERT_TRUE(reader_b.ok()) << reader_b.error().message;
+
+  // 两个 reader 指向同一个文件：释放一个仍不足以清理。
+  reader_a = Result<std::shared_ptr<const CacheObject>>::failure(
+      media_library::Error::make(ErrorCode::NotFound, "released"));
+  library.gc();
+  EXPECT_EQ(rowCount(library.database_path()), 1);
+  EXPECT_EQ(descriptorCount(library.database_path()), 2);
+  EXPECT_TRUE(fs::exists(path));
+
+  reader_b = Result<std::shared_ptr<const CacheObject>>::failure(
+      media_library::Error::make(ErrorCode::NotFound, "released"));
+  library.gc();
+  EXPECT_EQ(rowCount(library.database_path()), 0);
+  EXPECT_EQ(descriptorCount(library.database_path()), 0);
+  EXPECT_FALSE(fs::exists(path));
+}
+
+TEST(CacheDedupTest, GcRemovesFileWithoutDescriptorsEvenWithoutTtl) {
+  const TempCacheDir dir;
+  CacheLibraryOptions options;
+  options.directory = dir.path();
+
+  CacheLibrary library(options);
+  std::string error;
+  ASSERT_TRUE(library.init(error)) << error;
+
+  const fs::path orphan = dir.path() / "objects" / "aa" / "orphan.bin";
+  fs::create_directories(orphan.parent_path());
+  writeFile(orphan, "orphan");
+  insertFileRow(library.database_path(), media_library::sha256_hex("orphan"),
+                orphan.string(), 6, 1, 1);
+  EXPECT_EQ(rowCount(library.database_path()), 1);
+
+  library.gc();
+  EXPECT_EQ(rowCount(library.database_path()), 0);
+  EXPECT_FALSE(fs::exists(orphan));
+}
+
+TEST(CacheDedupTest, MatchDropsFileRowAndAllDescriptorsWhenFileMissing) {
+  const TempCacheDir dir;
+  CacheLibraryOptions options;
+  options.directory = dir.path();
+
+  CacheLibrary library(options);
+  std::string error;
+  ASSERT_TRUE(library.init(error)) << error;
+
+  const ImageCacheDescriptor a{"owner:9:artwork:1", "front"};
+  const ImageCacheDescriptor b{"owner:9:artwork:2", "back"};
+  const std::string content_sha = media_library::sha256_hex("gone");
+  insertFileRow(library.database_path(), content_sha,
+                (dir.path() / "gone.bin").string(), 4, 1, 1);
+  insertDescriptorRow(library.database_path(), a, "image/png", content_sha, 1);
+  insertDescriptorRow(library.database_path(), b, "image/png", content_sha, 1);
+
+  auto miss = library.match(a);
+  ASSERT_FALSE(miss.ok());
+  EXPECT_EQ(miss.error().code, ErrorCode::NotFound);
+  EXPECT_EQ(rowCount(library.database_path()), 0);
+  EXPECT_EQ(descriptorCount(library.database_path()), 0);
+}
+
+TEST(CacheDedupTest, StatsCountsFilesNotDescriptors) {
+  const TempCacheDir dir;
+  CacheLibraryOptions options;
+  options.directory = dir.path();
+
+  CacheLibrary library(options);
+  std::string error;
+  ASSERT_TRUE(library.init(error)) << error;
+
+  const ImageCacheDescriptor a{"owner:10:artwork:1", "front"};
+  const ImageCacheDescriptor b{"owner:10:artwork:2", "back"};
+  auto first = commitViaWriter(library, a, "same-stats", "image/png");
+  auto second = commitViaWriter(library, b, "same-stats", "image/png");
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+
+  const media_library::Stats stats = library.stats();
+  EXPECT_EQ(stats.entries, 1u);
+  EXPECT_EQ(stats.bytes, 10u);
 }
