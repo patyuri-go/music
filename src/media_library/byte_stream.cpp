@@ -19,6 +19,13 @@ Error internal_error(std::string message) {
   return Error::make(ErrorCode::Internal, std::move(message));
 }
 
+// 只接受绝对 http(s) 地址：相对 Location 需要按响应 URL 解析，这里不做，
+// 直接退回「跟随跳转」的旧路径，行为不会比改动前差。
+bool is_absolute_http(const std::string &location) {
+  return location.rfind("http://", 0) == 0 ||
+         location.rfind("https://", 0) == 0;
+}
+
 // 启动时注入的上游水位；0 表示交给 http_client 用默认值。
 std::atomic<std::size_t> g_upstream_buffer_bytes{0};
 
@@ -140,8 +147,19 @@ public:
   StreamInfo info() const override { return info_; }
 
   // 打开连接并从响应头补齐长度/mime；失败时把错误留给调用方。
+  //
+  // 探针只验证定位器本身：存储节点用 3xx 交出直链时，只把地址记下来，
+  // 不跟过去连云。否则每次 seek 都会：探针连一次云（丢弃）→ 带 Range
+  // 再连一次云，白付一份上游成本。
   Status prepare() override {
-    if (!ensure_open()) {
+    if (open_) {
+      return Status::success();
+    }
+    if (!resolved_locator_.empty()) {
+      // 直链已在探针阶段拿到，真正读取时再连。
+      return Status::success();
+    }
+    if (!open_at(/*probing=*/true)) {
       return Status::failure(open_error_);
     }
     return Status::success();
@@ -239,15 +257,23 @@ private:
     return g_upstream_buffer_bytes.load();
   }
 
-  bool ensure_open() {
+  bool ensure_open() { return open_at(/*probing=*/false); }
+
+  // probing=true 时用于 prepare()：不跟随 3xx，把存储节点交出的直链记进
+  // resolved_locator_。probing=false 时是真正要读字节的连接，允许跟随
+  // 重定向（直链本身可能还会再跳一次）。
+  bool open_at(bool probing) {
     if (open_) {
       return true;
-    }    if (cancelled_.load()) {
+    }
+    if (cancelled_.load()) {
       open_error_ = Error::make(ErrorCode::Cancelled, "remote stream cancelled");
       return false;
     }
+    const std::string &target =
+        resolved_locator_.empty() ? locator_ : resolved_locator_;
     http_client::Url base;
-    if (!http_client::parseUrl(locator_, base)) {
+    if (!http_client::parseUrl(target, base)) {
       open_error_ = Error::make(ErrorCode::ProviderUnavailable,
                                "cannot parse remote locator");
       return false;
@@ -257,8 +283,26 @@ private:
       extra.push_back("Range: bytes=" + std::to_string(offset_) + "-");
     }
     http_client::Stream stream = http_client::openStream(
-        base, base.path, extra, open_timeout_ms_, max_redirects_,
-        effective_buffer_bytes());
+        base, base.path, extra, open_timeout_ms_,
+        probing ? 0 : max_redirects_, effective_buffer_bytes());
+    if (probing && stream.status >= 300 && stream.status < 400) {
+      // 存储节点把上游直链以 3xx 交出来：只记地址，不跟过去连云。
+      std::string location;
+      if (const auto it = stream.headers.find("location");
+          it != stream.headers.end()) {
+        location = it->second;
+      }
+      if (stream.close) {
+        stream.close();
+      }
+      if (is_absolute_http(location)) {
+        resolved_locator_ = std::move(location);
+        return true;
+      }
+      // 拿不到可用的绝对直链（相对路径/非 http）：退回旧的「跟随跳转」
+      // 探针，宁可多付一次上游，也不要后面读不到字节。
+      return open_at(/*probing=*/false);
+    }
     if (stream.status != 200 && stream.status != 206) {
       if (stream.close) {
         stream.close();
@@ -320,6 +364,9 @@ private:
   }
 
   std::string locator_;
+  // 探针阶段从 3xx 响应里拿到的绝对直链；非空时读取直接连它，跳过存储
+  // 节点。签名地址通常几十分钟内有效，同一条流内的多次 seek 都能复用。
+  std::string resolved_locator_;
   StreamInfo info_;
   std::int64_t offset_ = 0;
   std::int64_t open_timeout_ms_ = 0;

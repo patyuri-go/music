@@ -73,6 +73,12 @@ Result<std::unique_ptr<ByteStream>> make_file_stream(std::string path,
 // `open_timeout_ms > 0` 时限制等待响应头的时间；超时按 ErrorCode::Timeout 上报。
 // `max_redirects > 0` 时跟随 3xx（只允许 http/https）：存储节点可以把
 // 上游直链以 302 交出来，由本进程跟随后再读字节。
+//
+// prepare() 是「探针」：它只验证定位器本身可用，遇到 3xx 就只记下 Location
+// （绝对 http/https 地址），不跟过去。真正读取时直连该地址并按需再跟随
+// `max_redirects`。这样一次 seek 只付一次存储节点的成本，而不是「探针连
+// 一次 + Range 重连一次」两份；代价是云侧的 4xx/5xx 会推迟到首块读取才
+// 暴露（此时响应头已发出）。
 // `buffer_bytes` 是生产端（libcurl 写回调）与消费端之间的字节水位，决定
 // 「最多能提前下载多少」；0 表示用 defaults 里配置的水位。
 Result<std::unique_ptr<ByteStream>> make_http_stream(
