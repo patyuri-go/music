@@ -232,30 +232,28 @@ std::size_t countRegularFilesRecursive(const fs::path &dir) {
 void insertEntry(const fs::path &database_path,
                  const ImageCacheDescriptor &desc,
                  const std::string &cache_file, std::int64_t bytes,
-                 const std::string &mime_type, const std::string &cache_tag,
-                 std::int64_t created_at, std::int64_t last_hit_at) {
+                 const std::string &mime_type, std::int64_t created_at,
+                 std::int64_t last_hit_at) {
   auto session = db::openSqliteSession(database_path.string());
   session->execute(
       "INSERT INTO cache_entries(key, type, cache_file, bytes, mime_type, "
-      "cache_tag, created_at, last_hit_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+      "created_at, last_hit_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
       {media_library::image_cache_key(desc),
        std::string(media_library::kImageCacheType), cache_file, bytes,
-       mime_type, cache_tag, created_at, last_hit_at});
+       mime_type, created_at, last_hit_at});
 }
 
 struct StoredEntry {
   std::string cache_file;
   std::int64_t bytes = 0;
   std::string mime_type;
-  std::string cache_tag;
 };
 
 std::optional<StoredEntry> loadEntry(const fs::path &database_path,
                                      const ImageCacheDescriptor &desc) {
   auto session = db::openSqliteSession(database_path.string());
   const auto rows = session->query(
-      "SELECT cache_file, bytes, mime_type, cache_tag FROM cache_entries "
-      "WHERE key=?",
+      "SELECT cache_file, bytes, mime_type FROM cache_entries WHERE key=?",
       {media_library::image_cache_key(desc)});
   if (rows.rows.empty()) {
     return std::nullopt;
@@ -264,7 +262,6 @@ std::optional<StoredEntry> loadEntry(const fs::path &database_path,
   entry.cache_file = std::get<std::string>(rows.rows.front().at(0).value);
   entry.bytes = std::get<std::int64_t>(rows.rows.front().at(1).value);
   entry.mime_type = std::get<std::string>(rows.rows.front().at(2).value);
-  entry.cache_tag = std::get<std::string>(rows.rows.front().at(3).value);
   return entry;
 }
 
@@ -284,15 +281,13 @@ void recreateSchema(const fs::path &database_path) {
                 "cache_file TEXT NOT NULL,"
                 "bytes INTEGER NOT NULL,"
                 "mime_type TEXT NOT NULL DEFAULT '',"
-                "cache_tag TEXT NOT NULL DEFAULT '',"
                 "created_at INTEGER NOT NULL,"
                 "last_hit_at INTEGER NOT NULL)");
 }
 
 bool commitViaOpen(CacheLibrary &library, const ImageCacheDescriptor &desc,
-                   const std::string &data, const std::string &mime_type,
-                   const std::string &cache_tag) {
-  auto opened = library.open(desc, cache_tag, sourceFactory(data), mime_type);
+                   const std::string &data, const std::string &mime_type) {
+  auto opened = library.open(desc, sourceFactory(data), mime_type);
   if (!opened.ok()) {
     return false;
   }
@@ -387,10 +382,10 @@ TEST(CacheLibraryDbTest, InitCreatesSchema) {
   ASSERT_EQ(table.rows.size(), 1u);
 
   const auto columns = session->query("PRAGMA table_info(cache_entries)");
-  ASSERT_EQ(columns.rows.size(), 8u);
+  ASSERT_EQ(columns.rows.size(), 7u);
   const std::vector<std::string> expected = {
       "key",       "type",      "cache_file", "bytes",
-      "mime_type", "cache_tag", "created_at", "last_hit_at",
+      "mime_type", "created_at", "last_hit_at",
   };
   for (std::size_t i = 0; i < expected.size(); ++i) {
     EXPECT_EQ(std::get<std::string>(columns.rows[i].at(1).value), expected[i]);
@@ -449,7 +444,7 @@ TEST(CacheLibraryDbTest, DisabledLibraryBypassesCacheWithoutCreatingDb) {
   EXPECT_FALSE(fs::exists(library.database_path()));
 
   const ImageCacheDescriptor desc{"owner:7", "primary"};
-  auto opened = library.open(desc, "v1", sourceFactory("raw-bytes"),
+  auto opened = library.open(desc, sourceFactory("raw-bytes"),
                              "image/png");
   ASSERT_TRUE(opened.ok()) << opened.error().message;
   EXPECT_EQ(opened.value()->local_path(), std::nullopt);
@@ -509,7 +504,6 @@ TEST(CacheObjectTest, CommitPublishesVersionedFileAndCleansTemp) {
   EXPECT_EQ(entry->cache_file, cache_file.string());
   EXPECT_EQ(entry->bytes, 5);
   EXPECT_EQ(entry->mime_type, "image/png");
-  EXPECT_EQ(entry->cache_tag, "");
 }
 
 TEST(CacheObjectTest, CommitIsIdempotent) {
@@ -731,11 +725,11 @@ TEST(CacheTeeTest, OpenHitReturnsReadStreamWithoutCallingFactory) {
   ASSERT_TRUE(library.init(error)) << error;
 
   const ImageCacheDescriptor desc{"owner:7", "primary"};
-  ASSERT_TRUE(commitViaOpen(library, desc, "hit-bytes", "image/png", "v1"));
+  ASSERT_TRUE(commitViaOpen(library, desc, "hit-bytes", "image/png"));
 
   auto probe = std::make_shared<SourceProbe>();
   auto opened = library.open(
-      desc, "v1", sourceFactory("unused", "image/png", true, true, -1, probe),
+      desc, sourceFactory("unused", "image/png", true, true, -1, probe),
       "image/png");
   ASSERT_TRUE(opened.ok()) << opened.error().message;
   EXPECT_FALSE(probe->factory_called);
@@ -758,7 +752,7 @@ TEST(CacheTeeTest, OpenMissTeesAndCommitsOnEof) {
 
   const ImageCacheDescriptor desc{"owner:7", "primary"};
   auto probe = std::make_shared<SourceProbe>();
-  auto opened = library.open(desc, "v1",
+  auto opened = library.open(desc,
                              sourceFactory("tee-data", "image/jpeg",
                                            true, false, -1, probe),
                              "image/webp");
@@ -775,7 +769,6 @@ TEST(CacheTeeTest, OpenMissTeesAndCommitsOnEof) {
   ASSERT_TRUE(entry.has_value());
   EXPECT_EQ(entry->bytes, 8);
   EXPECT_EQ(entry->mime_type, "image/webp");
-  EXPECT_EQ(entry->cache_tag, "v1");
   EXPECT_EQ(readFile(entry->cache_file), "tee-data");
   EXPECT_EQ(countRegularFiles(dir.path() / "tmp"), 0u);
 }
@@ -790,7 +783,7 @@ TEST(CacheTeeTest, OpenMissCommitsAtExactContentLength) {
   ASSERT_TRUE(library.init(error)) << error;
 
   const ImageCacheDescriptor desc{"owner:7", "primary"};
-  auto opened = library.open(desc, "v1",
+  auto opened = library.open(desc,
                              sourceFactory("0123456789", "image/png",
                                            true, true),
                              "image/png");
@@ -819,7 +812,7 @@ TEST(CacheTeeTest, CancelDoesNotCommitAndCancelsSource) {
 
   const ImageCacheDescriptor desc{"owner:7", "primary"};
   auto probe = std::make_shared<SourceProbe>();
-  auto opened = library.open(desc, "v1",
+  auto opened = library.open(desc,
                              sourceFactory(std::string(100, 'x'), "image/png",
                                            true, true, -1, probe),
                              "image/png");
@@ -849,7 +842,7 @@ TEST(CacheTeeTest, PartialReadThenDestroyDoesNotCommit) {
 
   const ImageCacheDescriptor desc{"owner:7", "primary"};
   {
-    auto opened = library.open(desc, "v1",
+    auto opened = library.open(desc,
                                sourceFactory(std::string(100, 'x'),
                                              "image/png", true, true),
                                "image/png");
@@ -873,7 +866,7 @@ TEST(CacheTeeTest, SeekZeroBeforeReadIsAllowedAndStillCommits) {
   ASSERT_TRUE(library.init(error)) << error;
 
   const ImageCacheDescriptor desc{"owner:7", "primary"};
-  auto opened = library.open(desc, "v1", sourceFactory("seekable"),
+  auto opened = library.open(desc, sourceFactory("seekable"),
                              "image/png");
   ASSERT_TRUE(opened.ok()) << opened.error().message;
   ASSERT_TRUE(opened.value()->seek(0).ok());
@@ -894,7 +887,7 @@ TEST(CacheTeeTest, NonZeroSeekBypassesCache) {
   ASSERT_TRUE(library.init(error)) << error;
 
   const ImageCacheDescriptor desc{"owner:7", "primary"};
-  auto opened = library.open(desc, "v1", sourceFactory("abcdef"),
+  auto opened = library.open(desc, sourceFactory("abcdef"),
                              "image/png");
   ASSERT_TRUE(opened.ok()) << opened.error().message;
   ASSERT_TRUE(opened.value()->seek(2).ok());
@@ -916,7 +909,7 @@ TEST(CacheTeeTest, SeekAfterReadBypassesCache) {
   ASSERT_TRUE(library.init(error)) << error;
 
   const ImageCacheDescriptor desc{"owner:7", "primary"};
-  auto opened = library.open(desc, "v1", sourceFactory("abcdef"),
+  auto opened = library.open(desc, sourceFactory("abcdef"),
                              "image/png");
   ASSERT_TRUE(opened.ok()) << opened.error().message;
   auto first = opened.value()->read(2);
@@ -943,7 +936,7 @@ TEST(CacheTeeTest, SourceErrorAbortsCacheAndReturnsError) {
   ASSERT_TRUE(library.init(error)) << error;
 
   const ImageCacheDescriptor desc{"owner:7", "primary"};
-  auto opened = library.open(desc, "v1",
+  auto opened = library.open(desc,
                              sourceFactory(std::string(100, 'x'),
                                            "image/png", true, true, 4),
                              "image/png");
@@ -974,7 +967,7 @@ TEST(CacheTeeTest, CacheWriteFailureDoesNotBreakClientStream) {
   writeFile(dir.path() / "tmp", "not a directory");
 
   const ImageCacheDescriptor desc{"owner:7", "primary"};
-  auto opened = library.open(desc, "v1", sourceFactory("still-flows"),
+  auto opened = library.open(desc, sourceFactory("still-flows"),
                              "image/png");
   ASSERT_TRUE(opened.ok()) << opened.error().message;
 
@@ -994,7 +987,7 @@ TEST(CacheTeeTest, MimeRoundTripsThroughCache) {
   ASSERT_TRUE(library.init(error)) << error;
 
   const ImageCacheDescriptor desc{"owner:7", "primary"};
-  ASSERT_TRUE(commitViaOpen(library, desc, "mime-bytes", "image/webp", "v1"));
+  ASSERT_TRUE(commitViaOpen(library, desc, "mime-bytes", "image/webp"));
 
   auto matched = library.match(desc);
   ASSERT_TRUE(matched.ok()) << matched.error().message;
@@ -1004,7 +997,7 @@ TEST(CacheTeeTest, MimeRoundTripsThroughCache) {
   EXPECT_EQ(read.value()->info().mime_type, "image/webp");
 }
 
-TEST(CacheTeeTest, CacheTagMismatchStillHitsExistingEntry) {
+TEST(CacheTeeTest, ExistingEntryHitDoesNotConsultSource) {
   const TempCacheDir dir;
   CacheLibraryOptions options;
   options.directory = dir.path();
@@ -1014,10 +1007,10 @@ TEST(CacheTeeTest, CacheTagMismatchStillHitsExistingEntry) {
   ASSERT_TRUE(library.init(error)) << error;
 
   const ImageCacheDescriptor desc{"owner:7", "primary"};
-  ASSERT_TRUE(commitViaOpen(library, desc, "old", "image/png", "v1"));
+  ASSERT_TRUE(commitViaOpen(library, desc, "old", "image/png"));
 
   auto probe = std::make_shared<SourceProbe>();
-  auto opened = library.open(desc, "v2",
+  auto opened = library.open(desc,
                              sourceFactory("new", "image/png", true, true, -1,
                                            probe),
                              "image/png");
@@ -1033,7 +1026,6 @@ TEST(CacheTeeTest, CacheTagMismatchStillHitsExistingEntry) {
   const auto entry = loadEntry(library.database_path(), desc);
   ASSERT_TRUE(entry.has_value());
   EXPECT_EQ(entry->bytes, 3);
-  EXPECT_EQ(entry->cache_tag, "v1");
   EXPECT_EQ(readFile(entry->cache_file), "old");
   EXPECT_EQ(rowCount(library.database_path()), 1);
   EXPECT_EQ(countRegularFiles(dir.path() / "tmp"), 0u);
@@ -1112,7 +1104,7 @@ TEST(CacheLibraryTest, MatchReturnsCommittedEntryAndServesBytes) {
 
   const std::int64_t created = 100;
   insertEntry(library.database_path(), desc, cache_file.string(), 12,
-              "image/png", "tag-v1", created, 1);
+              "image/png", created, 1);
 
   auto hit = library.match(desc);
   ASSERT_TRUE(hit.ok()) << hit.error().message;
@@ -1122,7 +1114,6 @@ TEST(CacheLibraryTest, MatchReturnsCommittedEntryAndServesBytes) {
   EXPECT_EQ(object->type(), "image");
   EXPECT_EQ(object->size(), 12);
   EXPECT_EQ(object->mime_type(), "image/png");
-  EXPECT_EQ(object->cache_tag(), "tag-v1");
   ASSERT_TRUE(object->path().has_value());
   EXPECT_EQ(*object->path(), cache_file.string());
 
@@ -1171,8 +1162,7 @@ TEST(CacheLibraryTest, MatchDropsRowWhenFileIsMissing) {
   ASSERT_TRUE(library.init(error)) << error;
 
   insertEntry(library.database_path(), desc,
-              (dir.path() / "missing.bin").string(), 10, "image/png", "", 1,
-              1);
+              (dir.path() / "missing.bin").string(), 10, "image/png", 1, 1);
 
   auto miss = library.match(desc);
   ASSERT_FALSE(miss.ok());
@@ -1198,7 +1188,7 @@ TEST(CacheLibraryTest, CreateConflictsOnExistingEntryThenOverwrites) {
   ASSERT_TRUE(library.init(error)) << error;
 
   insertEntry(library.database_path(), desc, old_file.string(), 3,
-              "image/png", "", 1, 1);
+              "image/png", 1, 1);
 
   auto conflict = library.create(desc, Overwrite::No);
   ASSERT_FALSE(conflict.ok());
@@ -1259,7 +1249,7 @@ TEST(CacheLibraryTest, CreateReplacesDanglingRowWithoutOverwrite) {
   ASSERT_TRUE(library.init(error)) << error;
 
   insertEntry(library.database_path(), desc,
-              (dir.path() / "gone.bin").string(), 5, "image/png", "", 1, 1);
+              (dir.path() / "gone.bin").string(), 5, "image/png", 1, 1);
 
   auto created = library.create(desc, Overwrite::No);
   ASSERT_TRUE(created.ok()) << created.error().message;
@@ -1284,7 +1274,7 @@ TEST(CacheLibraryTest, MatchIsSafeFromMultipleThreads) {
   ASSERT_TRUE(library.init(error)) << error;
 
   insertEntry(library.database_path(), desc, cache_file.string(), 8,
-              "image/png", "", 1, 1);
+              "image/png", 1, 1);
 
   std::atomic<int> failures{0};
   std::vector<std::thread> threads;

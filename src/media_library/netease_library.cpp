@@ -39,28 +39,6 @@ std::int64_t open_timeout_for(const CallContext &ctx,
   return left > 0 ? left : 1;
 }
 
-// 封面身份用图片 URL 的哈希：同一张图得到同一个 tag，不同图必然不同。
-// 仓库里没有 MD5 实现，这里沿用本地库的 std::hash 口径（见计划 §4.2）。
-//
-// 注意只用 URL 的 path：网易云图片 CDN 主机名会在 p1..p4 / m7 等之间轮换，
-// 同一张图两次请求可能拿到不同 host；按整串哈希会让 ETag 跨请求漂移，
-// 条件请求与客户端缓存全部失效。
-std::string artwork_key(const std::string &url) {
-  const std::size_t scheme = url.find("://");
-  if (scheme == std::string::npos) {
-    return url;
-  }
-  const std::size_t slash = url.find('/', scheme + 3);
-  if (slash == std::string::npos) {
-    return url;
-  }
-  return url.substr(slash);
-}
-
-std::string cache_tag_of(const std::string &key) {
-  return std::to_string(std::hash<std::string>{}(artwork_key(key)));
-}
-
 // publishTime 是毫秒时间戳；0/缺省视为「无日期」，不猜。
 std::optional<std::string> date_of(std::int64_t publish_time_ms) {
   if (publish_time_ms <= 0) {
@@ -388,8 +366,7 @@ Track NeteaseLibrary::track_from_song(
   if (song.album.id > 0 && !picture.empty()) {
     auto owner = api_enhanced::make_ref(EntityType::Album, song.album.id);
     if (owner.ok()) {
-      track.artwork = ArtworkRef{owner.value(), "primary", std::nullopt,
-                                 cache_tag_of(picture)};
+      track.artwork = ArtworkRef{owner.value(), "primary", std::nullopt};
     }
   }
 
@@ -432,8 +409,7 @@ Album NeteaseLibrary::album_from_brief(
     album.artists.push_back(AlbumArtistLink{artist_ref.value(), artist.name});
   }
   if (brief.id > 0 && !brief.pic_url.empty()) {
-    album.artwork = ArtworkRef{album.ref, "primary", std::nullopt,
-                               cache_tag_of(brief.pic_url)};
+    album.artwork = ArtworkRef{album.ref, "primary", std::nullopt};
   }
   return album;
 }
@@ -449,8 +425,7 @@ Artist NeteaseLibrary::artist_from_brief(
   artist.name = brief.name;
   artist.sort_name = brief.name;
   if (!brief.pic_url.empty()) {
-    artist.artwork = ArtworkRef{artist.ref, "primary", std::nullopt,
-                                cache_tag_of(brief.pic_url)};
+    artist.artwork = ArtworkRef{artist.ref, "primary", std::nullopt};
   }
   return artist;
 }
@@ -1082,7 +1057,7 @@ Result<ArtworkRef> NeteaseLibrary::get_artwork(const SourceRef &owner,
   }
 
   // 曲目的封面就是专辑封面：把 owner 换成专辑，与 Track::artwork 的
-  // owner/cache_tag 口径完全一致（同一个 ETag，不会因 CDN 域名不同而漂移）。
+  // owner 口径一致。
   SourceRef target = owner;
   if (owner.entity_type == EntityType::Track) {
     std::shared_ptr<api_enhanced::NeteaseClient> client;
@@ -1115,7 +1090,7 @@ Result<ArtworkRef> NeteaseLibrary::get_artwork(const SourceRef &owner,
         Error::make(ErrorCode::NotFound, "netease artwork not found"));
   }
   return Result<ArtworkRef>::success(
-      ArtworkRef{target, "primary", std::nullopt, cache_tag_of(*picture)});
+      ArtworkRef{target, "primary", std::nullopt});
 }
 
 Result<ResolvedStream>
@@ -1123,25 +1098,13 @@ NeteaseLibrary::artwork_location(const ArtworkRef &ref, StreamIntent intent,
                                  const CallContext &ctx) {
   using R = Result<ResolvedStream>;
 
-  // 已带有 URL 哈希时不要在命中路径上再查一次封面 URL；只有 tag 缺失时
-  // 才需要先取一次 picture 计算它。
-  std::string cache_tag = ref.cache_tag;
-  if (cache_tag.empty()) {
-    const std::optional<std::string> picture = picture_of(ref.owner, ctx);
-    if (!picture.has_value() || picture->empty()) {
-      return R::failure(
-          Error::make(ErrorCode::NotFound, "netease artwork not found"));
-    }
-    cache_tag = cache_tag_of(*picture);
-  }
-
   const std::string mime = "image/jpeg";
   StreamMetadata metadata;
   metadata.owner = ref.owner;
   metadata.mime_type = mime;
   metadata.content_length = -1; // 远端封面长度未知，OpenStream 探测后再补
   metadata.range_supported = true;
-  metadata.cache_tag = cache_tag;
+  metadata.cache_tag = ref.cache_tag;
 
   if (intent == StreamIntent::MetadataOnly) {
     return R::success(ResolvedStream{std::move(metadata), nullptr});
@@ -1163,7 +1126,7 @@ NeteaseLibrary::artwork_location(const ArtworkRef &ref, StreamIntent intent,
   std::shared_ptr<CacheLibrary> cache = cache_library_;
   if (cache != nullptr && cache->enabled()) {
     const ImageCacheDescriptor descriptor = image_cache_descriptor_for(ref);
-    auto opened = cache->open(descriptor, cache_tag, source_factory, mime);
+    auto opened = cache->open(descriptor, source_factory, mime);
     if (opened.ok()) {
       stream = std::move(opened).value();
     } else {

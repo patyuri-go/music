@@ -135,12 +135,12 @@ TEST(NeteaseArtworkCacheTest, HitServesCachedBytesWithoutSource) {
   auto artwork = library->get_artwork(owner, media_library::CallContext{});
   ASSERT_TRUE(artwork.ok()) << artwork.error().message;
   const ArtworkRef ref = artwork.value();
-  ASSERT_FALSE(ref.cache_tag.empty());
+  EXPECT_TRUE(ref.cache_tag.empty());
 
   const auto descriptor = media_library::image_cache_descriptor_for(ref);
   const std::string payload = "cached-cover";
   auto filled = cache->open(
-      descriptor, ref.cache_tag,
+      descriptor,
       [payload]() -> Result<std::unique_ptr<ByteStream>> {
         return Result<std::unique_ptr<ByteStream>>::success(
             std::make_unique<MemoryStream>(payload));
@@ -151,7 +151,7 @@ TEST(NeteaseArtworkCacheTest, HitServesCachedBytesWithoutSource) {
   ASSERT_TRUE(readAll(*filled.value(), primed));
   EXPECT_EQ(primed, payload);
 
-  // 现在缓存里是 ref.cache_tag 的条目；artwork_location 必须命中它，
+  // 现在缓存里是该 descriptor 的条目；artwork_location 必须命中它，
   // source_factory（会访问 http://p1.example.test）绝不能被执行。
   const auto resolved =
       library->artwork_location(ref, media_library::StreamIntent::OpenStream,
@@ -160,7 +160,7 @@ TEST(NeteaseArtworkCacheTest, HitServesCachedBytesWithoutSource) {
   ASSERT_NE(resolved.value().stream, nullptr);
   EXPECT_EQ(resolved.value().stream->local_path(), std::nullopt);
   EXPECT_EQ(resolved.value().metadata.mime_type, "image/jpeg");
-  EXPECT_EQ(resolved.value().metadata.cache_tag, ref.cache_tag);
+  EXPECT_TRUE(resolved.value().metadata.cache_tag.empty());
 
   std::string content;
   ASSERT_TRUE(readAll(*resolved.value().stream, content));

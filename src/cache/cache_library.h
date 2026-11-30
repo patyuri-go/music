@@ -74,11 +74,9 @@ public:
 
   // 命中 -> 直接读缓存；未命中 -> source_factory() 懒打开后返回 tee 写流。
   // source_factory 在第一次需要 source 时调用。
-  //
-  // cache_tag 只作为新条目的 metadata 保存，不参与命中判断。
   virtual Result<std::unique_ptr<ByteStream>>
-  open(const ImageCacheDescriptor &desc, std::string cache_tag,
-       SourceFactory source_factory, std::string mime_type);
+  open(const ImageCacheDescriptor &desc, SourceFactory source_factory,
+       std::string mime_type);
 
   virtual void gc();
   virtual Stats stats() const;
@@ -88,8 +86,7 @@ private:
   friend class CacheWriteObject;
 
   Result<std::shared_ptr<CacheObject>>
-  create_writer(const ImageCacheDescriptor &desc, Overwrite overwrite,
-                std::string cache_tag);
+  create_writer(const ImageCacheDescriptor &desc, Overwrite overwrite);
 
   std::shared_ptr<Core> core_;
 };

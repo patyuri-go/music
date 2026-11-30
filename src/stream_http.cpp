@@ -596,7 +596,6 @@ void serve_artwork_async(const RequestPtr &req,
             ResponsePtr not_modified = drogon::HttpResponse::newHttpResponse();
             not_modified->setStatusCode(drogon::k304NotModified);
             not_modified->addHeader("ETag", etag);
-            not_modified->addHeader("Cache-Control", "public, max-age=3600");
             return {not_modified, {}};
           }
         }
@@ -617,7 +616,6 @@ void serve_artwork_async(const RequestPtr &req,
           if (!etag.empty()) {
             res->addHeader("ETag", etag);
           }
-          res->addHeader("Cache-Control", "public, max-age=3600");
           if (!info.library_id.empty()) {
             res->addHeader("X-Musicd-Origin", info.library_id);
           }
@@ -630,9 +628,6 @@ void serve_artwork_async(const RequestPtr &req,
                     send_timeout_ms());
         if (!etag.empty() && prepared.response) {
           prepared.response->addHeader("ETag", etag);
-        }
-        if (prepared.response) {
-          prepared.response->addHeader("Cache-Control", "public, max-age=3600");
         }
         return prepared;
       },

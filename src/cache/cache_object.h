@@ -25,8 +25,6 @@ public:
   virtual std::string type() const = 0;
   virtual std::int64_t size() const = 0;
   virtual std::string mime_type() const = 0;
-  // 缓存标签（本地 mtime+size / 网易云 URL 哈希等），只做元数据，不进 hash。
-  virtual std::string cache_tag() const = 0;
 
   // 项目使用 C++17，没有 std::span；tee 流直接从 vector<byte> 传指针+长度。
   virtual Status write(const std::byte *data, std::size_t size) = 0;

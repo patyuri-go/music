@@ -170,8 +170,7 @@ int main(int argc, char **argv) {
             static_cast<unsigned char>(cover.body[0]) == 0xFF &&
             static_cast<unsigned char>(cover.body[1]) == 0xD8,
         "封面字节含 JPEG magic");
-  check(cover.header("cache-control").find("max-age") != std::string::npos,
-        "封面带 Cache-Control");
+  check(cover.header("cache-control").empty(), "封面不带 Cache-Control");
 
   // ETag 来源已从存储上游改为路由层的 ArtworkRef.cache_tag（见决策文档
   // 第 16 节），所以这里先取首次响应的 ETag，再用它做条件请求。
@@ -184,8 +183,7 @@ int main(int argc, char **argv) {
   check(cached.body.empty(), "304 无响应体");
   check(cached.header("etag") == cover_etag,
         "304 保留 ETag（" + cached.header("etag") + "）");
-  check(cached.header("cache-control").find("max-age") != std::string::npos,
-        "304 保留 Cache-Control");
+  check(cached.header("cache-control").empty(), "304 不带 Cache-Control");
 
   // 首次 GET 已填缓存：把存储实体切到 500 后再次无条件取图，应仍从缓存
   // 返回完整字节；否则会暴露为 503/空 body。

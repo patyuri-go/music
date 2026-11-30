@@ -1085,7 +1085,7 @@ LocalLibrary::artwork_location(const ArtworkRef &ref, StreamIntent intent,
   std::shared_ptr<CacheLibrary> cache = cache_library_;
   if (cache != nullptr && cache->enabled()) {
     const ImageCacheDescriptor descriptor = image_cache_descriptor_for(ref);
-    auto opened = cache->open(descriptor, cache_tag, source_factory, mime);
+    auto opened = cache->open(descriptor, source_factory, mime);
     if (opened.ok()) {
       stream = std::move(opened).value();
     } else {

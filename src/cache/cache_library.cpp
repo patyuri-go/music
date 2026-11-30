@@ -129,7 +129,6 @@ struct CacheRow {
   std::string type;
   std::string cache_file;
   std::string mime_type;
-  std::string cache_tag;
   std::int64_t bytes = 0;
   std::int64_t created_at = 0;
   std::int64_t last_hit_at = 0;
@@ -138,7 +137,7 @@ struct CacheRow {
 std::optional<CacheRow> lookupRow(db::Session &database, const std::string &key,
                                   const std::string &type) {
   const db::ResultSet result = database.query(
-      "SELECT key, type, cache_file, bytes, mime_type, cache_tag, "
+      "SELECT key, type, cache_file, bytes, mime_type, "
       "created_at, last_hit_at FROM cache_entries WHERE key=? AND type=?",
       {key, type});
   if (result.rows.empty()) {
@@ -151,9 +150,8 @@ std::optional<CacheRow> lookupRow(db::Session &database, const std::string &key,
   entry.cache_file = textAt(row, 2);
   entry.bytes = intAt(row, 3);
   entry.mime_type = textAt(row, 4);
-  entry.cache_tag = textAt(row, 5);
-  entry.created_at = intAt(row, 6);
-  entry.last_hit_at = intAt(row, 7);
+  entry.created_at = intAt(row, 5);
+  entry.last_hit_at = intAt(row, 6);
   return entry;
 }
 
@@ -164,7 +162,6 @@ void ensureSchema(db::Session &database) {
                 "cache_file TEXT NOT NULL,"
                 "bytes INTEGER NOT NULL,"
                 "mime_type TEXT NOT NULL DEFAULT '',"
-                "cache_tag TEXT NOT NULL DEFAULT '',"
                 "created_at INTEGER NOT NULL,"
                 "last_hit_at INTEGER NOT NULL)");
   // GC 两条路径：按类型 + 最近命中淘汰；按类型扫描字节数做容量统计。
@@ -187,15 +184,13 @@ struct CacheEntryState {
   std::string type;
   std::string cache_file;
   std::string mime_type;
-  std::string cache_tag;
   std::int64_t bytes = 0;
 };
 
 bool sameEntry(const std::shared_ptr<const CacheEntryState> &state,
                const CacheEntryState &other) {
   return state->key == other.key && state->cache_file == other.cache_file &&
-         state->bytes == other.bytes && state->mime_type == other.mime_type &&
-         state->cache_tag == other.cache_tag;
+         state->bytes == other.bytes && state->mime_type == other.mime_type;
 }
 
 class CacheReadStream final : public ByteStream {
@@ -243,7 +238,6 @@ public:
   std::string type() const override { return state_->type; }
   std::int64_t size() const override { return state_->bytes; }
   std::string mime_type() const override { return state_->mime_type; }
-  std::string cache_tag() const override { return state_->cache_tag; }
 
   Status write(const std::byte *, std::size_t) override {
     return Status::failure(
@@ -292,9 +286,8 @@ struct CacheLibrary::Core {
 
   std::shared_ptr<const CacheEntryState>
   acquireState(const CacheRow &row, const fs::path &path) {
-    const CacheEntryState candidate{row.key,          row.type,
-                                    path.string(),    row.mime_type,
-                                    row.cache_tag,    row.bytes};
+    const CacheEntryState candidate{row.key,       row.type,     path.string(),
+                                    row.mime_type, row.bytes};
     std::lock_guard<std::mutex> lock(registry_mu);
     const auto it = by_key.find(row.key);
     if (it != by_key.end()) {
@@ -380,9 +373,8 @@ struct CacheLibrary::Core {
 class CacheWriteObject final : public CacheObject {
 public:
   CacheWriteObject(std::shared_ptr<CacheLibrary::Core> core, std::string key,
-                   std::string type, std::string cache_tag)
-      : core_(std::move(core)), key_(std::move(key)), type_(std::move(type)),
-        cache_tag_(std::move(cache_tag)) {}
+                   std::string type)
+      : core_(std::move(core)), key_(std::move(key)), type_(std::move(type)) {}
 
   ~CacheWriteObject() override {
     if (!committed_) {
@@ -394,7 +386,6 @@ public:
   std::string type() const override { return type_; }
   std::int64_t size() const override { return bytes_; }
   std::string mime_type() const override { return mime_; }
-  std::string cache_tag() const override { return cache_tag_; }
 
   Status write(const std::byte *data, std::size_t size) override {
     if (committed_) {
@@ -507,14 +498,13 @@ public:
       std::lock_guard<std::mutex> lock(core_->write_mu);
       database.execute(
           "INSERT INTO cache_entries(key, type, cache_file, bytes, "
-          "mime_type, cache_tag, created_at, last_hit_at) "
-          "VALUES(?, ?, ?, ?, ?, ?, ?, ?) "
+          "mime_type, created_at, last_hit_at) "
+          "VALUES(?, ?, ?, ?, ?, ?, ?) "
           "ON CONFLICT(key) DO UPDATE SET "
           "type=excluded.type, cache_file=excluded.cache_file, "
           "bytes=excluded.bytes, mime_type=excluded.mime_type, "
-          "cache_tag=excluded.cache_tag, last_hit_at=excluded.last_hit_at",
-          {key_, type_, final_path_.string(), bytes_, mime_type, cache_tag_,
-           now, now});
+          "last_hit_at=excluded.last_hit_at",
+          {key_, type_, final_path_.string(), bytes_, mime_type, now, now});
     } catch (const std::exception &ex) {
       return Status::failure(cacheError(
           ErrorCode::Internal,
@@ -526,7 +516,6 @@ public:
     state->type = type_;
     state->cache_file = final_path_.string();
     state->mime_type = mime_type;
-    state->cache_tag = cache_tag_;
     state->bytes = bytes_;
     std::shared_ptr<const CacheEntryState> const_state = state;
     state_ = core_->publishState(const_state);
@@ -623,7 +612,6 @@ private:
   std::shared_ptr<CacheLibrary::Core> core_;
   std::string key_;
   std::string type_;
-  std::string cache_tag_;
   std::string mime_;
   std::ofstream output_;
   fs::path temp_path_;
@@ -996,7 +984,7 @@ CacheLibrary::match(const ImageCacheDescriptor &desc) {
 
 Result<std::shared_ptr<CacheObject>>
 CacheLibrary::create_writer(const ImageCacheDescriptor &desc,
-                            Overwrite overwrite, std::string cache_tag) {
+                            Overwrite overwrite) {
   if (!core_->ready.load()) {
     return Result<std::shared_ptr<CacheObject>>::failure(
         cacheError(ErrorCode::Internal, "cache library is not initialized"));
@@ -1026,8 +1014,7 @@ CacheLibrary::create_writer(const ImageCacheDescriptor &desc,
     }
 
     std::shared_ptr<CacheObject> object =
-        std::make_shared<CacheWriteObject>(core_, key, type,
-                                           std::move(cache_tag));
+        std::make_shared<CacheWriteObject>(core_, key, type);
     return Result<std::shared_ptr<CacheObject>>::success(std::move(object));
   } catch (const std::exception &ex) {
     return Result<std::shared_ptr<CacheObject>>::failure(
@@ -1038,11 +1025,11 @@ CacheLibrary::create_writer(const ImageCacheDescriptor &desc,
 
 Result<std::shared_ptr<CacheObject>>
 CacheLibrary::create(const ImageCacheDescriptor &desc, Overwrite overwrite) {
-  return create_writer(desc, overwrite, {});
+  return create_writer(desc, overwrite);
 }
 
 Result<std::unique_ptr<ByteStream>>
-CacheLibrary::open(const ImageCacheDescriptor &desc, std::string cache_tag,
+CacheLibrary::open(const ImageCacheDescriptor &desc,
                    SourceFactory source_factory, std::string mime_type) {
   if (!core_->ready.load()) {
     return Result<std::unique_ptr<ByteStream>>::failure(
@@ -1063,8 +1050,7 @@ CacheLibrary::open(const ImageCacheDescriptor &desc, std::string cache_tag,
     }
   }
 
-  // 命中直接读缓存，不再比较 cache_tag；tag 只作为新条目的 metadata 保存。
-  // 命中句柄在返回后由读流持有，写者不会在这里创建写对象。
+  // 命中直接读缓存；命中句柄在返回后由读流持有，写者不会在这里创建写对象。
   {
     auto matched = match(desc);
     if (matched.ok()) {
@@ -1074,7 +1060,7 @@ CacheLibrary::open(const ImageCacheDescriptor &desc, std::string cache_tag,
     }
   }
 
-  auto writer = create_writer(desc, Overwrite::Yes, std::move(cache_tag));
+  auto writer = create_writer(desc, Overwrite::Yes);
   if (!writer.ok()) {
     return Result<std::unique_ptr<ByteStream>>::failure(writer.error());
   }
