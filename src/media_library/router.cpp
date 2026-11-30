@@ -856,28 +856,15 @@ Router::resolve_artwork_source(const SourceRef &owner, StreamIntent intent,
       owner, Aspect::Artwork, ctx,
       [intent](Library &library, const SourceRef &candidate,
                const CallContext &call_ctx) -> Result<ResolvedStream> {
-        auto provider = library.capability<ArtworkProvider>();
-        if (!provider.has_value()) {
-          // 缺能力必须按可回退错误上报：库声明了 ArtworkRead 但没注册
-          // provider 属于配置问题，不应让整条链接直接失败。
-          return Result<ResolvedStream>::failure(
-              Error::make(ErrorCode::ProviderUnavailable,
-                          "no artwork provider"));
-        }
-        Result<ArtworkRef> artwork =
-            provider->get().get_artwork(candidate, call_ctx);
-        if (!artwork.ok()) {
-          return Result<ResolvedStream>::failure(artwork.error());
-        }
-
         auto bytes = library.capability<ArtworkBytes>();
         if (!bytes.has_value()) {
           return Result<ResolvedStream>::failure(
               Error::make(ErrorCode::ProviderUnavailable,
                           "no artwork bytes"));
         }
-        return bytes->get().artwork_location(artwork.value(), intent,
-                                             call_ctx);
+        ArtworkRef artwork;
+        artwork.owner = candidate;
+        return bytes->get().artwork_location(artwork, intent, call_ctx);
       });
 }
 

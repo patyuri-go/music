@@ -642,14 +642,7 @@ TEST(RouterTest, StreamOpenProbeFailureFallsBackToNextCandidate) {
   ASSERT_EQ(remote->resolver().intents.size(), 1u);
 }
 
-// ---- 封面：get_artwork + artwork_location 合成 ResolvedStream --------------
-
-Result<ArtworkRef> artworkFor(const SourceRef &owner, std::string cache_tag = {}) {
-  ArtworkRef ref;
-  ref.owner = owner;
-  ref.cache_tag = std::move(cache_tag);
-  return Result<ArtworkRef>::success(std::move(ref));
-}
+// ---- 封面：artwork_location 直接合成 ResolvedStream ------------------------
 
 Result<ResolvedStream> artworkStreamFor(const SourceRef &owner,
                                         StreamIntent intent,
@@ -682,9 +675,6 @@ TEST(RouterTest, ArtworkMetadataOnlyReturnsNoStream) {
   Env env;
   const auto local =
       addLibrary(env.registry, "local-main", true, {CapabilityId::ArtworkRead});
-  local->artwork_provider().handler = [](const SourceRef &owner) {
-    return artworkFor(owner, "etag-local");
-  };
   local->artwork_bytes().handler = [](const ArtworkRef &ref,
                                       StreamIntent intent) {
     return artworkStreamFor(ref.owner, intent, "image/jpeg", 1234);
@@ -716,9 +706,6 @@ TEST(RouterTest, ArtworkOpenReturnsPreparedStream) {
   Env env;
   const auto local =
       addLibrary(env.registry, "local-main", true, {CapabilityId::ArtworkRead});
-  local->artwork_provider().handler = [](const SourceRef &owner) {
-    return artworkFor(owner, "etag-cache");
-  };
   int prepare_calls = 0;
   local->artwork_bytes().handler = [&prepare_calls](const ArtworkRef &ref,
                                                     StreamIntent intent) {
@@ -751,14 +738,8 @@ TEST(RouterTest, ArtworkStreamNotFoundFallsBackToNextCandidate) {
       addLibrary(env.registry, "local-main", true, {CapabilityId::ArtworkRead});
   const auto remote =
       addLibrary(env.registry, "netease-main", true, {CapabilityId::ArtworkRead});
-  local->artwork_provider().handler = [](const SourceRef &owner) {
-    return artworkFor(owner);
-  };
   local->artwork_bytes().handler = [](const ArtworkRef &, StreamIntent) {
     return artworkStreamFailWith(ErrorCode::NotFound);
-  };
-  remote->artwork_provider().handler = [](const SourceRef &owner) {
-    return artworkFor(owner, "etag-remote");
   };
   remote->artwork_bytes().handler = [](const ArtworkRef &ref, StreamIntent intent) {
     return artworkStreamFor(ref.owner, intent, "image/jpeg", 4321);
@@ -786,19 +767,16 @@ TEST(RouterTest, ArtworkStreamNotFoundFallsBackToNextCandidate) {
   ASSERT_NE(resolved.stream, nullptr);
 }
 
-// 14. get_artwork 返回 ProviderUnavailable 时同样换源。
-TEST(RouterTest, ArtworkProviderUnavailableFallsBackToNextCandidate) {
+// 14. artwork_location 返回 ProviderUnavailable 时同样换源；字节路径不再
+//     经过 get_artwork。
+TEST(RouterTest, ArtworkBytesUnavailableFallsBackToNextCandidate) {
   Env env;
   const auto local =
       addLibrary(env.registry, "local-main", true, {CapabilityId::ArtworkRead});
   const auto remote =
       addLibrary(env.registry, "netease-main", true, {CapabilityId::ArtworkRead});
-  local->artwork_provider().handler = [](const SourceRef &) {
-    return Result<ArtworkRef>::failure(
-        Error::make(ErrorCode::ProviderUnavailable, "storage down"));
-  };
-  remote->artwork_provider().handler = [](const SourceRef &owner) {
-    return artworkFor(owner);
+  local->artwork_bytes().handler = [](const ArtworkRef &, StreamIntent) {
+    return artworkStreamFailWith(ErrorCode::ProviderUnavailable);
   };
   remote->artwork_bytes().handler = [](const ArtworkRef &ref, StreamIntent intent) {
     return artworkStreamFor(ref.owner, intent, "image/jpeg", 10);
@@ -815,12 +793,15 @@ TEST(RouterTest, ArtworkProviderUnavailableFallsBackToNextCandidate) {
   EXPECT_EQ(result.value().source.library_id, "netease-main");
   EXPECT_TRUE(result.value().substituted);
   ASSERT_EQ(result.value().attempts.size(), 2u);
-  EXPECT_EQ(local->artwork_provider().calls.size(), 1u);
-  EXPECT_EQ(remote->artwork_provider().calls.size(), 1u);
+  ASSERT_TRUE(result.value().attempts[0].error.has_value());
+  EXPECT_EQ(*result.value().attempts[0].error, ErrorCode::ProviderUnavailable);
+  EXPECT_TRUE(local->artwork_provider().calls.empty());
+  EXPECT_TRUE(remote->artwork_provider().calls.empty());
+  EXPECT_EQ(local->artwork_bytes().calls.size(), 1u);
   EXPECT_EQ(remote->artwork_bytes().calls.size(), 1u);
 }
 
-// 15. 库声明了 ArtworkRead 但没注册 ArtworkProvider：按可回退的
+// 15. 库声明了 ArtworkRead 但没注册 ArtworkBytes：按可回退的
 //     ProviderUnavailable 上报，不能报 Unsupported（后者不会触发换源）。
 TEST(RouterTest, MissingArtworkCapabilityFallsBackAsProviderUnavailable) {
   Env env;
@@ -828,9 +809,6 @@ TEST(RouterTest, MissingArtworkCapabilityFallsBackAsProviderUnavailable) {
              /*with_artwork=*/false);
   const auto remote =
       addLibrary(env.registry, "netease-main", true, {CapabilityId::ArtworkRead});
-  remote->artwork_provider().handler = [](const SourceRef &owner) {
-    return artworkFor(owner);
-  };
   remote->artwork_bytes().handler = [](const ArtworkRef &ref, StreamIntent intent) {
     return artworkStreamFor(ref.owner, intent, "image/jpeg", 10);
   };
