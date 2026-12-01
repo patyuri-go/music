@@ -90,6 +90,10 @@ public:
                                         const CallContext &ctx) override;
   Result<Playlist> get_playlist(const PlaylistRef &ref,
                                 const CallContext &ctx) override;
+  // 歌单封面字节出口：每次直接问平台要 coverImgUrl，不进图片缓存。
+  Result<ResolvedStream> get_playlist_artwork(const PlaylistRef &ref,
+                                              StreamIntent intent,
+                                              const CallContext &ctx) override;
 
   // 封面字节出口：内部构造并探测远端 http 图片流，locator 不出库。
   Result<ResolvedStream> artwork_location(const ArtworkRef &ref,

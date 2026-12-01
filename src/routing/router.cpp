@@ -924,6 +924,20 @@ Router::resolve_stream_in(const SourceRef &owner, Aspect aspect,
           }
           return resolver->get().resolve_playback(candidate, intent, call_ctx);
         }
+        // 歌单封面从 PlaylistReader 出，不走 ArtworkBytes，也不进图片缓存。
+        if (candidate.entity_type == EntityType::Playlist) {
+          auto reader = library.capability<PlaylistReader>();
+          if (!reader.has_value()) {
+            Error error =
+                Error::make(ErrorCode::Unsupported, "no playlist reader");
+            error.library_id = candidate.library_id;
+            error.capability =
+                std::string(capability_name(CapabilityId::PlaylistRead));
+            return Result<ResolvedStream>::failure(std::move(error));
+          }
+          return reader->get().get_playlist_artwork(candidate, intent,
+                                                    call_ctx);
+        }
         auto bytes = library.capability<ArtworkBytes>();
         if (!bytes.has_value()) {
           return Result<ResolvedStream>::failure(

@@ -801,15 +801,16 @@ NeteaseClient::user_playlists(const std::string &uid, int limit, int offset,
 }
 
 media_library::Result<NeteasePlaylist>
-NeteaseClient::playlist(std::int64_t id, const media_library::CallContext &ctx) {
+NeteaseClient::playlist(std::int64_t id, const media_library::CallContext &ctx,
+                        bool cacheable) {
   using Result = media_library::Result<NeteasePlaylist>;
   if (id <= 0) {
     return Result::failure(media_library::Error::make(
         media_library::ErrorCode::InvalidRequest,
         "netease playlist id is invalid"));
   }
-  auto body =
-      get_json("/playlist/detail", {{"id", std::to_string(id)}}, ctx);
+  auto body = get_json("/playlist/detail", {{"id", std::to_string(id)}}, ctx,
+                       cacheable);
   if (!body.ok()) {
     return Result::failure(body.error());
   }

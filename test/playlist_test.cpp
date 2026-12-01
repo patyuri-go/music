@@ -49,7 +49,7 @@ std::string fixtureEnv(const char *key) {
   return std::string{value};
 }
 
-// fake_netease 的端点命中计数：用来证明第二次封面请求命中缓存、没打上游。
+// fake_netease 的端点命中计数：用来证明歌单封面每次都打上游、不进缓存。
 Json::Value neteaseStats(int port) {
   const Response r =
       test_http::httpRequest("127.0.0.1", port, "GET", "/__control/stats");
@@ -265,26 +265,34 @@ int main(int argc, char **argv) {
   check(r.header("etag").empty(), "网易云歌单封面 ETag 留空（实际 " +
                                       r.header("etag") + "）");
 
-  const int miss_count =
+  const int first_count =
       pathCount(neteaseStats(netease_port), "/playlist/detail");
-  check(miss_count == pathCount(before, "/playlist/detail") + 1,
-        "首次 miss 恰好请求一次 /playlist/detail（实际 " +
-            std::to_string(miss_count) + "）");
+  check(first_count == pathCount(before, "/playlist/detail") + 1,
+        "首次请求恰好请求一次 /playlist/detail（实际 " +
+            std::to_string(first_count) + "）");
 
-  // 第二次必须命中图片缓存：同一 descriptor，不再打上游。
+  // 歌单封面不进图片缓存：第二次仍要重新问平台。
   r = test_http::httpRequest(host, port, "GET", netease_url);
   check(r.status == 200 && r.body.size() ==
                                static_cast<std::size_t>(
                                    fixture::kNeteasePlaylistCoverSize),
-        "第二次命中缓存仍出完整封面");
-  check(pathCount(neteaseStats(netease_port), "/playlist/detail") == miss_count,
-        "第二次 hit 不再请求 /playlist/detail");
+        "第二次请求仍出完整封面");
+  const int second_count =
+      pathCount(neteaseStats(netease_port), "/playlist/detail");
+  check(second_count == pathCount(before, "/playlist/detail") + 2,
+        "第二次请求仍打一次 /playlist/detail（实际 " +
+            std::to_string(second_count) + "）");
 
-  // HEAD 只回头；Range 在缓存命中后按本地文件语义切分。
+  // HEAD 只要元数据，不应请求平台。
   r = test_http::httpRequest(host, port, "HEAD", netease_url);
   check(r.status == 200, "HEAD v1 artwork -> 200（实际 " +
                              std::to_string(r.status) + "）");
   check(r.body.empty(), "HEAD v1 artwork 无 body");
+  check(pathCount(neteaseStats(netease_port), "/playlist/detail") ==
+            second_count,
+        "HEAD 元数据不请求 /playlist/detail");
+
+  // Range 走远端流：由 HTTP 流按本地语义切分。
   r = test_http::httpRequest(host, port, "GET", netease_url, "",
                              {"Range: bytes=0-99"});
   check(r.status == 206, "Range v1 artwork -> 206（实际 " +

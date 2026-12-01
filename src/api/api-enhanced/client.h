@@ -216,8 +216,12 @@ public:
                  const media_library::CallContext &ctx);
 
   // /playlist/detail?id=
+  //
+  // cacheable=false 用于「每次都要最新封面」的取图路径：绕过客户端
+  // 元数据缓存，直接问平台。
   media_library::Result<NeteasePlaylist>
-  playlist(std::int64_t id, const media_library::CallContext &ctx);
+  playlist(std::int64_t id, const media_library::CallContext &ctx,
+           bool cacheable = true);
 
   // /playlist/track/all?id=&limit=&offset=：只返回曲目，不含歌单元信息。
   media_library::Result<NeteasePage<NeteaseSong>>

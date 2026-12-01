@@ -1029,13 +1029,6 @@ NeteaseLibrary::picture_of(const SourceRef &owner,
     }
     return std::nullopt;
   }
-  case EntityType::Playlist: {
-    auto playlist = client->playlist(id.value(), ctx);
-    if (playlist.ok() && !playlist.value().cover_img_url.empty()) {
-      return playlist.value().cover_img_url;
-    }
-    return std::nullopt;
-  }
   case EntityType::Artist:
   case EntityType::AlbumArtist: {
     auto artist = client->artist(id.value(), ctx);
@@ -1114,30 +1107,6 @@ NeteaseLibrary::artwork_location(const ArtworkRef &ref, StreamIntent intent,
   // source 懒打开：命中时完全不请求网易云元数据；未命中才取 picture URL。
   auto source_factory = [this, owner = ref.owner, ctx, mime, timeout]()
       -> Result<std::unique_ptr<ByteStream>> {
-    // 歌单要保留 detail 的失败码：picture_of 会把所有失败吞成「无图」，
-    // 而歌单规范要求详情调用失败（如 ProviderUnavailable）原样上报。
-    if (owner.entity_type == EntityType::Playlist) {
-      std::shared_ptr<api_enhanced::NeteaseClient> client;
-      {
-        std::lock_guard<std::mutex> lock(mutex_);
-        client = client_;
-      }
-      const auto id = api_enhanced::platform_id_of(owner);
-      if (client == nullptr || !id.has_value()) {
-        return Result<std::unique_ptr<ByteStream>>::failure(Error::make(
-            ErrorCode::NotFound, "netease playlist artwork not found"));
-      }
-      auto detail = client->playlist(id.value(), ctx);
-      if (!detail.ok()) {
-        return Result<std::unique_ptr<ByteStream>>::failure(detail.error());
-      }
-      if (detail.value().cover_img_url.empty()) {
-        return Result<std::unique_ptr<ByteStream>>::failure(Error::make(
-            ErrorCode::NotFound, "netease playlist artwork not found"));
-      }
-      return make_http_stream(detail.value().cover_img_url, mime,
-                              std::nullopt, true, timeout, 0);
-    }
     const std::optional<std::string> picture = picture_of(owner, ctx);
     if (!picture.has_value() || picture->empty()) {
       return Result<std::unique_ptr<ByteStream>>::failure(Error::make(
@@ -1367,6 +1336,71 @@ Result<Playlist> NeteaseLibrary::get_playlist(const PlaylistRef &ref,
   }
 
   return R::success(std::move(playlist));
+}
+
+Result<ResolvedStream>
+NeteaseLibrary::get_playlist_artwork(const PlaylistRef &ref,
+                                     StreamIntent intent,
+                                     const CallContext &ctx) {
+  using R = Result<ResolvedStream>;
+
+  const std::string mime = "image/jpeg";
+  StreamMetadata metadata;
+  metadata.owner = ref;
+  metadata.mime_type = mime;
+  metadata.content_length = -1; // 远端封面长度未知，OpenStream 探测后再补
+  metadata.range_supported = true;
+  // 歌单封面不进图片缓存：cache_tag 留空，也不碰 CacheLibrary。
+  metadata.cache_tag = std::string{};
+
+  if (intent == StreamIntent::MetadataOnly) {
+    return R::success(ResolvedStream{std::move(metadata), nullptr});
+  }
+
+  std::shared_ptr<api_enhanced::NeteaseClient> client;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    client = client_;
+  }
+  const auto id = api_enhanced::platform_id_of(ref);
+  if (client == nullptr || !id.has_value()) {
+    return R::failure(Error::make(ErrorCode::NotFound,
+                                  "netease playlist artwork not found"));
+  }
+  // 每次取图都直接问平台：不查缓存，detail 失败码原样上报。
+  auto detail = client->playlist(id.value(), ctx, /*cacheable=*/false);
+  if (!detail.ok()) {
+    return R::failure(detail.error());
+  }
+  if (detail.value().cover_img_url.empty()) {
+    return R::failure(Error::make(ErrorCode::NotFound,
+                                  "netease playlist artwork not found"));
+  }
+
+  const std::int64_t timeout = open_timeout_for(ctx, 8000);
+  auto opened = make_http_stream(detail.value().cover_img_url, mime,
+                                 std::nullopt, true, timeout, 0);
+  if (!opened.ok()) {
+    return R::failure(opened.error());
+  }
+  std::unique_ptr<ByteStream> stream = std::move(opened).value();
+  if (stream == nullptr) {
+    return R::failure(Error::make(ErrorCode::Internal,
+                                  "playlist artwork stream is not available"));
+  }
+  const Status ready = stream->prepare();
+  if (!ready.ok()) {
+    return R::failure(ready.error());
+  }
+  const StreamInfo info = stream->info();
+  if (info.size_bytes >= 0) {
+    metadata.content_length = info.size_bytes;
+  }
+  if (!info.mime_type.empty()) {
+    metadata.mime_type = info.mime_type;
+  }
+  metadata.range_supported = info.seekable;
+  return R::success(ResolvedStream{std::move(metadata), std::move(stream)});
 }
 
 Result<std::shared_ptr<NeteaseLibrary>>

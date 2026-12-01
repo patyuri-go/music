@@ -191,6 +191,15 @@ public:
                                                 const CallContext &ctx) = 0;
   virtual Result<Playlist> get_playlist(const PlaylistRef &ref,
                                         const CallContext &ctx) = 0;
+  virtual Result<ResolvedStream>
+  get_playlist_artwork(const PlaylistRef &ref, StreamIntent intent,
+                       const CallContext &ctx) {
+    (void)ref;
+    (void)intent;
+    (void)ctx;
+    return Result<ResolvedStream>::failure(Error::make(
+        ErrorCode::NotFound, "playlist artwork is not supported"));
+  }
 };
 
 // 可选能力：把封面描述变成字节流。

@@ -76,6 +76,12 @@ public:
   // 记录最近一次请求的 path，方便断言。
   const std::string &last_path() const noexcept { return last_path_; }
 
+  // 端点命中次数，用来断言「每次都打上游」。
+  int request_count(const std::string &path) const {
+    const auto it = counts_.find(path);
+    return it == counts_.end() ? 0 : it->second;
+  }
+
   media_library::Result<std::string> get(
       const std::string &path,
       const std::vector<std::pair<std::string, std::string>> &query,
@@ -83,6 +89,7 @@ public:
     (void)query;
     (void)ctx;
     last_path_ = path;
+    ++counts_[path];
     const auto it = replies_.find(path);
     if (it == replies_.end()) {
       media_library::Error error = media_library::Error::make(
@@ -99,6 +106,7 @@ public:
 
 private:
   std::map<std::string, Reply> replies_;
+  std::map<std::string, int> counts_;
   std::string last_path_;
 };
 
