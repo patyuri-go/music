@@ -33,6 +33,7 @@ add_executable(unit_tests
   ${PROJECT_SOURCE_DIR}/src/routing/aspect.cpp
   ${PROJECT_SOURCE_DIR}/src/runtime/registry.cpp
   ${PROJECT_SOURCE_DIR}/src/routing/router.cpp
+  ${PROJECT_SOURCE_DIR}/src/routing/media_router.cpp
   ${PROJECT_SOURCE_DIR}/src/streaming/byte_stream.cpp
   ${PROJECT_SOURCE_DIR}/src/cache/artwork_cache.cpp
   ${PROJECT_SOURCE_DIR}/src/cache/cache_descriptor.cpp

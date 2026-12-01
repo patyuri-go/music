@@ -140,6 +140,20 @@ inline std::string kNeteaseEntityAudioBytes() {
   return neteaseAudioBytes(kNeteaseEntityAudioSize, 6, "FNE2");
 }
 
+// ---- 网易云歌单封面（集成测试） ----
+inline const std::string kNeteasePlaylistId = "3571089302";
+inline const std::string kNeteasePlaylistNoCoverId = "3571089303";
+inline const std::string kNeteasePlaylistFailId = "3571089304";
+
+inline constexpr std::int64_t kNeteasePlaylistCoverSize = 8192;
+inline std::string kNeteasePlaylistCoverBytes() {
+  // JPEG magic + 固定公式填充，测试端用同一函数核对字节。
+  return neteaseAudioBytes(kNeteasePlaylistCoverSize, 11, "\xFF\xD8\xFF\xE0");
+}
+
+// 集成 harness 额外导出的端口，供测试直接查 fake_netease 的计数。
+inline const char *kEnvNeteasePort = "FIXTURE_NETEASE_PORT";
+
 } // namespace fixture
 
 #endif // MUSICD_TEST_FIXTURE_IDS_H

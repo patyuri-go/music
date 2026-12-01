@@ -198,6 +198,8 @@ set -a
 # shellcheck disable=SC1090
 eval "$("$TEST_BIN_DIR/test_fixture" env)"
 set +a
+# 集成测试需要直接查 fake_netease 的端点计数（证明缓存命中不再打上游）。
+export FIXTURE_NETEASE_PORT="$NETEASE_PORT"
 
 echo "== 启动 musicd (:${MAIN_PORT}) =="
 "$BIN_DIR/musicd" --config "$TMP_CONFIG" > "$LOG_DIR/musicd.log" 2>&1 &

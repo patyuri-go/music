@@ -899,6 +899,25 @@ http_server::ResponsePtr playlist(const http_server::RequestPtr &req, const std:
       200, json_util::dump(sourced_json(result.value(), playlist_json)));
 }
 
+void playlist_artwork(const http_server::RequestPtr &req, const std::string &ref,
+                      std::function<void(const http_server::ResponsePtr &)> callback) {
+  // 字节出口与曲目一致：owner 是歌单本身，只在该歌单自己的库出图。
+  const std::optional<SourceRef> parsed = parse_ref_param(ref);
+  if (!parsed.has_value()) {
+    callback(bad_ref());
+    return;
+  }
+  if (parsed->entity_type != EntityType::Playlist) {
+    callback(invalid("expected a playlist reference"));
+    return;
+  }
+  media_library::ArtworkRef artwork;
+  artwork.owner = *parsed;
+  stream_http::serve_artwork_async(
+      req, artwork, req && req->isHead(), stream_http::Protocol::Native,
+      std::move(callback));
+}
+
 // ---------------------------------------------------------------------------
 // 实体链接（EntityLink）：以 SourceRef 为句柄，内部 link_id 不出进程。
 // ---------------------------------------------------------------------------

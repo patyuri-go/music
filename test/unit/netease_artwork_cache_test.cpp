@@ -110,6 +110,153 @@ bool readAll(ByteStream &stream, std::string &out) {
 
 } // namespace
 
+TEST(NeteaseArtworkCacheTest, PlaylistUsesPlaylistDescriptorAndCacheHitSkipsDetail) {
+  const TempCacheDir dir;
+  CacheLibraryOptions options;
+  options.directory = dir.path();
+
+  auto cache = std::make_shared<CacheLibrary>(options);
+  std::string error;
+  ASSERT_TRUE(cache->init(error)) << error;
+
+  // 不给任何 /playlist/detail 回复：命中缓存时绝不能走到这里。
+  auto transport = std::make_shared<api_enhanced::FakeNeteaseTransport>();
+  auto client = std::make_shared<api_enhanced::NeteaseClient>(
+      transport, api_enhanced::NeteaseClientOptions{});
+  auto library = std::make_shared<media_library::NeteaseLibrary>(
+      "netease-main", "网易云音乐", client, std::string{}, cache);
+
+  // 路由层交给 artwork_location 的 ref 只有 owner（kind 空、cache_tag 空）。
+  const SourceRef owner{"netease-main", EntityType::Playlist, "3571089302"};
+  // 与 Router::resolve_artwork_source 构造的 ref 完全一致。
+  ArtworkRef ref;
+  ref.owner = owner;
+
+  const auto descriptor = media_library::image_cache_descriptor_for(ref);
+  EXPECT_EQ(descriptor.resource_id, "netease-main:playlist:3571089302");
+  EXPECT_EQ(descriptor.variant, "primary");
+
+  const std::string payload = "playlist-cover";
+  auto filled = cache->open(
+      descriptor,
+      [payload]() -> Result<std::unique_ptr<ByteStream>> {
+        return Result<std::unique_ptr<ByteStream>>::success(
+            std::make_unique<MemoryStream>(payload));
+      },
+      "image/jpeg");
+  ASSERT_TRUE(filled.ok()) << filled.error().message;
+  std::string primed;
+  ASSERT_TRUE(readAll(*filled.value(), primed));
+  EXPECT_EQ(primed, payload);
+
+  const auto resolved =
+      library->artwork_location(ref, media_library::StreamIntent::OpenStream,
+                                media_library::CallContext{});
+  ASSERT_TRUE(resolved.ok()) << resolved.error().message;
+  ASSERT_NE(resolved.value().stream, nullptr);
+  EXPECT_TRUE(transport->last_path().empty());
+  EXPECT_EQ(resolved.value().metadata.mime_type, "image/jpeg");
+  // 网易云封面照旧不产生 ETag。
+  EXPECT_TRUE(resolved.value().metadata.cache_tag.empty());
+
+  std::string content;
+  ASSERT_TRUE(readAll(*resolved.value().stream, content));
+  EXPECT_EQ(content, payload);
+}
+
+TEST(NeteaseArtworkCacheTest, PlaylistCacheMissFetchesPlaylistDetail) {
+  const TempCacheDir dir;
+  CacheLibraryOptions options;
+  options.directory = dir.path();
+
+  auto cache = std::make_shared<CacheLibrary>(options);
+  std::string error;
+  ASSERT_TRUE(cache->init(error)) << error;
+
+  auto transport = std::make_shared<api_enhanced::FakeNeteaseTransport>();
+  // 歌单存在但没有封面：miss 时必须拉 detail，然后按 NotFound 返回，
+  // 不合成兜底图、也不拿歌单内第一首歌的专辑图。
+  transport->set_reply(
+      "/playlist/detail",
+      {true, R"({"playlist":{"id":3571089302,"name":"no cover"}})",
+       media_library::ErrorCode::Internal});
+  auto client = std::make_shared<api_enhanced::NeteaseClient>(
+      transport, api_enhanced::NeteaseClientOptions{});
+  auto library = std::make_shared<media_library::NeteaseLibrary>(
+      "netease-main", "网易云音乐", client, std::string{}, cache);
+
+  const SourceRef owner{"netease-main", EntityType::Playlist, "3571089302"};
+  ArtworkRef ref;
+  ref.owner = owner;
+  const auto resolved =
+      library->artwork_location(ref, media_library::StreamIntent::OpenStream,
+                                media_library::CallContext{});
+  ASSERT_FALSE(resolved.ok());
+  EXPECT_EQ(resolved.error().code, media_library::ErrorCode::NotFound);
+  EXPECT_EQ(transport->last_path(), "/playlist/detail");
+}
+
+TEST(NeteaseArtworkCacheTest, PlaylistDetailNotFoundStaysNotFound) {
+  const TempCacheDir dir;
+  CacheLibraryOptions options;
+  options.directory = dir.path();
+
+  auto cache = std::make_shared<CacheLibrary>(options);
+  std::string error;
+  ASSERT_TRUE(cache->init(error)) << error;
+
+  auto transport = std::make_shared<api_enhanced::FakeNeteaseTransport>();
+  // 上游明确「歌单不存在」：必须原样是 NotFound，不能被改写成其他错误。
+  transport->set_reply("/playlist/detail",
+                       {false, std::string{},
+                        media_library::ErrorCode::NotFound});
+  auto client = std::make_shared<api_enhanced::NeteaseClient>(
+      transport, api_enhanced::NeteaseClientOptions{});
+  auto library = std::make_shared<media_library::NeteaseLibrary>(
+      "netease-main", "网易云音乐", client, std::string{}, cache);
+
+  const SourceRef owner{"netease-main", EntityType::Playlist, "3571089302"};
+  ArtworkRef ref;
+  ref.owner = owner;
+  const auto resolved =
+      library->artwork_location(ref, media_library::StreamIntent::OpenStream,
+                                media_library::CallContext{});
+  ASSERT_FALSE(resolved.ok());
+  EXPECT_EQ(resolved.error().code, media_library::ErrorCode::NotFound);
+}
+
+TEST(NeteaseArtworkCacheTest, PlaylistDetailFailureKeepsProviderUnavailable) {
+  const TempCacheDir dir;
+  CacheLibraryOptions options;
+  options.directory = dir.path();
+
+  auto cache = std::make_shared<CacheLibrary>(options);
+  std::string error;
+  ASSERT_TRUE(cache->init(error)) << error;
+
+  auto transport = std::make_shared<api_enhanced::FakeNeteaseTransport>();
+  // detail 本身失败（网络/上游 5xx）：不能退化成「没有封面」的 NotFound。
+  transport->set_reply(
+      "/playlist/detail",
+      {false, std::string{},
+       media_library::ErrorCode::ProviderUnavailable});
+  auto client = std::make_shared<api_enhanced::NeteaseClient>(
+      transport, api_enhanced::NeteaseClientOptions{});
+  auto library = std::make_shared<media_library::NeteaseLibrary>(
+      "netease-main", "网易云音乐", client, std::string{}, cache);
+
+  const SourceRef owner{"netease-main", EntityType::Playlist, "3571089302"};
+  ArtworkRef ref;
+  ref.owner = owner;
+  const auto resolved =
+      library->artwork_location(ref, media_library::StreamIntent::OpenStream,
+                                media_library::CallContext{});
+  ASSERT_FALSE(resolved.ok());
+  EXPECT_EQ(resolved.error().code,
+            media_library::ErrorCode::ProviderUnavailable);
+  EXPECT_EQ(transport->last_path(), "/playlist/detail");
+}
+
 TEST(NeteaseArtworkCacheTest, HitServesCachedBytesWithoutSource) {
   const TempCacheDir dir;
   CacheLibraryOptions options;

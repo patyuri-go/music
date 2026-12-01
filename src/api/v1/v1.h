@@ -30,6 +30,8 @@ http_server::ResponsePtr artist_albums(const http_server::RequestPtr &req, const
 
 http_server::ResponsePtr playlists(const http_server::RequestPtr &req);
 http_server::ResponsePtr playlist(const http_server::RequestPtr &req, const std::string &ref);
+void playlist_artwork(const http_server::RequestPtr &req, const std::string &ref,
+                      std::function<void(const http_server::ResponsePtr &)> callback);
 
 // 实体链接：以 SourceRef 为句柄，内部 link_id 不出进程。
 http_server::ResponsePtr entity_link(const http_server::RequestPtr &req, const std::string &ref);

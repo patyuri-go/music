@@ -228,6 +228,10 @@ Json::Value playlist_dto(const media_library::Playlist &playlist,
                                 bool include_entries) {
   Json::Value node;
   node["id"] = id_of(playlist.ref);
+  // 歌单封面无条件与 id 同串：网易云有 coverImgUrl 时能出图，本地歌单
+  // 取图会得到 NotFound，由客户端画占位图。与 getPlaylist/getPlaylists
+  // 共用一个 DTO，改一处两端点都带。
+  node["coverArt"] = id_of(playlist.ref);
   node["name"] = playlist.name;
   if (!playlist.description.empty()) {
     node["comment"] = playlist.description;

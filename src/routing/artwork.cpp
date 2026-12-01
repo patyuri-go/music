@@ -27,8 +27,12 @@ public:
                              bool want_stream) override {
     const StreamIntent intent =
         want_stream ? StreamIntent::OpenStream : StreamIntent::MetadataOnly;
+    // 歌单封面是单源：只在歌单自己的库里找，不跨库回退、不换源。
+    // 其他实体保持多源封面路径不变。
     Result<Sourced<ResolvedStream>> routed =
-        router_->resolve_artwork_source(ref.owner, intent, ctx);
+        ref.owner.entity_type == EntityType::Playlist
+            ? router_->resolve_stream_in(ref.owner, Aspect::Artwork, intent, ctx)
+            : router_->resolve_artwork_source(ref.owner, intent, ctx);
     if (!routed.ok()) {
       return Result<OpenedArtwork>::failure(routed.error());
     }

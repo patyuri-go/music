@@ -239,6 +239,113 @@ void runSubsonic(const Config &cfg) {
             upstream_env["subsonic-response"]["status"].asString() == "failed",
         "上游 500 走 subsonic-response 信封（实际 " + upstream.body + "）");
   resetStorage(cfg);
+
+  std::cout << "\n== Subsonic：歌单封面 ==\n";
+  const std::string netease_playlist_ref =
+      "netease-main:playlist:" + fixture::kNeteasePlaylistId;
+  const Response playlist_cover = get(
+      cfg, cfg.subsonic_port,
+      "/rest/getCoverArt?id=" + urlEncodeRef(netease_playlist_ref));
+  check(playlist_cover.status == 200,
+        "getCoverArt(网易云歌单) -> 200（实际 " +
+            std::to_string(playlist_cover.status) + "）");
+  check(playlist_cover.body.size() ==
+            static_cast<std::size_t>(fixture::kNeteasePlaylistCoverSize),
+        "网易云歌单封面字节数 = " +
+            std::to_string(fixture::kNeteasePlaylistCoverSize) + "（实际 " +
+            std::to_string(playlist_cover.body.size()) + "）");
+  check(playlist_cover.body.size() >= 2 &&
+            static_cast<unsigned char>(playlist_cover.body[0]) == 0xFF &&
+            static_cast<unsigned char>(playlist_cover.body[1]) == 0xD8,
+        "网易云歌单封面含 JPEG magic");
+
+  // getPlaylist / getPlaylists 的 coverArt 必须与 id 同串。
+  const Response netease_playlist =
+      get(cfg, cfg.subsonic_port,
+          "/rest/getPlaylist?id=" + urlEncodeRef(netease_playlist_ref));
+  check(netease_playlist.status == 200,
+        "getPlaylist(网易云歌单) -> 200（实际 " +
+            std::to_string(netease_playlist.status) + "）");
+  const Json::Value netease_node = parse(netease_playlist.body);
+  const Json::Value &netease_pl =
+      netease_node["subsonic-response"]["playlist"];
+  check(netease_pl.isObject() && netease_pl["id"].asString() ==
+                                     netease_playlist_ref,
+        "网易云歌单 id 与引用一致（实际 " + netease_pl["id"].asString() + "）");
+  check(netease_pl.isObject() &&
+            netease_pl["coverArt"].asString() == netease_playlist_ref,
+        "网易云歌单 coverArt 与 id 同串（实际 " +
+            netease_pl["coverArt"].asString() + "）");
+
+  // 本地歌单：coverArt 照填，但取图是 NotFound 信封；不能跨库替换成网易云图。
+  const Response created =
+      test_http::httpRequest(cfg.host, cfg.port, "POST", "/api/playlists",
+                             "{\"name\":\"" + std::string(fixture::kPrefix) +
+                                 " Subsonic Cover\"}");
+  std::string local_playlist_id;
+  const Json::Value created_json = parse(created.body);
+  if (created_json.isObject() && created_json.isMember("id")) {
+    local_playlist_id = created_json["id"].asString();
+  }
+  check(!local_playlist_id.empty(), "创建本地封面测试歌单");
+  const std::string local_playlist_ref =
+      "local-main:playlist:" + local_playlist_id;
+  if (!local_playlist_id.empty()) {
+    const Response playlists =
+        get(cfg, cfg.subsonic_port, "/rest/getPlaylists");
+    const Json::Value playlists_node = parse(playlists.body);
+    bool found = false;
+    bool cover_matches = false;
+    const Json::Value &list =
+        playlists_node["subsonic-response"]["playlists"]["playlist"];
+    if (list.isArray()) {
+      for (const auto &item : list) {
+        if (item["id"].asString() == local_playlist_ref) {
+          found = true;
+          cover_matches =
+              item["coverArt"].asString() == local_playlist_ref;
+        }
+      }
+    }
+    check(found, "getPlaylists 含本地歌单");
+    check(cover_matches, "getPlaylists 本地歌单 coverArt 与 id 同串");
+
+    const Response local_cover =
+        get(cfg, cfg.subsonic_port,
+            "/rest/getCoverArt?id=" + urlEncodeRef(local_playlist_ref));
+    check(local_cover.status == 200,
+          "本地歌单 getCoverArt 仍回 HTTP 200（实际 " +
+              std::to_string(local_cover.status) + "）");
+    const Json::Value local_env = parse(local_cover.body);
+    check(local_env.isMember("subsonic-response") &&
+              local_env["subsonic-response"]["status"].asString() == "failed",
+          "本地歌单 getCoverArt 走 subsonic-response 信封");
+    check(local_env["subsonic-response"]["error"]["code"].asInt() == 70,
+          "本地歌单 getCoverArt -> code 70（实际 " +
+              std::to_string(
+                  local_env["subsonic-response"]["error"]["code"].asInt()) +
+              "）");
+
+    test_http::httpRequest(cfg.host, cfg.port, "DELETE",
+                           "/api/playlists/" + local_playlist_id);
+  }
+
+  // 非法 id：handler 内直接挡下，仍是 HTTP 200 + error 70 信封。
+  const Response bad_cover =
+      get(cfg, cfg.subsonic_port, "/rest/getCoverArt?id=not-a-ref");
+  check(bad_cover.status == 200,
+        "非法 getCoverArt id -> HTTP 200（实际 " +
+            std::to_string(bad_cover.status) + "）");
+  const Json::Value bad_cover_env = parse(bad_cover.body);
+  check(bad_cover_env.isMember("subsonic-response") &&
+            bad_cover_env["subsonic-response"]["status"].asString() ==
+                "failed",
+        "非法 getCoverArt id 走 subsonic-response 信封");
+  check(bad_cover_env["subsonic-response"]["error"]["code"].asInt() == 70,
+        "非法 getCoverArt id -> code 70（实际 " +
+            std::to_string(
+                bad_cover_env["subsonic-response"]["error"]["code"].asInt()) +
+            "）");
 }
 
 void runJellyfin(const Config &cfg) {

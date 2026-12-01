@@ -148,6 +148,12 @@ public:
   Result<AspectResult<ResolvedStream>>
   resolve_artwork_source(const SourceRef &owner, StreamIntent intent,
                          const CallContext &ctx);
+  // 单源：只在 owner 指明的库（或显式 library_id）执行一次，不查链接、
+  // 不读方面优先级、不回退。owner 的实体字段原样传给库。
+  Result<AspectResult<ResolvedStream>>
+  resolve_stream_in(const SourceRef &owner, Aspect aspect, StreamIntent intent,
+                    const CallContext &ctx,
+                    std::optional<std::string> library_id = std::nullopt);
   Result<AspectResult<AlbumInfo>> resolve_album_info(const AlbumRef &ref,
                                                      const CallContext &ctx);
   Result<AspectResult<ArtistInfo>> resolve_artist_info(const SourceRef &ref,
@@ -175,6 +181,13 @@ private:
   Result<AspectResult<T>> run_aspect(const SourceRef &ref, Aspect aspect,
                                      const CallContext &ctx,
                                      Executor &&executor);
+
+  // run_aspect 的候选循环本体：调用方已经给出候选序列。
+  template <typename T, typename Executor>
+  Result<AspectResult<T>>
+  run_candidates(const SourceRef &requested,
+                 const std::vector<SourceRef> &candidates, Aspect aspect,
+                 const CallContext &ctx, Executor &&executor);
 
   // 取最优多源执行：遍历全部候选，用 better 选出最佳值；质量相同时保留
   // 先出现的候选（候选顺序即优先级）。

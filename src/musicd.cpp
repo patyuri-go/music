@@ -624,6 +624,13 @@ int main(int argc, char *argv[]) {
                                                    std::string ref) {
     return api_v1::playlist(req, ref);
   });
+  MUSICD_ROUTE(app, "/api/v1/playlists/<string>/artwork")
+      .methods(drogon::Get, drogon::Head)
+      .async([](const http_server::RequestPtr &req,
+                std::function<void(const http_server::ResponsePtr &)> callback,
+                std::string ref) {
+        api_v1::playlist_artwork(req, ref, std::move(callback));
+      });
 
   // ---- 实体链接：读写都以 SourceRef 为句柄，内部 link_id 不出进程 ----
   MUSICD_ROUTE(app, "/api/v1/entity-links")

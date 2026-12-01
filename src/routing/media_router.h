@@ -100,6 +100,12 @@ public:
   virtual Result<Sourced<ResolvedStream>>
   resolve_artwork_source(const SourceRef &owner, StreamIntent intent,
                          const CallContext &ctx) = 0;
+  // 单源：只在 owner 指定的库（或显式 library_id）执行一次；不查链接、
+  // 不读优先级、不回退。返回的 origin 不带方面，也没有换源。
+  virtual Result<Sourced<ResolvedStream>>
+  resolve_stream_in(const SourceRef &owner, Aspect aspect, StreamIntent intent,
+                    const CallContext &ctx,
+                    std::optional<std::string> library_id = std::nullopt) = 0;
   // 信息（描述）也属 metadata 方面：顺序与 resolve_track 同一套。
   virtual Result<Sourced<AlbumInfo>> resolve_album_info(const AlbumRef &ref,
                                                         const CallContext &ctx) = 0;

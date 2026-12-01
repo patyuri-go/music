@@ -635,12 +635,22 @@ template <typename T, typename Executor>
 Result<AspectResult<T>>
 Router::run_aspect(const SourceRef &ref, Aspect aspect, const CallContext &ctx,
                    Executor &&executor) {
-  const std::vector<SourceRef> candidates = candidates_for(ref, aspect, ctx);
+  return run_candidates<T>(ref, candidates_for(ref, aspect, ctx), aspect, ctx,
+                           std::forward<Executor>(executor));
+}
+
+// 候选循环本体。候选序列由调用方给出：多源由 candidates_for 生成，
+// 单源方法则直接传一个候选。
+template <typename T, typename Executor>
+Result<AspectResult<T>>
+Router::run_candidates(const SourceRef &requested,
+                       const std::vector<SourceRef> &candidates, Aspect aspect,
+                       const CallContext &ctx, Executor &&executor) {
   if (candidates.empty()) {
     Error error = Error::make(
         ErrorCode::Unsupported,
         "no library provides aspect " + std::string(aspect_name(aspect)));
-    error.library_id = ref.library_id;
+    error.library_id = requested.library_id;
     error.capability = std::string(capability_name(capability_for(aspect)));
     return Result<AspectResult<T>>::failure(std::move(error));
   }
@@ -682,7 +692,7 @@ Router::run_aspect(const SourceRef &ref, Aspect aspect, const CallContext &ctx,
       output.attempts.push_back(attempt);
       output.value = std::move(result).value();
       output.source = candidate;
-      output.substituted = !(candidate == ref);
+      output.substituted = !(candidate == requested);
       return Result<AspectResult<T>>::success(std::move(output));
     }
 
@@ -866,6 +876,68 @@ Router::resolve_artwork_source(const SourceRef &owner, StreamIntent intent,
         artwork.owner = candidate;
         return bytes->get().artwork_location(artwork, intent, call_ctx);
       });
+}
+
+// 单源执行：候选只有一个，不查 entity_link、不读方面优先级、不回退。
+// library_id 省略时用 owner.library_id；显式库只换执行位置，owner 的实体
+// 字段原样传给库，由库自己判 NotFound / Unsupported。
+Result<AspectResult<ResolvedStream>>
+Router::resolve_stream_in(const SourceRef &owner, Aspect aspect,
+                          StreamIntent intent, const CallContext &ctx,
+                          std::optional<std::string> library_id) {
+  using R = Result<AspectResult<ResolvedStream>>;
+
+  SourceRef target = owner;
+  if (library_id.has_value()) {
+    target.library_id = std::move(*library_id);
+  }
+
+  if (!aspect_accepts(aspect, owner.entity_type) ||
+      (aspect != Aspect::Artwork && aspect != Aspect::Stream)) {
+    Error error = Error::make(
+        ErrorCode::Unsupported,
+        "aspect " + std::string(aspect_name(aspect)) +
+            " does not resolve a stream for " +
+            std::string(entity_type_name(owner.entity_type)));
+    error.library_id = target.library_id;
+    error.capability = std::string(capability_name(capability_for(aspect)));
+    return R::failure(std::move(error));
+  }
+
+  if (registry_ == nullptr ||
+      !registry_->find(target.library_id).has_value()) {
+    Error error = Error::make(ErrorCode::NotFound,
+                              "library not found: " + target.library_id);
+    error.library_id = target.library_id;
+    return R::failure(std::move(error));
+  }
+
+  R result = run_candidates<ResolvedStream>(
+      target, {target}, aspect, ctx,
+      [aspect, intent](Library &library, const SourceRef &candidate,
+                       const CallContext &call_ctx) -> Result<ResolvedStream> {
+        if (aspect == Aspect::Stream) {
+          auto resolver = library.capability<StreamResolver>();
+          if (!resolver.has_value()) {
+            return Result<ResolvedStream>::failure(
+                Error::make(ErrorCode::Unsupported, "no stream resolver"));
+          }
+          return resolver->get().resolve_playback(candidate, intent, call_ctx);
+        }
+        auto bytes = library.capability<ArtworkBytes>();
+        if (!bytes.has_value()) {
+          return Result<ResolvedStream>::failure(
+              Error::make(ErrorCode::ProviderUnavailable, "no artwork bytes"));
+        }
+        ArtworkRef artwork;
+        artwork.owner = candidate;
+        return bytes->get().artwork_location(artwork, intent, call_ctx);
+      });
+  if (result.ok()) {
+    // 单源没有“换源”这回事：即使显式库与 owner 不同，也不是替换。
+    result.value().substituted = false;
+  }
+  return result;
 }
 
 Result<AspectResult<AlbumInfo>>

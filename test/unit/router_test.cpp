@@ -9,6 +9,7 @@
 #include "media_library/error.h"
 #include "media_library/library.h"
 #include "runtime/registry.h"
+#include "routing/media_router.h"
 #include "routing/router.h"
 
 #include <gtest/gtest.h>
@@ -825,6 +826,128 @@ TEST(RouterTest, MissingArtworkCapabilityFallsBackAsProviderUnavailable) {
   ASSERT_EQ(result.value().attempts.size(), 2u);
   ASSERT_TRUE(result.value().attempts[0].error.has_value());
   EXPECT_EQ(*result.value().attempts[0].error, ErrorCode::ProviderUnavailable);
+}
+
+// ---- 单源 resolve_stream_in ------------------------------------------------
+
+// 17. 省略 library_id 时用 owner.library_id；不查链接、不回退，即使链接
+//     把另一个库排在前面也不影响。
+TEST(RouterTest, ResolveStreamInDefaultsToOwnerLibrary) {
+  Env env;
+  const auto local =
+      addLibrary(env.registry, "local-main", true, {CapabilityId::ArtworkRead});
+  local->artwork_bytes().handler = [](const ArtworkRef &ref, StreamIntent intent) {
+    return artworkStreamFor(ref.owner, intent, "image/jpeg", 42);
+  };
+  const SourceRef owner{"local-main", EntityType::Playlist, "pl-1"};
+  env.links->has_link = true;
+  env.links->members = {
+      SourceRef{"netease-main", EntityType::Playlist, "pl-9"}, owner};
+  env.links->order = {"netease-main", "local-main"};
+  env.build();
+
+  const auto result = env.router->resolve_stream_in(
+      owner, Aspect::Artwork, StreamIntent::OpenStream, CallContext{});
+  ASSERT_TRUE(result.ok()) << result.error().message;
+  EXPECT_EQ(result.value().source.library_id, "local-main");
+  EXPECT_EQ(result.value().source.entity_type, EntityType::Playlist);
+  EXPECT_EQ(result.value().source.entity_id, "pl-1");
+  EXPECT_FALSE(result.value().substituted);
+  ASSERT_EQ(result.value().attempts.size(), 1u);
+  EXPECT_EQ(result.value().attempts[0].library_id, "local-main");
+  EXPECT_TRUE(result.value().attempts[0].ok);
+  EXPECT_EQ(result.value().value.metadata.owner, owner);
+  EXPECT_EQ(result.value().value.metadata.content_length, 42);
+}
+
+// 18. 显式库优先：在指定库执行，owner 的实体字段原样传入；这不算换源。
+TEST(RouterTest, ResolveStreamInExplicitLibraryKeepsOwnerEntity) {
+  Env env;
+  const auto local =
+      addLibrary(env.registry, "local-main", true, {CapabilityId::ArtworkRead});
+  local->artwork_bytes().handler = [](const ArtworkRef &, StreamIntent) {
+    return artworkStreamFailWith(ErrorCode::Internal);
+  };
+  const auto remote =
+      addLibrary(env.registry, "netease-main", true, {CapabilityId::ArtworkRead});
+  std::optional<ArtworkRef> seen;
+  remote->artwork_bytes().handler = [&seen](const ArtworkRef &ref,
+                                            StreamIntent intent) {
+    seen = ref;
+    return artworkStreamFor(ref.owner, intent, "image/jpeg", 7);
+  };
+  const SourceRef owner{"local-main", EntityType::Playlist, "pl-1"};
+  env.build();
+
+  const auto result = env.router->resolve_stream_in(
+      owner, Aspect::Artwork, StreamIntent::MetadataOnly, CallContext{},
+      "netease-main");
+  ASSERT_TRUE(result.ok()) << result.error().message;
+  EXPECT_EQ(result.value().source.library_id, "netease-main");
+  EXPECT_EQ(result.value().source.entity_type, EntityType::Playlist);
+  EXPECT_EQ(result.value().source.entity_id, "pl-1");
+  EXPECT_FALSE(result.value().substituted);
+  ASSERT_EQ(result.value().attempts.size(), 1u);
+  EXPECT_EQ(result.value().attempts[0].library_id, "netease-main");
+  EXPECT_TRUE(local->artwork_bytes().calls.empty());
+  ASSERT_TRUE(seen.has_value());
+  EXPECT_EQ(seen->owner.library_id, "netease-main");
+  EXPECT_EQ(seen->owner.entity_id, "pl-1");
+}
+
+// 19. 库不存在 -> NotFound（不是 InvalidRequest），便于上层统一映射。
+TEST(RouterTest, ResolveStreamInUnknownLibraryIsNotFound) {
+  Env env;
+  addLibrary(env.registry, "local-main", true, {CapabilityId::ArtworkRead});
+  env.build();
+
+  const SourceRef owner{"ghost-main", EntityType::Playlist, "pl-1"};
+  const auto result = env.router->resolve_stream_in(
+      owner, Aspect::Artwork, StreamIntent::OpenStream, CallContext{});
+  ASSERT_FALSE(result.ok());
+  EXPECT_EQ(result.error().code, ErrorCode::NotFound);
+  EXPECT_EQ(result.error().library_id, "ghost-main");
+}
+
+// 20. aspect_accepts 硬过滤：歌单不能取音频流，直接 Unsupported。
+TEST(RouterTest, ResolveStreamInRejectsPlaylistStreamAspect) {
+  Env env;
+  const auto local =
+      addLibrary(env.registry, "local-main", true, {CapabilityId::ArtworkRead});
+  env.build();
+
+  const SourceRef owner{"local-main", EntityType::Playlist, "pl-1"};
+  const auto result = env.router->resolve_stream_in(
+      owner, Aspect::Stream, StreamIntent::OpenStream, CallContext{});
+  ASSERT_FALSE(result.ok());
+  EXPECT_EQ(result.error().code, ErrorCode::Unsupported);
+  EXPECT_TRUE(local->artwork_bytes().calls.empty());
+  EXPECT_TRUE(local->resolver().calls.empty());
+}
+
+// 21. 门面信封：Origin.aspect 留空、substituted=false、chain 只有一跳。
+TEST(MediaRouterTest, ResolveStreamInEnvelopeIsSingleSource) {
+  Env env;
+  const auto local =
+      addLibrary(env.registry, "local-main", true, {CapabilityId::ArtworkRead});
+  local->artwork_bytes().handler = [](const ArtworkRef &ref, StreamIntent intent) {
+    return artworkStreamFor(ref.owner, intent, "image/jpeg", 3);
+  };
+  env.build();
+  const std::shared_ptr<media_library::MediaRouter> router =
+      media_library::make_media_router(env.router);
+
+  const SourceRef owner{"local-main", EntityType::Playlist, "pl-1"};
+  const auto result = router->resolve_stream_in(
+      owner, Aspect::Artwork, StreamIntent::OpenStream, CallContext{});
+  ASSERT_TRUE(result.ok()) << result.error().message;
+  EXPECT_EQ(result.value().origin.library_id, "local-main");
+  EXPECT_EQ(result.value().origin.ref, owner);
+  EXPECT_FALSE(result.value().origin.aspect.has_value());
+  EXPECT_FALSE(result.value().origin.substituted);
+  ASSERT_EQ(result.value().origin.chain.size(), 1u);
+  EXPECT_TRUE(result.value().origin.chain[0].ok);
+  EXPECT_EQ(result.value().origin.chain[0].library_id, "local-main");
 }
 
 } // namespace

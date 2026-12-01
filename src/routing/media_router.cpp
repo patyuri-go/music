@@ -106,6 +106,10 @@ public:
   Result<Sourced<ResolvedStream>>
   resolve_artwork_source(const SourceRef &owner, StreamIntent intent,
                          const CallContext &ctx) override;
+  Result<Sourced<ResolvedStream>>
+  resolve_stream_in(const SourceRef &owner, Aspect aspect, StreamIntent intent,
+                    const CallContext &ctx,
+                    std::optional<std::string> library_id) override;
   Result<Sourced<AlbumInfo>> resolve_album_info(const AlbumRef &ref,
                                                 const CallContext &ctx) override;
   Result<Sourced<ArtistInfo>>
@@ -317,6 +321,29 @@ MediaRouterImpl::resolve_artwork_source(const SourceRef &owner,
   AspectResult<ResolvedStream> resolved = std::move(result).value();
   return Result<Sourced<ResolvedStream>>::success(
       sourced_resolved(std::move(resolved.value), resolved, Aspect::Artwork));
+}
+
+// 单源信封：来源就是实际执行的那个库，方面留空，不标记换源。
+Result<Sourced<ResolvedStream>>
+MediaRouterImpl::resolve_stream_in(const SourceRef &owner, Aspect aspect,
+                                    StreamIntent intent, const CallContext &ctx,
+                                    std::optional<std::string> library_id) {
+  Result<AspectResult<ResolvedStream>> result =
+      router_->resolve_stream_in(owner, aspect, intent, ctx,
+                                 std::move(library_id));
+  if (!result.ok()) {
+    return Result<Sourced<ResolvedStream>>::failure(result.error());
+  }
+  AspectResult<ResolvedStream> resolved = std::move(result).value();
+
+  Sourced<ResolvedStream> output;
+  output.origin.library_id = resolved.source.library_id;
+  output.origin.ref = resolved.source;
+  output.origin.aspect = std::nullopt;
+  output.origin.substituted = false;
+  output.origin.chain = to_route_chain(resolved.attempts);
+  output.value = std::move(resolved.value);
+  return Result<Sourced<ResolvedStream>>::success(std::move(output));
 }
 
 Result<Sourced<AlbumInfo>>

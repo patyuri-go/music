@@ -25,6 +25,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <map>
+#include <mutex>
 #include <sstream>
 #include <string>
 
@@ -74,6 +76,30 @@ drogon::HttpResponsePtr notFound(const std::string &method,
   resp->setContentTypeCode(drogon::CT_APPLICATION_JSON);
   resp->setBody(R"({"code":404,"msg":"unhandled endpoint"})");
   return resp;
+}
+
+// 每个端点的命中次数，让集成测试能证明「缓存命中时没有打到上游」。
+std::mutex g_count_mu;
+std::map<std::string, int> g_counts;
+
+void countRequest(const std::string &path) {
+  std::lock_guard<std::mutex> lock(g_count_mu);
+  ++g_counts[path];
+}
+
+std::string countsJson() {
+  Json::Value paths(Json::objectValue);
+  {
+    std::lock_guard<std::mutex> lock(g_count_mu);
+    for (const auto &entry : g_counts) {
+      paths[entry.first] = entry.second;
+    }
+  }
+  Json::Value root;
+  root["paths"] = std::move(paths);
+  Json::StreamWriterBuilder writer;
+  writer["indentation"] = "";
+  return Json::writeString(writer, root);
 }
 
 bool isBlockedSong(const std::string &song_id) {
@@ -177,6 +203,70 @@ int main() {
         Json::StreamWriterBuilder writer;
         writer["indentation"] = "";
         callback(jsonResponse(Json::writeString(writer, root)));
+      },
+      {drogon::Get});
+
+  app.registerHandler(
+      "/playlist/detail",
+      [&base](const drogon::HttpRequestPtr &req,
+              std::function<void(const drogon::HttpResponsePtr &)> &&callback) {
+        countRequest("/playlist/detail");
+        const std::string playlist_id = req->getParameter("id");
+        Json::Value playlist;
+        playlist["id"] = static_cast<Json::Int64>(
+            std::atoll(playlist_id.c_str()));
+        playlist["name"] = "fixture playlist " + playlist_id;
+        playlist["trackCount"] = 0;
+        if (playlist_id == fixture::kNeteasePlaylistId) {
+          playlist["coverImgUrl"] =
+              base + "/playlist/cover/" + playlist_id;
+        }
+        // 无封面歌单（kNeteasePlaylistNoCoverId）：不填 coverImgUrl。
+        // 失败歌单（kNeteasePlaylistFailId）：平台错误码，映射 ProviderUnavailable。
+        Json::Value root;
+        if (playlist_id == fixture::kNeteasePlaylistFailId) {
+          root["code"] = 502;
+          root["msg"] = "fixture playlist detail failure";
+        } else {
+          root["code"] = 200;
+          root["playlist"] = std::move(playlist);
+        }
+        Json::StreamWriterBuilder writer;
+        writer["indentation"] = "";
+        callback(jsonResponse(Json::writeString(writer, root)));
+      },
+      {drogon::Get});
+
+  app.registerHandler(
+      "/playlist/track/all",
+      [](const drogon::HttpRequestPtr &,
+         std::function<void(const drogon::HttpResponsePtr &)> &&callback) {
+        // 夹具歌单 trackCount=0：get_playlist 仍会打一次首屏，回空列表即可。
+        callback(jsonResponse(R"({"code":200,"songs":[]})"));
+      },
+      {drogon::Get});
+
+  app.registerHandler(
+      "/playlist/cover/{1}",
+      [](const drogon::HttpRequestPtr &req,
+         std::function<void(const drogon::HttpResponsePtr &)> &&callback,
+         const std::string &) {
+        auto resp = drogon::HttpResponse::newHttpResponse();
+        resp->setStatusCode(drogon::k200OK);
+        resp->setContentTypeString("image/jpeg");
+        resp->setBody(fixture::kNeteasePlaylistCoverBytes());
+        if (req->method() == drogon::Head) {
+          resp->setBody("");
+        }
+        callback(resp);
+      },
+      {drogon::Get, drogon::Head});
+
+  app.registerHandler(
+      "/__control/stats",
+      [](const drogon::HttpRequestPtr &,
+         std::function<void(const drogon::HttpResponsePtr &)> &&callback) {
+        callback(jsonResponse(countsJson()));
       },
       {drogon::Get});
 

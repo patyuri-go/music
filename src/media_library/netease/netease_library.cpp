@@ -1114,6 +1114,30 @@ NeteaseLibrary::artwork_location(const ArtworkRef &ref, StreamIntent intent,
   // source 懒打开：命中时完全不请求网易云元数据；未命中才取 picture URL。
   auto source_factory = [this, owner = ref.owner, ctx, mime, timeout]()
       -> Result<std::unique_ptr<ByteStream>> {
+    // 歌单要保留 detail 的失败码：picture_of 会把所有失败吞成「无图」，
+    // 而歌单规范要求详情调用失败（如 ProviderUnavailable）原样上报。
+    if (owner.entity_type == EntityType::Playlist) {
+      std::shared_ptr<api_enhanced::NeteaseClient> client;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        client = client_;
+      }
+      const auto id = api_enhanced::platform_id_of(owner);
+      if (client == nullptr || !id.has_value()) {
+        return Result<std::unique_ptr<ByteStream>>::failure(Error::make(
+            ErrorCode::NotFound, "netease playlist artwork not found"));
+      }
+      auto detail = client->playlist(id.value(), ctx);
+      if (!detail.ok()) {
+        return Result<std::unique_ptr<ByteStream>>::failure(detail.error());
+      }
+      if (detail.value().cover_img_url.empty()) {
+        return Result<std::unique_ptr<ByteStream>>::failure(Error::make(
+            ErrorCode::NotFound, "netease playlist artwork not found"));
+      }
+      return make_http_stream(detail.value().cover_img_url, mime,
+                              std::nullopt, true, timeout, 0);
+    }
     const std::optional<std::string> picture = picture_of(owner, ctx);
     if (!picture.has_value() || picture->empty()) {
       return Result<std::unique_ptr<ByteStream>>::failure(Error::make(

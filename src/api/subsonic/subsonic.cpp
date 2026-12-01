@@ -527,7 +527,8 @@ void handle_cover_art(const http_server::RequestPtr &req,
       (ref->entity_type != EntityType::Track &&
        ref->entity_type != EntityType::Album &&
        ref->entity_type != EntityType::Artist &&
-       ref->entity_type != EntityType::AlbumArtist)) {
+       ref->entity_type != EntityType::AlbumArtist &&
+       ref->entity_type != EntityType::Playlist)) {
     callback(failure_response(Code::NotFound, "cover art not found"));
     return;
   }
