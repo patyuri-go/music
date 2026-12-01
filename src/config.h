@@ -23,6 +23,8 @@ struct LocalLibraryConfig {
   std::string id{"local-main"};
   bool follow_symlinks{true};
   fs::path playlist_dir{"./playlists"};
+  // 媒体库工厂使用的有效配置块 JSON（已合并环境变量/命令行覆盖）。
+  std::string options_json;
 
   // 存储服务地址。host 只能是主机名/IP，不带 scheme、端口、路径。
   std::string storage_host{"127.0.0.1"};
@@ -51,6 +53,8 @@ struct NeteaseConfig {
   std::string uid;
   int timeout_ms{8000};
   int metadata_ttl_ms{600000};
+  // 媒体库工厂使用的有效配置块 JSON（已合并环境变量/命令行覆盖）。
+  std::string options_json;
   // 同时在飞的 HTTP 请求数上限。注意它同时被两层使用：
   //   * 库级准入（注册表按库操作计数）；
   //   * 传输层闸门（按真实 HTTP 请求计数）。

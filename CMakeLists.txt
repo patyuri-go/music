@@ -77,7 +77,6 @@ add_executable(musicd
   ./src/musicd.cpp
   ./src/media_library/source_ref.cpp
   ./src/media_library/local_library.cpp
-  ./src/media_library/library_runtime.cpp
   ./src/media_library/registry.cpp
   ./src/media_library/aspect.cpp
   ./src/media_library/entity_link.cpp

@@ -10,10 +10,8 @@
 #include "jellyfin.h"
 #include "api/subsonic/subsonic.h"
 #include "media_library/error.h"
-#include "media_library/library_runtime.h"
 #include "tools/lyrics_ttml.h"
 #include "media_library/media_runtime.h"
-#include "media_library/netease_library.h"
 #include "storage_client.h"
 #include "stream_http.h"
 #include "stream_scheduler.h"
@@ -34,6 +32,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -501,74 +500,44 @@ int main(int argc, char *argv[]) {
   cache_options.ttl_days = cfg.image_cache.ttl_days;
   cache_options.gc_interval_seconds = cfg.image_cache.gc_interval_seconds;
 
-  // 主服务与 Jellyfin 兼容层共用同一个 Library 对象。
-  try {
-    media_library::initialize_library(cfg.local.id, cfg.jellyfin_server_name);
-  } catch (const std::exception &e) {
-    std::cerr << "[fatal] 媒体库初始化失败: " << e.what() << std::endl;
-    return 1;
-  }
+  media_library::MediaRuntimeOptions runtime_options;
+  runtime_options.cache = cache_options;
 
-  // P1 组合根：一次性组装全部库。本地库失败即致命；远端库失败只降级。
-  std::vector<media_library::LibrarySetup> setups;
+  // 主服务与 Jellyfin 兼容层共用同一个 MediaRuntime；库实例由工厂按下面的
+  // 配置块创建，musicd 只负责给出「要哪些库」。
   {
-    media_library::MediaRuntimeOptions options;
-    options.library_id = cfg.local.id;
-    options.display_name = cfg.jellyfin_server_name;
-    options.platform = media_library::PlatformKind::Local;
-    options.priority = 100;
-    setups.push_back(
-        media_library::LibrarySetup{media_library::library_ptr(), options});
+    media_library::LibrarySetup local;
+    local.spec.library_id = cfg.local.id;
+    local.spec.display_name = cfg.jellyfin_server_name;
+    local.spec.platform = media_library::PlatformKind::Local;
+    local.spec.options_json = cfg.local.options_json;
+    local.spec.priority = 100;
+    runtime_options.libraries.push_back(std::move(local));
   }
 
   if (cfg.netease.enabled) {
-    api_enhanced::NeteaseTransportOptions transport;
-    transport.api_base = cfg.netease.api_base;
-    transport.cookie = cfg.netease.cookie;
-    transport.timeout_ms = cfg.netease.timeout_ms;
-transport.max_concurrency = cfg.netease.max_concurrency;
-transport.min_request_interval_ms = cfg.netease.min_request_interval_ms;
-    transport.real_ip = cfg.netease.real_ip;
-
-    api_enhanced::NeteaseClientOptions client;
-    client.cookie = cfg.netease.cookie;
-    client.real_ip = cfg.netease.real_ip;
-    client.default_level = cfg.netease.default_level;
-    client.metadata_ttl_ms = cfg.netease.metadata_ttl_ms;
-
-    auto netease = media_library::make_netease_library(
-        cfg.netease.id, "网易云音乐", transport, client, cfg.netease.uid);
-    if (!netease.ok()) {
-      // 配置错误或 api-enhanced 不可用都不该拖垮本地库。
-      std::cerr << "[netease] 未启用: "
-                << error_code_name(netease.error().code) << " "
-                << netease.error().message << std::endl;
-    } else {
-      media_library::MediaRuntimeOptions options;
-      options.library_id = cfg.netease.id;
-      options.display_name = "网易云音乐";
-      options.platform = media_library::PlatformKind::NetEase;
-      // 低于本地库：同实体优先本地文件，远端只做补充。
-      options.priority = 50;
-      options.limits.max_concurrency = cfg.netease.max_concurrency;
-      options.limits.default_timeout_ms = cfg.netease.timeout_ms;
-      options.initial_health = netease.value()->health().state;
-      options.initial_health_reason = netease.value()->health().reason;
-      setups.push_back(
-          media_library::LibrarySetup{netease.value(), options});
-    }
+    media_library::LibrarySetup netease;
+    netease.spec.library_id = cfg.netease.id;
+    netease.spec.display_name = "网易云音乐";
+    netease.spec.platform = media_library::PlatformKind::NetEase;
+    netease.spec.options_json = cfg.netease.options_json;
+    // 低于本地库：同实体优先本地文件，远端只做补充。
+    netease.spec.priority = 50;
+    netease.limits.max_concurrency = cfg.netease.max_concurrency;
+    netease.limits.default_timeout_ms = cfg.netease.timeout_ms;
+    runtime_options.libraries.push_back(std::move(netease));
   }
 
-  std::vector<media_library::PriorityOrder> priority_orders;
-  priority_orders.reserve(cfg.library_priority.size());
+  runtime_options.orders.reserve(cfg.library_priority.size());
   for (const auto &entry : cfg.library_priority) {
-    priority_orders.push_back(
+    runtime_options.orders.push_back(
         media_library::PriorityOrder{entry.aspect, entry.library_ids});
   }
 
+  std::unique_ptr<media_library::MediaRuntime> media_runtime;
   try {
-    media_library::initialize_media_runtime(std::move(setups),
-                                            priority_orders, cache_options);
+    media_runtime =
+        std::make_unique<media_library::MediaRuntime>(runtime_options);
   } catch (const std::exception &e) {
     std::cerr << "[fatal] 媒体库路由初始化失败: " << e.what() << std::endl;
     return 1;
@@ -1315,7 +1284,7 @@ transport.min_request_interval_ms = cfg.netease.min_request_interval_ms;
   // 否则 worker 会在存储/媒体库已经拆掉之后继续写响应。
   stream_http::Scheduler::instance().stop();
   storage_client::shutdown();
-  media_library::shutdown_media_runtime();
-  media_library::shutdown_library();
+  // MediaRuntime 析构会按注册逆序关闭全部库，再关闭共享缓存。
+  media_runtime.reset();
   return 0;
 }

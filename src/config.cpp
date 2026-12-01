@@ -89,6 +89,47 @@ void check_library_id(const std::string &id, const std::string &what) {
   }
 }
 
+// 组装工厂可解析的配置块。
+//
+// 不是配置文件里的字节原文：环境变量与命令行覆盖已经落在结构体上，这里把
+// 「最终生效值」序列化出来，工厂因此不需要再读全局配置，也不会绕开优先级。
+std::string local_options_json(const LocalLibraryConfig &cfg) {
+  Json::Value json(Json::objectValue);
+  json["type"] = "local";
+  json["id"] = cfg.id;
+  json["follow_symlinks"] = cfg.follow_symlinks;
+  json["playlist_dir"] = cfg.playlist_dir.string();
+  json["storage_host"] = cfg.storage_host;
+  json["storage_port"] = cfg.storage_port;
+  json["storage_scheme"] = cfg.storage_scheme;
+  json["storage_token"] = cfg.storage_token;
+  json["storage_timeout_ms"] = cfg.storage_timeout_ms;
+  json["storage_max_concurrent"] = cfg.storage_max_concurrent;
+  json["storage_workers"] = cfg.storage_workers;
+  return json_util::dump(json);
+}
+
+std::string netease_options_json(const NeteaseConfig &cfg) {
+  Json::Value json(Json::objectValue);
+  json["type"] = "netease";
+  json["id"] = cfg.id;
+  json["enabled"] = cfg.enabled;
+  json["api_base"] = cfg.api_base;
+  json["cookie"] = cfg.cookie;
+  json["default_level"] = cfg.default_level;
+  json["uid"] = cfg.uid;
+  json["timeout_ms"] = cfg.timeout_ms;
+  json["metadata_ttl_ms"] = cfg.metadata_ttl_ms;
+  json["max_concurrency"] = cfg.max_concurrency;
+  json["min_request_interval_ms"] = cfg.min_request_interval_ms;
+  json["real_ip"] = cfg.real_ip;
+  return json_util::dump(json);
+}
+
+void refresh_netease_options_json(NeteaseConfig &cfg) {
+  cfg.options_json = netease_options_json(cfg);
+}
+
 } // namespace
 
 const Config &get() {
@@ -673,6 +714,10 @@ const Config &load(const std::string &file) {
     }
   }
 
+  // 工厂用的配置块在全部覆盖与校验之后生成，保证 options_json 是最终生效值。
+  loaded.local.options_json = local_options_json(loaded.local);
+  refresh_netease_options_json(loaded.netease);
+
   g_config = loaded;
   g_loaded = true;
   return g_config;
@@ -704,6 +749,7 @@ void setJellyfinEnabled(bool enabled) {
 void setNeteaseEnabled(bool enabled) {
   get();
   g_config.netease.enabled = enabled;
+  refresh_netease_options_json(g_config.netease);
 }
 
 void setNeteaseApi(std::string api_base) {
@@ -717,16 +763,19 @@ void setNeteaseApi(std::string api_base) {
   }
   get();
   g_config.netease.api_base = std::move(api_base);
+  refresh_netease_options_json(g_config.netease);
 }
 
 void setNeteaseCookie(std::string cookie) {
   get();
   g_config.netease.cookie = std::move(cookie);
+  refresh_netease_options_json(g_config.netease);
 }
 
 void setNeteaseUid(std::string uid) {
   get();
   g_config.netease.uid = std::move(uid);
+  refresh_netease_options_json(g_config.netease);
 }
 
 } // namespace config

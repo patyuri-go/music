@@ -3,7 +3,7 @@
 #include "config.h"
 #include "json_util.h"
 #include "media_library/domain.h"
-#include "media_library/library_runtime.h"
+#include "media_library/media_runtime.h"
 #include "media_library/snapshot.h"
 
 #include <json/json.h>
@@ -56,17 +56,23 @@ Json::Value trackToJson(int internal_id, const media_library::Track &t,
 
 // 按内部 ID 取单个曲目并转成旧版 JSON；不存在时返回空。
 std::optional<Json::Value> trackJson(int internal_id) {
-  auto &library = media_library::library();
-  const auto ref = library.ref_for_compat(media_library::EntityType::Track, internal_id);
+  const auto ref =
+      media_library::compat_ref_for(media_library::EntityType::Track,
+                                    internal_id);
   if (!ref) {
     return std::nullopt;
   }
-  const auto result = library.get_track(*ref, {});
+  const std::shared_ptr<media_library::MediaRouter> router =
+      media_library::media_router_ptr();
+  if (router == nullptr) {
+    return std::nullopt;
+  }
+  const auto result = router->get_track(*ref, {});
   if (!result.ok()) {
     return std::nullopt;
   }
-  return trackToJson(internal_id, result.value(),
-                     library.track_transport(internal_id));
+  return trackToJson(internal_id, result.value().value,
+                     media_library::compat_track_transport(internal_id));
 }
 
 Json::Value tracksToList(const std::vector<int> &internal_ids) {
@@ -142,41 +148,48 @@ std::optional<Json::Value> Service::trackById(int id) {
 }
 
 std::optional<Json::Value> Service::albumById(int id) {
-  auto &library = media_library::library();
-  const auto ref = library.ref_for_compat(media_library::EntityType::Album, id);
+  const auto ref =
+      media_library::compat_ref_for(media_library::EntityType::Album, id);
   if (!ref) {
     return std::nullopt;
   }
-  const auto result = library.get_album(*ref, {});
+  const std::shared_ptr<media_library::MediaRouter> router =
+      media_library::media_router_ptr();
+  if (router == nullptr) {
+    return std::nullopt;
+  }
+  const auto result = router->get_album(*ref, {});
   if (!result.ok()) {
     return std::nullopt;
   }
-  const auto &album = result.value();
+  const auto &album = result.value().value;
 
   Json::Value out;
   out["id"] = id;
   out["name"] = album.title;
   std::vector<int> album_artist_ids;
   for (const auto &link : album.artists) {
-    if (const auto internal = library.internal_id_of(link.ref)) {
+    if (const auto internal = media_library::compat_internal_id_of(link.ref)) {
       album_artist_ids.push_back(*internal);
     }
   }
   out["album_artists"] = intList(album_artist_ids);
   out["year"] = album.year.value_or(0);
-  out["cover_path"] = library.artwork_path(album.ref).value_or(std::string());
+  out["cover_path"] =
+      media_library::compat_artwork_path(album.ref).value_or(std::string());
 
-  const auto tracks = library.list_album_tracks(
+  const auto tracks = router->list_album_tracks(
       *ref, media_library::PageRequest{std::nullopt, 1000000}, {});
   int index = 0;
   if (tracks.ok()) {
-    for (const auto &track : tracks.value().items) {
-      const auto internal = library.internal_id_of(track.ref);
+    for (const auto &track : tracks.value().value.items) {
+      const auto internal = media_library::compat_internal_id_of(track.ref);
       if (!internal) {
         continue;
       }
-      out["tracks"][index] = trackToJson(*internal, track,
-                                         library.track_transport(*internal));
+      out["tracks"][index] =
+          trackToJson(*internal, track,
+                      media_library::compat_track_transport(*internal));
       ++index;
     }
   }
@@ -184,34 +197,40 @@ std::optional<Json::Value> Service::albumById(int id) {
 }
 
 std::optional<Json::Value> Service::artistById(int id) {
-  auto &library = media_library::library();
-  const auto ref = library.ref_for_compat(media_library::EntityType::Artist, id);
+  const auto ref =
+      media_library::compat_ref_for(media_library::EntityType::Artist, id);
   if (!ref) {
     return std::nullopt;
   }
-  const auto result = library.get_artist(*ref, {});
+  const std::shared_ptr<media_library::MediaRouter> router =
+      media_library::media_router_ptr();
+  if (router == nullptr) {
+    return std::nullopt;
+  }
+  const auto result = router->get_artist(*ref, {});
   if (!result.ok()) {
     return std::nullopt;
   }
-  const auto &artist = result.value();
+  const auto &artist = result.value().value;
 
   Json::Value out;
   out["id"] = id;
   out["name"] = artist.name;
   out["sort_name"] = artist.sort_name;
 
-  const auto albums = library.list_artist_albums(
+  const auto albums = router->list_artist_albums(
       *ref, media_library::PageRequest{std::nullopt, 1000000}, {});
   int index = 0;
   if (albums.ok()) {
-    for (const auto &album : albums.value().items) {
-      const auto internal = library.internal_id_of(album.ref);
+    for (const auto &album : albums.value().value.items) {
+      const auto internal = media_library::compat_internal_id_of(album.ref);
       if (!internal) {
         continue;
       }
       std::vector<int> album_artist_ids;
       for (const auto &link : album.artists) {
-        if (const auto artist_id = library.internal_id_of(link.ref)) {
+        if (const auto artist_id =
+                media_library::compat_internal_id_of(link.ref)) {
           album_artist_ids.push_back(*artist_id);
         }
       }
@@ -220,7 +239,8 @@ std::optional<Json::Value> Service::artistById(int id) {
       out["albums"][index]["album_artists"] = intList(album_artist_ids);
       out["albums"][index]["year"] = album.year.value_or(0);
       out["albums"][index]["cover_path"] =
-          library.artwork_path(album.ref).value_or(std::string());
+          media_library::compat_artwork_path(album.ref)
+              .value_or(std::string());
       ++index;
     }
   }
@@ -237,7 +257,8 @@ std::optional<Json::Value> Service::home(const Json::Value &json) {
       static_cast<int>(json_util::int_or(json, "pegcount", page_size)), 1,
       page_size);
 
-  const auto snap = media_library::library().snapshot();
+  media_library::CatalogSnapshot snap;
+  media_library::compat_snapshot(snap);
   std::vector<int> ids;
   for (const int internal_id : sortRecent(snap)) {
     if (internal_id <= after_id) {
@@ -258,7 +279,8 @@ std::optional<Json::Value> Service::tag(const Json::Value &json) {
   const std::string tag_name = json_util::string_or(json, "tag");
   const int page_size = config::get().page_size;
 
-  const auto snap = media_library::library().snapshot();
+  media_library::CatalogSnapshot snap;
+  media_library::compat_snapshot(snap);
   std::vector<int> ids;
   for (const int internal_id : sortRecent(snap)) {
     const auto genres = snap.track_genres.find(internal_id);
@@ -298,7 +320,8 @@ std::optional<Json::Value> Service::search(const Json::Value &json) {
   const std::string query = lower(json_util::string_or(json, "q"));
   const int page_size = config::get().page_size;
 
-  const auto snap = media_library::library().snapshot();
+  media_library::CatalogSnapshot snap;
+  media_library::compat_snapshot(snap);
   std::unordered_map<int, std::size_t> index;
   for (std::size_t i = 0; i < snap.track_internal_ids.size(); ++i) {
     index.emplace(snap.track_internal_ids[i], i);

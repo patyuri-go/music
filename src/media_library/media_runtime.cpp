@@ -1,20 +1,23 @@
 #include "media_library/media_runtime.h"
 
+#include "json_util.h"
 #include "media_library/local_library.h"
+#include "media_library/netease_library.h"
 #include "media_library/playlist_directory.h"
 #include "media_library/router.h"
 
-#include <optional>
-
 #include <iostream>
+#include <map>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
 namespace media_library {
-namespace {
 
-struct Runtime {
+// 运行期状态。MediaRuntime 持有它，进程内只允许一份：HTTP 层通过下面的
+// 访问器读取，Jellyfin 兼容层因此与主服务共用同一套库实例。
+struct RuntimeState {
   std::shared_ptr<CacheLibrary> cache_library;
   std::shared_ptr<LibraryRegistry> registry;
   std::shared_ptr<AspectPriority> aspect_priority;
@@ -26,212 +29,326 @@ struct Runtime {
   std::shared_ptr<ArtworkService> artwork;
 };
 
+namespace {
+
 std::mutex &mutex() {
   static std::mutex instance;
   return instance;
 }
 
-Runtime &state() {
-  static Runtime instance;
+std::shared_ptr<RuntimeState> &runtime_state() {
+  static std::shared_ptr<RuntimeState> instance;
   return instance;
+}
+
+// —— 工厂实现 ——
+//
+// 放在 media_runtime.cpp：组合根是唯一需要知道「配置块 → 具体库」映射的地方，
+// 注册表与路由层都不引入具体库头。
+
+Result<std::shared_ptr<Library>> create_local_library(const LibrarySpec &spec) {
+  try {
+    auto library =
+        std::make_shared<LocalLibrary>(spec.library_id, spec.display_name);
+    library->initialize();
+    return Result<std::shared_ptr<Library>>::success(std::move(library));
+  } catch (const std::exception &e) {
+    return Result<std::shared_ptr<Library>>::failure(
+        Error::make(ErrorCode::ProviderUnavailable,
+                    std::string("local library: ") + e.what()));
+  }
+}
+
+Result<std::shared_ptr<Library>>
+create_netease_library(const LibrarySpec &spec) {
+  const auto parsed = json_util::parse(spec.options_json);
+  if (!parsed.has_value() || !parsed->isObject()) {
+    return Result<std::shared_ptr<Library>>::failure(Error::make(
+        ErrorCode::InvalidRequest, "netease options_json is not a JSON object"));
+  }
+  const Json::Value &options = *parsed;
+
+  api_enhanced::NeteaseTransportOptions transport;
+  transport.api_base = json_util::string_or(
+      options, "api_base", transport.api_base);
+  transport.cookie = json_util::string_or(options, "cookie", {});
+  transport.timeout_ms = static_cast<int>(
+      json_util::int_or(options, "timeout_ms", transport.timeout_ms));
+  transport.max_concurrency = static_cast<int>(json_util::int_or(
+      options, "max_concurrency", transport.max_concurrency));
+  transport.min_request_interval_ms = static_cast<int>(json_util::int_or(
+      options, "min_request_interval_ms",
+      transport.min_request_interval_ms));
+  transport.real_ip = json_util::string_or(options, "real_ip", {});
+
+  api_enhanced::NeteaseClientOptions client;
+  client.cookie = json_util::string_or(options, "cookie", {});
+  client.real_ip = json_util::string_or(options, "real_ip", {});
+  client.default_level = json_util::string_or(
+      options, "default_level", client.default_level);
+  client.metadata_ttl_ms = static_cast<int>(
+      json_util::int_or(options, "metadata_ttl_ms", client.metadata_ttl_ms));
+
+  const std::string uid = json_util::string_or(options, "uid", {});
+  auto created = make_netease_library(spec.library_id, spec.display_name,
+                                      transport, client, uid);
+  if (!created.ok()) {
+    return Result<std::shared_ptr<Library>>::failure(created.error());
+  }
+  return Result<std::shared_ptr<Library>>::success(created.value());
 }
 
 } // namespace
 
-void initialize_media_runtime_impl(std::vector<LibrarySetup> libraries,
-                                   const std::vector<PriorityOrder> &orders,
-                                   const CacheLibraryOptions &cache_options) {
-  if (libraries.empty()) {
-    throw std::invalid_argument(
-        "initialize_media_runtime: no library to register");
+MediaRuntime::MediaRuntime(const MediaRuntimeOptions &options) {
+  if (options.libraries.empty()) {
+    throw std::invalid_argument("MediaRuntime: no library to register");
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex());
+    if (runtime_state() != nullptr) {
+      throw std::runtime_error("MediaRuntime 已经初始化");
+    }
   }
 
-  Runtime next;
-  auto cache = std::make_shared<CacheLibrary>(cache_options);
+  auto next = std::make_shared<RuntimeState>();
+  auto cache = std::make_shared<CacheLibrary>(options.cache);
   std::string cache_error;
   if (!cache->init(cache_error)) {
     // 缓存失败只降级为不缓存：媒体库仍然可用。
     std::cerr << "[cache] disabled: " << cache_error << std::endl;
   } else {
-    next.cache_library = std::move(cache);
+    next->cache_library = std::move(cache);
   }
-  next.registry = make_library_registry();
+  next->registry = make_library_registry();
 
-  for (LibrarySetup &setup : libraries) {
-    if (setup.library == nullptr) {
-      throw std::invalid_argument(
-          "initialize_media_runtime: library is null");
-    }
-    if (setup.options.library_id.empty()) {
-      throw std::invalid_argument(
-          "initialize_media_runtime: library_id is empty");
-    }
+  const std::map<PlatformKind, LibraryFactory> factories = {
+      {PlatformKind::Local, &create_local_library},
+      {PlatformKind::NetEase, &create_netease_library},
+  };
 
-    // 共享缓存必须在 HTTP 启动前注入；库构造后、注册前是唯一安全窗口。
-    if (auto *aware = dynamic_cast<CacheLibraryAware *>(setup.library.get())) {
-      aware->set_cache_library(next.cache_library);
-    }
+  try {
+    for (const LibrarySetup &setup : options.libraries) {
+      const LibrarySpec &spec = setup.spec;
+      if (spec.library_id.empty()) {
+        throw std::invalid_argument("MediaRuntime: library_id is empty");
+      }
 
-    LibraryRegistration registration;
-    registration.library_id = setup.options.library_id;
-    registration.display_name = setup.options.display_name.empty()
-                                    ? setup.options.library_id
-                                    : setup.options.display_name;
-    registration.platform = setup.options.platform;
-    registration.priority = setup.options.priority;
-    registration.enabled = setup.options.enabled;
-    registration.limits = setup.options.limits;
-    registration.initial_health = setup.options.initial_health;
-    registration.initial_health_reason = setup.options.initial_health_reason;
+      const auto factory = factories.find(spec.platform);
+      if (factory == factories.end()) {
+        throw std::runtime_error(
+            "MediaRuntime: " + spec.library_id + ": no factory for platform " +
+            std::string(platform_kind_name(spec.platform)));
+      }
+      Result<std::shared_ptr<Library>> created = factory->second(spec);
+      if (!created.ok()) {
+        throw std::runtime_error(
+            "MediaRuntime: " + spec.library_id + ": " +
+            std::string(error_code_name(created.error().code)) + " " +
+            created.error().message);
+      }
+      std::shared_ptr<Library> library = std::move(created).value();
+      if (library == nullptr) {
+        throw std::runtime_error("MediaRuntime: " + spec.library_id +
+                                 ": factory returned null");
+      }
 
-    const std::string library_id = registration.library_id;
-    const Status added =
-        next.registry->add(std::move(setup.library), registration);
-    if (!added.ok()) {
-      throw std::runtime_error(
-          "initialize_media_runtime: " + library_id + ": " +
-          std::string(error_code_name(added.error().code)));
-    }
-  }
+      // 共享缓存必须在 HTTP 启动前注入；库构造后、注册前是唯一安全窗口。
+      if (auto *aware = dynamic_cast<CacheLibraryAware *>(library.get())) {
+        aware->set_cache_library(next->cache_library);
+      }
 
-  // 方面优先级：留空即三层回落的内建顺序（本地优先，其次注册项 priority）。
-  next.aspect_priority = make_memory_aspect_priority();
-  // 内建兜底顺序从注册表现读，避免两处各存一份库清单。
-  next.links = make_entity_link_resolver(
-      next.aspect_priority, make_registry_builtin_order(next.registry));
-  next.aggregate_priority = make_memory_aggregate_priority();
-  // 配置里的 library_priority 是优先级唯一出口：每个 aspect 一条顺序。
-  // 未注册的 id 只警告不报错：被关闭的库（如 netease.enabled=false）留在
-  // 配置里是正常情况。
-  for (const PriorityOrder &order : orders) {
-    for (const std::string &id : order.library_ids) {
-      if (next.registry->library(id) == nullptr) {
-        std::cerr << "[media] library_priority(" << order.aspect
-                  << ") 引用了未注册的库: " << id << std::endl;
+      LibraryRegistration registration;
+      registration.library_id = spec.library_id;
+      registration.display_name =
+          spec.display_name.empty() ? spec.library_id : spec.display_name;
+      registration.platform = spec.platform;
+      registration.priority = spec.priority;
+      registration.enabled = setup.enabled;
+      registration.limits = setup.limits;
+      registration.initial_health = setup.initial_health;
+      registration.initial_health_reason = setup.initial_health_reason;
+
+      // 网易云工厂在创建时已完成登录探测；注册初始健康必须用探测结果，
+      // 否则未登录的库会先按 Ok 被路由到一次注定失败的请求上。
+      if (auto *netease = dynamic_cast<NeteaseLibrary *>(library.get())) {
+        const HealthSnapshot health = netease->health();
+        registration.initial_health = health.state;
+        registration.initial_health_reason = health.reason;
+      }
+
+      const std::string library_id = registration.library_id;
+      const Status added =
+          next->registry->add(std::move(library), registration);
+      if (!added.ok()) {
+        // 重复 library_id 在这里是 fatal：配置错误不能静默覆盖。
+        throw std::runtime_error(
+            "MediaRuntime: " + library_id + ": " +
+            std::string(error_code_name(added.error().code)) + " " +
+            added.error().message);
       }
     }
-    if (order.aspect == "search") {
+
+    // 方面优先级：留空即三层回落的内建顺序（本地优先，其次注册项 priority）。
+    next->aspect_priority = make_memory_aspect_priority();
+    // 内建兜底顺序从注册表现读，避免两处各存一份库清单。
+    next->links = make_entity_link_resolver(
+        next->aspect_priority, make_registry_builtin_order(next->registry));
+    next->aggregate_priority = make_memory_aggregate_priority();
+    // 配置里的 library_priority 是优先级唯一出口：每个 aspect 一条顺序。
+    // 未注册的 id 只警告不报错：被关闭的库（如 netease.enabled=false）留在
+    // 配置里是正常情况。
+    for (const PriorityOrder &order : options.orders) {
+      for (const std::string &id : order.library_ids) {
+        if (next->registry->library(id) == nullptr) {
+          std::cerr << "[media] library_priority(" << order.aspect
+                    << ") 引用了未注册的库: " << id << std::endl;
+        }
+      }
+      if (order.aspect == "search") {
+        const Status ordered =
+            next->aggregate_priority->set_order(order.library_ids);
+        if (!ordered.ok()) {
+          throw std::runtime_error(
+              "MediaRuntime: search priority: " +
+              std::string(error_code_name(ordered.error().code)) + " " +
+              ordered.error().message);
+        }
+        continue;
+      }
+      const std::optional<Aspect> aspect = parse_aspect(order.aspect);
+      if (!aspect.has_value()) {
+        std::cerr << "[media] library_priority.aspect 未知: " << order.aspect
+                  << std::endl;
+        continue;
+      }
       const Status ordered =
-          next.aggregate_priority->set_order(order.library_ids);
+          next->aspect_priority->set_order(*aspect, order.library_ids);
       if (!ordered.ok()) {
         throw std::runtime_error(
-            "initialize_media_runtime: search priority: " +
+            "MediaRuntime: " + order.aspect + " priority: " +
             std::string(error_code_name(ordered.error().code)) + " " +
             ordered.error().message);
       }
-      continue;
     }
-    const std::optional<Aspect> aspect = parse_aspect(order.aspect);
-    if (!aspect.has_value()) {
-      std::cerr << "[media] library_priority.aspect 未知: " << order.aspect
-                << std::endl;
-      continue;
+    next->router = make_router(next->registry, next->links,
+                               next->aspect_priority, next->aggregate_priority);
+    next->media_router = make_media_router(next->router);
+    next->playlist_directory = make_playlist_directory(next->registry);
+    next->artwork = make_artwork_service(next->media_router, next->registry);
+  } catch (...) {
+    // 构造中途失败时不能让已经注册的库泄漏；注册表逆序 close 后释放缓存。
+    next->registry->shutdown();
+    if (next->cache_library != nullptr) {
+      next->cache_library->shutdown();
     }
-    const Status ordered =
-        next.aspect_priority->set_order(*aspect, order.library_ids);
-    if (!ordered.ok()) {
-      throw std::runtime_error(
-          "initialize_media_runtime: " + order.aspect + " priority: " +
-          std::string(error_code_name(ordered.error().code)) + " " +
-          ordered.error().message);
+    throw;
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(mutex());
+    runtime_state() = next;
+  }
+  state_ = std::move(next);
+}
+
+MediaRuntime::~MediaRuntime() {
+  std::shared_ptr<RuntimeState> previous;
+  {
+    std::lock_guard<std::mutex> lock(mutex());
+    if (runtime_state() == state_) {
+      previous = std::move(runtime_state());
+      runtime_state().reset();
     }
   }
-  next.router = make_router(next.registry, next.links, next.aspect_priority,
-                            next.aggregate_priority);
-  next.media_router = make_media_router(next.router);
-  next.playlist_directory = make_playlist_directory(next.registry);
-  next.artwork = make_artwork_service(next.media_router, next.registry);
-
-  std::lock_guard<std::mutex> lock(mutex());
-  state() = std::move(next);
-}
-
-void initialize_media_runtime(std::vector<LibrarySetup> libraries,
-                              const std::vector<PriorityOrder> &orders) {
-  CacheLibraryOptions options;
-  options.enabled = false;
-  initialize_media_runtime_impl(std::move(libraries), orders, options);
-}
-
-void initialize_media_runtime(std::vector<LibrarySetup> libraries,
-                              const std::vector<PriorityOrder> &orders,
-                              const CacheLibraryOptions &cache_options) {
-  initialize_media_runtime_impl(std::move(libraries), orders, cache_options);
+  if (previous == nullptr) {
+    return;
+  }
+  // 注册表 shutdown 自带「按注册逆序 remove + close」语义；这里不再重复
+  // remove，否则同一个 Library 会被 close 两次。
+  if (previous->registry != nullptr) {
+    previous->registry->shutdown();
+  }
+  if (previous->cache_library != nullptr) {
+    previous->cache_library->shutdown();
+  }
 }
 
 bool media_runtime_initialized() noexcept {
   std::lock_guard<std::mutex> lock(mutex());
-  return state().media_router != nullptr;
+  return runtime_state() != nullptr && runtime_state()->media_router != nullptr;
 }
 
 std::shared_ptr<CacheLibrary> cache_library_ptr() noexcept {
   std::lock_guard<std::mutex> lock(mutex());
-  return state().cache_library;
+  return runtime_state() == nullptr ? nullptr : runtime_state()->cache_library;
 }
 
 std::shared_ptr<MediaRouter> media_router_ptr() noexcept {
   std::lock_guard<std::mutex> lock(mutex());
-  return state().media_router;
+  return runtime_state() == nullptr ? nullptr : runtime_state()->media_router;
 }
 
 std::shared_ptr<PlaylistDirectory> playlist_directory_ptr() noexcept {
   std::lock_guard<std::mutex> lock(mutex());
-  return state().playlist_directory;
+  return runtime_state() == nullptr ? nullptr
+                                    : runtime_state()->playlist_directory;
 }
 
 std::shared_ptr<LibraryRegistry> library_registry_ptr() noexcept {
   std::lock_guard<std::mutex> lock(mutex());
-  return state().registry;
+  return runtime_state() == nullptr ? nullptr : runtime_state()->registry;
 }
 
 std::shared_ptr<EntityLinkResolver> entity_links_ptr() noexcept {
   std::lock_guard<std::mutex> lock(mutex());
-  return state().links;
+  return runtime_state() == nullptr ? nullptr : runtime_state()->links;
 }
 
 std::shared_ptr<ArtworkService> artwork_service_ptr() noexcept {
   std::lock_guard<std::mutex> lock(mutex());
-  return state().artwork;
+  return runtime_state() == nullptr ? nullptr : runtime_state()->artwork;
 }
 
 MediaRouter &media_router() {
   std::lock_guard<std::mutex> lock(mutex());
-  if (state().media_router == nullptr) {
+  if (runtime_state() == nullptr || runtime_state()->media_router == nullptr) {
     throw std::runtime_error("media_runtime 未初始化");
   }
-  return *state().media_router;
+  return *runtime_state()->media_router;
 }
 
 PlaylistDirectory &playlist_directory() {
   std::lock_guard<std::mutex> lock(mutex());
-  if (state().playlist_directory == nullptr) {
+  if (runtime_state() == nullptr ||
+      runtime_state()->playlist_directory == nullptr) {
     throw std::runtime_error("media_runtime 未初始化");
   }
-  return *state().playlist_directory;
+  return *runtime_state()->playlist_directory;
 }
 
 LibraryRegistry &library_registry() {
   std::lock_guard<std::mutex> lock(mutex());
-  if (state().registry == nullptr) {
+  if (runtime_state() == nullptr || runtime_state()->registry == nullptr) {
     throw std::runtime_error("media_runtime 未初始化");
   }
-  return *state().registry;
+  return *runtime_state()->registry;
 }
 
 EntityLinkResolver &entity_links() {
   std::lock_guard<std::mutex> lock(mutex());
-  if (state().links == nullptr) {
+  if (runtime_state() == nullptr || runtime_state()->links == nullptr) {
     throw std::runtime_error("media_runtime 未初始化");
   }
-  return *state().links;
+  return *runtime_state()->links;
 }
 
 ArtworkService &artwork_service() {
   std::lock_guard<std::mutex> lock(mutex());
-  if (state().artwork == nullptr) {
+  if (runtime_state() == nullptr || runtime_state()->artwork == nullptr) {
     throw std::runtime_error("media_runtime 未初始化");
   }
-  return *state().artwork;
+  return *runtime_state()->artwork;
 }
 
 namespace {
@@ -289,6 +406,14 @@ std::optional<std::string> compat_artwork_entity_id(const SourceRef &owner) {
   return local->artwork_entity_id(owner);
 }
 
+std::optional<std::string> compat_artwork_path(const SourceRef &owner) {
+  std::shared_ptr<LocalLibrary> local = local_library_impl();
+  if (local == nullptr) {
+    return std::nullopt;
+  }
+  return local->artwork_path(owner);
+}
+
 std::optional<TrackTransport> compat_track_transport(int internal_id) {
   std::shared_ptr<LocalLibrary> local = local_library_impl();
   if (local == nullptr) {
@@ -304,22 +429,6 @@ bool compat_snapshot(CatalogSnapshot &out) {
   }
   out = local->snapshot();
   return true;
-}
-
-void shutdown_media_runtime() noexcept {
-  Runtime previous;
-  {
-    std::lock_guard<std::mutex> lock(mutex());
-    previous = std::move(state());
-    state() = Runtime{};
-  }
-  // 关闭动作放在锁外：close() 可能阻塞，也可能回调注册表。
-  if (previous.registry != nullptr) {
-    previous.registry->shutdown();
-  }
-  if (previous.cache_library != nullptr) {
-    previous.cache_library->shutdown();
-  }
 }
 
 } // namespace media_library
