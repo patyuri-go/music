@@ -3,7 +3,7 @@
 #include "config.h"
 #include "json_util.h"
 #include "media_library/domain.h"
-#include "media_library/media_runtime.h"
+#include "runtime/media_runtime.h"
 #include "media_library/snapshot.h"
 
 #include <json/json.h>

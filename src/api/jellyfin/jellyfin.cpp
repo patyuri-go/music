@@ -4,8 +4,8 @@
 #include "dto.h"
 #include "http_util.h"
 #include "ids.h"
-#include "media_library/media_runtime.h"
-#include "stream_http.h"
+#include "runtime/media_runtime.h"
+#include "streaming/stream_http.h"
 
 #include "http_server.h"
 #include <json/json.h>

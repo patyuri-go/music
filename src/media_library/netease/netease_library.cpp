@@ -1,9 +1,9 @@
-#include "media_library/netease_library.h"
+#include "media_library/netease/netease_library.h"
 
 #include "api/api-enhanced/ids.h"
 #include "cache/artwork_cache.h"
-#include "media_library/byte_stream.h"
-#include "media_library/lyric_parser.h"
+#include "streaming/byte_stream.h"
+#include "media_library/netease/lyric_parser.h"
 
 #include <algorithm>
 #include <chrono>

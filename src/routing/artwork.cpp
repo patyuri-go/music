@@ -1,4 +1,4 @@
-#include "media_library/artwork.h"
+#include "routing/artwork.h"
 
 #include <memory>
 #include <stdexcept>

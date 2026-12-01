@@ -2,7 +2,7 @@
 #define MEDIA_LIBRARY_LIBRARY_DIRECTORY_H
 
 #include "media_library/library.h"
-#include "media_library/registry.h"
+#include "runtime/registry.h"
 
 #include <cstdint>
 #include <memory>

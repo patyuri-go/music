@@ -3,7 +3,7 @@
 // 压的是「池的语义」：两池互不阻塞、队列满返回 false、关停丢弃排队任务、
 // 关停等已开始的任务收尾。不碰网络、不碰 Drogon。
 
-#include "stream_scheduler.h"
+#include "streaming/stream_scheduler.h"
 
 #include <gtest/gtest.h>
 

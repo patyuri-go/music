@@ -1,12 +1,12 @@
 #ifndef MEDIA_LIBRARY_ARTWORK_H
 #define MEDIA_LIBRARY_ARTWORK_H
 
-#include "media_library/byte_stream.h"
+#include "streaming/byte_stream.h"
 #include "media_library/domain.h"
 #include "media_library/error.h"
 #include "media_library/library.h"
-#include "media_library/media_router.h"
-#include "media_library/registry.h"
+#include "routing/media_router.h"
+#include "runtime/registry.h"
 #include "media_library/stream_resolve.h"
 
 #include <cstdint>

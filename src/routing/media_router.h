@@ -2,11 +2,11 @@
 #define MEDIA_LIBRARY_MEDIA_ROUTER_H
 
 #include "media_library/domain.h"
-#include "media_library/entity_link.h"
 #include "media_library/error.h"
 #include "media_library/library.h"
-#include "media_library/router.h"
 #include "media_library/source_ref.h"
+#include "routing/entity_link.h"
+#include "routing/router.h"
 
 #include <cstdint>
 #include <memory>
@@ -110,60 +110,6 @@ public:
   // 不带关键词、只用筛选条件的“浏览”是它的参数形态，不另设方法。
   virtual Result<RoutedPage<SearchHit>> search(const SearchQuery &query,
                                                const CallContext &ctx) = 0;
-};
-
-// 门面实现：把 5.3 Router 的裸领域模型结果包成信封。
-// 自己不做选源、不回退、不排序——那些只在 Router 里做一份。
-class MediaRouterImpl final : public MediaRouter {
-public:
-  explicit MediaRouterImpl(std::shared_ptr<Router> router);
-
-  Result<Sourced<Track>> get_track(const TrackRef &ref,
-                                   const CallContext &ctx) override;
-  Result<Sourced<Album>> get_album(const AlbumRef &ref,
-                                   const CallContext &ctx) override;
-  Result<Sourced<Artist>> get_artist(const ArtistRef &ref,
-                                     const CallContext &ctx) override;
-  Result<Sourced<Playlist>> get_playlist(const PlaylistRef &ref,
-                                        const CallContext &ctx) override;
-
-  Result<Sourced<Page<Track>>>
-  list_album_tracks(const AlbumRef &ref, const PageRequest &page,
-                    const CallContext &ctx) override;
-  Result<Sourced<Page<Album>>>
-  list_artist_albums(const ArtistRef &ref, const PageRequest &page,
-                     const CallContext &ctx) override;
-  Result<Sourced<Page<Playlist>>>
-  list_playlists(const std::string &library_id, const PageRequest &page,
-                 const CallContext &ctx) override;
-
-  Result<Sourced<Page<SearchHit>>>
-  search_in(const std::string &library_id, const SearchQuery &query,
-            const CallContext &ctx) override;
-
-  Result<Sourced<Track>> resolve_track(const TrackRef &ref,
-                                       const CallContext &ctx) override;
-  Result<Sourced<Lyrics>> resolve_lyrics(const TrackRef &ref,
-                                         const CallContext &ctx) override;
-  Result<Sourced<ResolvedStream>>
-  resolve_stream(const TrackRef &ref, StreamIntent intent,
-                 const CallContext &ctx) override;
-  Result<Sourced<ArtworkRef>> resolve_artwork(const SourceRef &owner,
-                                              const CallContext &ctx) override;
-  Result<Sourced<ResolvedStream>>
-  resolve_artwork_source(const SourceRef &owner, StreamIntent intent,
-                         const CallContext &ctx) override;
-  Result<Sourced<AlbumInfo>> resolve_album_info(const AlbumRef &ref,
-                                                const CallContext &ctx) override;
-  Result<Sourced<ArtistInfo>>
-  resolve_artist_info(const SourceRef &ref,
-                      const CallContext &ctx) override;
-
-  Result<RoutedPage<SearchHit>> search(const SearchQuery &query,
-                                       const CallContext &ctx) override;
-
-private:
-  std::shared_ptr<Router> router_;
 };
 
 std::shared_ptr<MediaRouter> make_media_router(std::shared_ptr<Router> router);

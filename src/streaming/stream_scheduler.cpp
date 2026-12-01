@@ -1,4 +1,4 @@
-#include "stream_scheduler.h"
+#include "streaming/stream_scheduler.h"
 
 #include <algorithm>
 #include <condition_variable>

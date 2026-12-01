@@ -9,7 +9,7 @@
 #include "cache/artwork_cache.h"
 #include "cache/cache_library.h"
 #include "media_library/domain.h"
-#include "media_library/netease_library.h"
+#include "media_library/netease/netease_library.h"
 
 #include <gtest/gtest.h>
 

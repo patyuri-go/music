@@ -1,10 +1,10 @@
-#include "media_library/media_runtime.h"
+#include "runtime/media_runtime.h"
 
 #include "json_util.h"
-#include "media_library/local_library.h"
-#include "media_library/netease_library.h"
-#include "media_library/playlist_directory.h"
-#include "media_library/router.h"
+#include "media_library/local/local_library.h"
+#include "media_library/netease/netease_library.h"
+#include "routing/playlist_directory.h"
+#include "routing/router.h"
 
 #include <iostream>
 #include <map>

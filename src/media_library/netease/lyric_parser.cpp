@@ -1,4 +1,4 @@
-#include "media_library/lyric_parser.h"
+#include "media_library/netease/lyric_parser.h"
 
 #include <algorithm>
 #include <cctype>

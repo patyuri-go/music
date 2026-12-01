@@ -4,7 +4,7 @@
 // DB 实现绑在同一个编译单元里，导致任何只想用 Aspect 的调用方（例如
 // Router 的单元测试）都得把 SOCI 一起拖进来。
 
-#include "media_library/entity_link.h"
+#include "routing/entity_link.h"
 
 namespace media_library {
 

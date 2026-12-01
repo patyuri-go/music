@@ -76,28 +76,28 @@ add_executable(musicd
   ./src/storage_client.cpp
   ./src/musicd.cpp
   ./src/media_library/source_ref.cpp
-  ./src/media_library/local_library.cpp
-  ./src/media_library/registry.cpp
-  ./src/media_library/aspect.cpp
-  ./src/media_library/entity_link.cpp
-  ./src/media_library/router.cpp
-  ./src/media_library/media_router.cpp
-  ./src/media_library/media_runtime.cpp
-  ./src/media_library/library_directory.cpp
-  ./src/media_library/byte_stream.cpp
-  ./src/media_library/artwork.cpp
+  ./src/media_library/local/local_library.cpp
+  ./src/runtime/registry.cpp
+  ./src/routing/aspect.cpp
+  ./src/routing/entity_link.cpp
+  ./src/routing/router.cpp
+  ./src/routing/media_router.cpp
+  ./src/runtime/media_runtime.cpp
+  ./src/runtime/library_directory.cpp
+  ./src/streaming/byte_stream.cpp
+  ./src/routing/artwork.cpp
   ./src/cache/artwork_cache.cpp
   ./src/cache/cache_descriptor.cpp
   ./src/cache/cache_library.cpp
   ./src/cache/sha256.cpp
-  ./src/media_library/netease_library.cpp
-  ./src/media_library/lyric_parser.cpp
+  ./src/media_library/netease/netease_library.cpp
+  ./src/media_library/netease/lyric_parser.cpp
   ./src/tools/lyrics_ttml.cpp
-  ./src/media_library/playlist_directory.cpp
+  ./src/routing/playlist_directory.cpp
   ./src/tools/amll_ttml.cpp
-  ./src/stream_http.cpp
-  ./src/stream_plan.cpp
-  ./src/stream_scheduler.cpp
+  ./src/streaming/stream_http.cpp
+  ./src/streaming/stream_plan.cpp
+  ./src/streaming/stream_scheduler.cpp
   ./src/api/subsonic/subsonic.cpp
   ./src/api/subsonic/access_log.cpp
   ./src/api/subsonic/envelope.cpp

@@ -3,8 +3,8 @@
 
 #include "media_library/domain.h"
 #include "media_library/library.h"
-#include "media_library/media_router.h"
-#include "media_library/registry.h"
+#include "routing/media_router.h"
+#include "runtime/registry.h"
 
 #include <memory>
 

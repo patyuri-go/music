@@ -1,13 +1,13 @@
 #ifndef MEDIA_LIBRARY_MEDIA_RUNTIME_H
 #define MEDIA_LIBRARY_MEDIA_RUNTIME_H
 
-#include "media_library/artwork.h"
+#include "routing/artwork.h"
 #include "cache/cache_library.h"
-#include "media_library/entity_link.h"
+#include "routing/entity_link.h"
 #include "media_library/library.h"
-#include "media_library/media_router.h"
-#include "media_library/playlist_directory.h"
-#include "media_library/registry.h"
+#include "routing/media_router.h"
+#include "routing/playlist_directory.h"
+#include "runtime/registry.h"
 #include "media_library/snapshot.h"
 
 #include <functional>

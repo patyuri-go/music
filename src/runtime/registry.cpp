@@ -1,4 +1,4 @@
-#include "media_library/registry.h"
+#include "runtime/registry.h"
 
 #include <chrono>
 

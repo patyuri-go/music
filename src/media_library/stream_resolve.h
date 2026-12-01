@@ -1,7 +1,7 @@
 #ifndef MEDIA_LIBRARY_STREAM_RESOLVE_H
 #define MEDIA_LIBRARY_STREAM_RESOLVE_H
 
-#include "media_library/byte_stream.h"
+#include "streaming/byte_stream.h"
 #include "media_library/domain.h"
 #include "media_library/source_ref.h"
 

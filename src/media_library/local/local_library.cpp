@@ -1,4 +1,4 @@
-#include "media_library/local_library.h"
+#include "media_library/local/local_library.h"
 
 #include "config.h"
 #include "db.h"
@@ -10,8 +10,8 @@
 #include "api/playlist/playlist.h"
 #include "json_util.h"
 #include "cache/artwork_cache.h"
-#include "media_library/byte_stream.h"
-#include "media_library/lyric_parser.h"
+#include "streaming/byte_stream.h"
+#include "media_library/netease/lyric_parser.h"
 
 #include <algorithm>
 #include <cctype>

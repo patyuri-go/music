@@ -8,8 +8,8 @@
 
 #include "media_library/error.h"
 #include "media_library/library.h"
-#include "media_library/registry.h"
-#include "media_library/router.h"
+#include "runtime/registry.h"
+#include "routing/router.h"
 
 #include <gtest/gtest.h>
 

@@ -5,7 +5,7 @@
 
 #include "media_library/error.h"
 #include "media_library/library.h"
-#include "media_library/registry.h"
+#include "runtime/registry.h"
 
 #include <gtest/gtest.h>
 

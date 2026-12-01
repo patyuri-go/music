@@ -1,4 +1,4 @@
-#include "stream_plan.h"
+#include "streaming/stream_plan.h"
 
 #include <algorithm>
 #include <cctype>

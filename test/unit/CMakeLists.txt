@@ -30,20 +30,20 @@ add_executable(unit_tests
   ${PROJECT_SOURCE_DIR}/src/db/session.cpp
   ${PROJECT_SOURCE_DIR}/src/db/soci_session.cpp
   ${PROJECT_SOURCE_DIR}/src/media_library/source_ref.cpp
-  ${PROJECT_SOURCE_DIR}/src/media_library/aspect.cpp
-  ${PROJECT_SOURCE_DIR}/src/media_library/registry.cpp
-  ${PROJECT_SOURCE_DIR}/src/media_library/router.cpp
-  ${PROJECT_SOURCE_DIR}/src/media_library/byte_stream.cpp
+  ${PROJECT_SOURCE_DIR}/src/routing/aspect.cpp
+  ${PROJECT_SOURCE_DIR}/src/runtime/registry.cpp
+  ${PROJECT_SOURCE_DIR}/src/routing/router.cpp
+  ${PROJECT_SOURCE_DIR}/src/streaming/byte_stream.cpp
   ${PROJECT_SOURCE_DIR}/src/cache/artwork_cache.cpp
   ${PROJECT_SOURCE_DIR}/src/cache/cache_descriptor.cpp
   ${PROJECT_SOURCE_DIR}/src/cache/cache_library.cpp
-  ${PROJECT_SOURCE_DIR}/src/media_library/lyric_parser.cpp
-  ${PROJECT_SOURCE_DIR}/src/media_library/netease_library.cpp
+  ${PROJECT_SOURCE_DIR}/src/media_library/netease/lyric_parser.cpp
+  ${PROJECT_SOURCE_DIR}/src/media_library/netease/netease_library.cpp
   ${PROJECT_SOURCE_DIR}/src/cache/sha256.cpp
   ${PROJECT_SOURCE_DIR}/src/http_client.cpp
   ${PROJECT_SOURCE_DIR}/src/http_stream_buffer.cpp
-  ${PROJECT_SOURCE_DIR}/src/stream_plan.cpp
-  ${PROJECT_SOURCE_DIR}/src/stream_scheduler.cpp
+  ${PROJECT_SOURCE_DIR}/src/streaming/stream_plan.cpp
+  ${PROJECT_SOURCE_DIR}/src/streaming/stream_scheduler.cpp
   ${PROJECT_SOURCE_DIR}/src/tools/amll_ttml.cpp
 )
 

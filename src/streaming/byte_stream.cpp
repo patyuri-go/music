@@ -1,4 +1,4 @@
-#include "media_library/byte_stream.h"
+#include "streaming/byte_stream.h"
 
 #include "http_client.h"
 

@@ -3,7 +3,7 @@
 // 这套规则是唯一对外契约（HEAD/GET × Range × 长度已知/未知 × 可 Range），
 // 所以用表驱动把组合钉死。不碰 Drogon、不碰网络。
 
-#include "stream_plan.h"
+#include "streaming/stream_plan.h"
 
 #include <gtest/gtest.h>
 

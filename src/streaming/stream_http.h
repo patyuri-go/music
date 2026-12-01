@@ -3,7 +3,7 @@
 
 #include "http_server.h"
 
-#include "media_library/byte_stream.h"
+#include "streaming/byte_stream.h"
 #include "media_library/domain.h"
 #include "media_library/error.h"
 

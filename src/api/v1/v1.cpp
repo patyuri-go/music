@@ -4,9 +4,9 @@
 
 #include "json_util.h"
 #include "http_util.h"
-#include "media_library/library_directory.h"
-#include "media_library/media_runtime.h"
-#include "stream_http.h"
+#include "runtime/library_directory.h"
+#include "runtime/media_runtime.h"
+#include "streaming/stream_http.h"
 
 #include <algorithm>
 #include <cstdlib>

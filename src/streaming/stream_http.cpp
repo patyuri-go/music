@@ -1,11 +1,11 @@
-#include "stream_http.h"
+#include "streaming/stream_http.h"
 
 #include "api/subsonic/envelope.h"
 #include "http_util.h"
 #include "json_util.h"
-#include "media_library/media_runtime.h"
-#include "stream_plan.h"
-#include "stream_scheduler.h"
+#include "runtime/media_runtime.h"
+#include "streaming/stream_plan.h"
+#include "streaming/stream_scheduler.h"
 
 #include <json/json.h>
 

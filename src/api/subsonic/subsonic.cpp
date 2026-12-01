@@ -6,11 +6,11 @@
 #include "api/subsonic/params.h"
 
 #include "http_util.h"
-#include "media_library/library_directory.h"
-#include "media_library/media_runtime.h"
+#include "runtime/library_directory.h"
+#include "runtime/media_runtime.h"
 #include "media_library/source_ref.h"
 #include "http_server.h"
-#include "stream_http.h"
+#include "streaming/stream_http.h"
 
 #include <algorithm>
 #include <functional>
