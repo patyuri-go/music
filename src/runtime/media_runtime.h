@@ -97,19 +97,11 @@ LibraryRegistry &library_registry();
 EntityLinkResolver &entity_links();
 ArtworkService &artwork_service();
 
-// —— 过渡期兼容访问器（TODO(N6): 跨库聚合完成后删除）
+// —— 过渡期兼容访问器（TODO(N6): 旧 /api 的 int id 路由下线后删除）
 //
-// Jellyfin 门面仍在用「库内部 int id」拼兼容 ID，也仍在读本地库快照做列表。
-// N1 的目标是让门面不再直接持有 LocalLibrary 对象，所以把这些读操作收敛到
-// 组合根：内部 dynamic_cast 到本地库实现，找不到就返回失败/空。
+// 旧 /api 的部分路由仍以「库内部 int id」寻址（如 /api/track/<int>/file），
+// 需要在组合根内部 dynamic_cast 到本地库做 id 翻译；找不到则返回空。
 std::optional<SourceRef> compat_ref_for(EntityType type, int internal_id);
-std::optional<int> compat_internal_id_of(const SourceRef &ref);
-std::optional<std::string> compat_entity_id(EntityType type, int internal_id);
-std::optional<std::string> compat_artwork_entity_id(const SourceRef &owner);
-// 旧版 /api 的 cover_path 是本地封面文件路径；远端库没有这个概念，返回空。
-std::optional<std::string> compat_artwork_path(const SourceRef &owner);
-std::optional<TrackTransport> compat_track_transport(int internal_id);
-bool compat_snapshot(CatalogSnapshot &out);
 
 } // namespace media_library
 

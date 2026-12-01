@@ -41,8 +41,7 @@ for bin in "$BIN_DIR/musicd" "$TEST_BIN_DIR/fake_pg" \
            "$TEST_BIN_DIR/playlist_test" "$TEST_BIN_DIR/lyrics_test" \
            "$TEST_BIN_DIR/artists_test" "$TEST_BIN_DIR/storage_test" \
            "$TEST_BIN_DIR/cross_library_test" \
-           "$TEST_BIN_DIR/third_party_test" \
-           "$TEST_BIN_DIR/query_api_test"; do
+           "$TEST_BIN_DIR/third_party_test"; do
   if [[ ! -x "$bin" ]]; then
     echo "缺少可执行文件 $bin（先运行 cmake --build --preset default）" >&2
     exit 2
@@ -243,9 +242,7 @@ if grep -q "\[fake_pg\] unhandled query" "$LOG_DIR/fake_pg.log"; then
   FAILED=1
 fi
 
-# GTest 自己解析命令行，地址走环境变量，避免与 --gtest_filter 之类的位置参数打架。
-MUSICD_HOST=127.0.0.1 MUSICD_PORT="$MAIN_PORT" \
-  run "查询接口" "$TEST_BIN_DIR/query_api_test"
+
 
 echo
 if [[ $FAILED -eq 0 ]]; then

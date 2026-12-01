@@ -67,7 +67,6 @@ add_executable(musicd
   ./src/schema_pg.cpp
   ./src/storage.cpp
   ./src/database.cpp
-  ./src/service.cpp
   ./src/metadata.cpp
   ./src/http_client.cpp
   ./src/http_stream_buffer.cpp
@@ -208,19 +207,6 @@ target_include_directories(cross_library_test PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/test
 )
 musicd_test_target(cross_library_test)
-
-# /api/query 类型守卫回归测试：走真实 HTTP，需要活的 musicd 与数据库。
-# 由 run_integration.sh 驱动，**不**注册进 CTest（ctest 必须保持纯单元）。
-add_executable(query_api_test
-  ./test/query_api_test.cpp
-  ./src/json_util.cpp
-)
-target_link_libraries(query_api_test PRIVATE Drogon::Drogon GTest::gtest_main)
-target_include_directories(query_api_test PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/src
-  ${CMAKE_CURRENT_SOURCE_DIR}/test
-)
-musicd_test_target(query_api_test)
 
 # 第三方门面（Subsonic / Jellyfin）字节出口：push/chunked 契约与协议信封。
 # 由 run_integration.sh 驱动，**不**注册进 CTest。

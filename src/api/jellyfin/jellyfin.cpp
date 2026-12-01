@@ -1053,23 +1053,6 @@ http_server::ResponsePtr handleArtistSimilar(const std::string &raw) {
   return emptyList();
 }
 
-// 解析逗号分隔的稳定 track id 列表为库内 int（遗留 playlist 子系统只认 int）。
-std::vector<int> parseTrackIds(const std::string &csv) {
-  std::vector<int> ids;
-  for (const auto &tok : splitCsv(csv)) {
-    const auto ref = parseItemId(tok);
-    if (!ref.has_value() ||
-        ref->entity_type != media_library::EntityType::Track) {
-      continue;
-    }
-    const auto internal = media_library::compat_internal_id_of(*ref);
-    if (internal.has_value()) {
-      ids.push_back(*internal);
-    }
-  }
-  return ids;
-}
-
 // 大小写不敏感地收集某 query 参数的全部出现（支持重复键）。
 std::vector<std::string> qsList(const http_server::RequestPtr &req,
                                 const char *key) {
@@ -1088,27 +1071,7 @@ std::string qsJoined(const http_server::RequestPtr &req, const char *key) {
   return joined;
 }
 
-// 从 JSON body 的某个稳定 id 数组字段追加 track id。
-void appendBodyIds(const Json::Value &body, const char *name,
-                   std::vector<int> &out) {
-  if (body.isNull() || !body.isMember(name) || !body[name].isArray()) {
-    return;
-  }
-  for (const auto &x : body[name]) {
-    if (!x.isString()) {
-      continue;
-    }
-    const auto ref = parseItemId(std::string(x.asString()));
-    if (!ref.has_value() ||
-        ref->entity_type != media_library::EntityType::Track) {
-      continue;
-    }
-    const auto internal = media_library::compat_internal_id_of(*ref);
-    if (internal.has_value()) {
-      out.push_back(*internal);
-    }
-  }
-}
+
 
 // 歌单列表（跨库汇总，只经播放列表总管）。
 http_server::ResponsePtr handlePlaylists(const http_server::RequestPtr &req) {

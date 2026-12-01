@@ -20,7 +20,7 @@
 #include "metadata.h"
 #include "schema.h"
 #include "api/playlist/playlist.h"
-#include "service.h"
+
 
 #include <algorithm>
 #include <atomic>
@@ -658,20 +658,6 @@ int main(int argc, char *argv[]) {
         return api_v1::entity_link_clear_override(req, ref, aspect);
       });
 
-  MUSICD_ROUTE(app, "/api/query")
-      .methods(drogon::Post)([](const http_server::RequestPtr &req) {
-        const Json::Value json = json_util::parseOrNull(req->body());
-        if (json.isNull() || !json.isMember("type")) {
-          return jsonResponse(400, "{\"erro\":true}");
-        }
-        Service service;
-        auto result = service.query(json);
-        if (!result) {
-          return jsonResponse(404, "{}");
-        }
-        return jsonResponse(200, json_util::dump(*result));
-      });
-
   // 读接口：id 是 SourceRef 规范串；详情一律经 MediaRouter 取领域模型。
   MUSICD_ROUTE(app, "/api/track/<string>")([](std::string id_text) {
     const std::optional<media_library::SourceRef> ref =
@@ -1009,27 +995,6 @@ int main(int argc, char *argv[]) {
         }
         return jsonResponse(200, "{\"status\":\"ok\"}");
       });
-
-  // TODO(legacy): 跨库聚合后由媒体库层直接提供最近播放列表。
-  MUSICD_ROUTE(app, "/api/recent")([] {
-    media_library::CatalogSnapshot snap;
-    media_library::compat_snapshot(snap);
-    Json::Value out(Json::arrayValue);
-    int i = 0;
-    for (const int internal_id : snap.recent_play_track_ids) {
-      auto item = Service().trackById(internal_id);
-      if (!item) {
-        continue;
-      }
-      out[i] = std::move(*item);
-      ++i;
-      if (config::get().page_size > 0 &&
-          i >= config::get().page_size) {
-        break;
-      }
-    }
-    return jsonResponse(200, json_util::dump(out));
-  });
 
   MUSICD_ROUTE(app, "/api/album/<string>/cover")
       .methods(drogon::Get, drogon::Head)
