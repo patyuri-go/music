@@ -14,6 +14,7 @@ add_executable(unit_tests
   ./netease_client_numeric_test.cpp
   ./json_util_test.cpp
   ./router_test.cpp
+  ./registry_test.cpp
   ./byte_stream_test.cpp
   ./http_stream_buffer_test.cpp
   ./stream_plan_test.cpp
