@@ -144,9 +144,10 @@ public:
   Result<AspectResult<ArtworkRef>> resolve_artwork(const SourceRef &owner,
                                                    const CallContext &ctx);
   // 与 resolve_playback 对称：把封面描述和字节位置放在同一个候选循环里，
-  // 任一库失败都能按方面优先级回退。
+  // 任一库失败都能按方面优先级回退。ref 的 owner 决定候选，其余字段
+  // （kind、尺寸）逐候选透传，只替换 owner。
   Result<AspectResult<ResolvedStream>>
-  resolve_artwork_source(const SourceRef &owner, StreamIntent intent,
+  resolve_artwork_source(const ArtworkRef &ref, StreamIntent intent,
                          const CallContext &ctx);
   // 单源：只在 owner 指明的库（或显式 library_id）执行一次，不查链接、
   // 不读方面优先级、不回退。owner 的实体字段原样传给库。

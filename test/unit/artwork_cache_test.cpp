@@ -49,20 +49,20 @@ private:
 
 } // namespace
 
-TEST(ArtworkCacheTest, DescriptorUsesOwnerArtworkIdAndVariant) {
+TEST(ArtworkCacheTest, DescriptorUsesOwnerAndVariant) {
   const SourceRef owner{"local-main", EntityType::Album, "42"};
-  const ArtworkRef ref{owner, "front", std::string("art-9"), "tag"};
+  const ArtworkRef ref{owner, "front", "tag"};
   const auto desc = media_library::image_cache_descriptor_for(ref);
 
-  EXPECT_EQ(desc.resource_id, "local-main:album:42|art-9");
+  EXPECT_EQ(desc.resource_id, "local-main:album:42");
   EXPECT_EQ(desc.variant, "front");
   EXPECT_EQ(desc.resource_id,
             media_library::image_cache_descriptor_for(ref).resource_id);
 }
 
-TEST(ArtworkCacheTest, DescriptorOmitsEmptyArtworkIdAndDefaultsVariant) {
+TEST(ArtworkCacheTest, DescriptorOmitsEmptyKindAndDefaultsVariant) {
   const SourceRef owner{"local-main", EntityType::Track, "7"};
-  const ArtworkRef ref{owner, "", std::nullopt, ""};
+  const ArtworkRef ref{owner, "", ""};
   const auto desc = media_library::image_cache_descriptor_for(ref);
 
   EXPECT_EQ(desc.resource_id, "local-main:track:7");

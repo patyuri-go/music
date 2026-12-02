@@ -536,6 +536,11 @@ void handle_cover_art(const http_server::RequestPtr &req,
   artwork.owner = ref->entity_type == EntityType::AlbumArtist
                       ? media_library::as_artist_ref(*ref)
                       : *ref;
+  const int size = integer(req, "size", 0);
+  if (size > 0) {
+    artwork.width = size;
+    artwork.height = size;
+  }
   stream_http::serve_artwork_async(req, artwork,
                                    req->isHead(),
                                    stream_http::Protocol::Subsonic,

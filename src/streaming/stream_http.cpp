@@ -17,6 +17,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -560,15 +561,45 @@ void serve_track_async(const RequestPtr &req,
       std::move(callback));
 }
 
+namespace {
+
+constexpr int kArtworkMinSize = 16;
+constexpr int kArtworkMaxSize = 2048;
+
+bool valid_artwork_size(const std::optional<int> &value) {
+  return value.has_value() && *value >= kArtworkMinSize &&
+         *value <= kArtworkMaxSize;
+}
+
+// 封面请求尺寸的唯一归一化点：客户端只给一边时按正方形补齐另一边；
+// 任一边给出的值越界或非法，整个尺寸作废，按原图返回。
+void normalize_artwork_size(media_library::ArtworkRef &artwork) {
+  if (artwork.width.has_value() && !artwork.height.has_value()) {
+    artwork.height = artwork.width;
+  } else if (artwork.height.has_value() && !artwork.width.has_value()) {
+    artwork.width = artwork.height;
+  }
+  if (!valid_artwork_size(artwork.width) ||
+      !valid_artwork_size(artwork.height)) {
+    artwork.width.reset();
+    artwork.height.reset();
+  }
+}
+
+} // namespace
+
 void serve_artwork_async(const RequestPtr &req,
                          const media_library::ArtworkRef &artwork,
                          bool head_only, Protocol protocol,
                          AsyncCallback callback) {
+  // 尺寸在出口统一归一化，协议 handler 只负责把参数读进来。
+  media_library::ArtworkRef normalized = artwork;
+  normalize_artwork_size(normalized);
   // 封面与音频同一条出口：统一交给 ArtworkService 路由选源，失败可回退。
   // 封面走图片池；缓存命中/本地文件在 prepare 里变成零拷贝文件响应。
   serve_on_pool(
       /*image=*/true, req, protocol,
-      [req, artwork, head_only, protocol]() -> Prepared {
+      [req, artwork = std::move(normalized), head_only, protocol]() -> Prepared {
         const std::shared_ptr<media_library::ArtworkService> service =
             media_library::artwork_service_ptr();
         if (service == nullptr) {

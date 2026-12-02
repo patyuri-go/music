@@ -104,7 +104,7 @@ public:
   Result<Sourced<ArtworkRef>> resolve_artwork(const SourceRef &owner,
                                               const CallContext &ctx) override;
   Result<Sourced<ResolvedStream>>
-  resolve_artwork_source(const SourceRef &owner, StreamIntent intent,
+  resolve_artwork_source(const ArtworkRef &ref, StreamIntent intent,
                          const CallContext &ctx) override;
   Result<Sourced<ResolvedStream>>
   resolve_stream_in(const SourceRef &owner, Aspect aspect, StreamIntent intent,
@@ -310,11 +310,11 @@ MediaRouterImpl::resolve_artwork(const SourceRef &owner,
 }
 
 Result<Sourced<ResolvedStream>>
-MediaRouterImpl::resolve_artwork_source(const SourceRef &owner,
+MediaRouterImpl::resolve_artwork_source(const ArtworkRef &ref,
                                         StreamIntent intent,
                                         const CallContext &ctx) {
   Result<AspectResult<ResolvedStream>> result =
-      router_->resolve_artwork_source(owner, intent, ctx);
+      router_->resolve_artwork_source(ref, intent, ctx);
   if (!result.ok()) {
     return Result<Sourced<ResolvedStream>>::failure(result.error());
   }

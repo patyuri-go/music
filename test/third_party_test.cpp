@@ -226,6 +226,15 @@ void runSubsonic(const Config &cfg) {
         "If-None-Match 命中 -> 304（实际 " +
             std::to_string(not_modified.status) + "）");
 
+  // 尺寸由出口统一解析：本地库不缩放，忽略尺寸仍回原图，ETag 不变。
+  const Response sized = get(cfg, cfg.subsonic_port, cover_path + "&size=64");
+  check(sized.status == 200,
+        "getCoverArt(size=64) -> 200（实际 " +
+            std::to_string(sized.status) + "）");
+  check(sized.body == cover.body, "本地库忽略 size，回原图字节");
+  check(sized.header("etag") == etag, "忽略尺寸时 ETag 不变（实际 " +
+                                         sized.header("etag") + "）");
+
   std::cout << "\n== Subsonic：上游错误也走信封 ==\n";
   const std::string plain_entity = requireEnv(fixture::kEnvTrackPlainEntity);
   const std::string plain_ref = requireEnv(fixture::kEnvTrackPlainRef);
@@ -258,6 +267,17 @@ void runSubsonic(const Config &cfg) {
             static_cast<unsigned char>(playlist_cover.body[0]) == 0xFF &&
             static_cast<unsigned char>(playlist_cover.body[1]) == 0xD8,
         "网易云歌单封面含 JPEG magic");
+
+  // 歌单本轮不支持尺寸：size 被静默忽略，仍回原图。
+  const Response playlist_sized = get(
+      cfg, cfg.subsonic_port,
+      "/rest/getCoverArt?id=" + urlEncodeRef(netease_playlist_ref) +
+          "&size=64");
+  check(playlist_sized.status == 200 &&
+            playlist_sized.body.size() ==
+                static_cast<std::size_t>(fixture::kNeteasePlaylistCoverSize),
+        "歌单封面忽略 size，仍回原图（实际 " +
+            std::to_string(playlist_sized.body.size()) + " 字节）");
 
   // getPlaylist / getPlaylists 的 coverArt 必须与 id 同串。
   const Response netease_playlist =

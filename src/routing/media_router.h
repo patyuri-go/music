@@ -98,7 +98,7 @@ public:
                                                       const CallContext &ctx) = 0;
   // 封面的“描述 + 字节位置”：与 resolve_stream 对称，失败可按优先级回退。
   virtual Result<Sourced<ResolvedStream>>
-  resolve_artwork_source(const SourceRef &owner, StreamIntent intent,
+  resolve_artwork_source(const ArtworkRef &ref, StreamIntent intent,
                          const CallContext &ctx) = 0;
   // 单源：只在 owner 指定的库（或显式 library_id）执行一次；不查链接、
   // 不读优先级、不回退。返回的 origin 不带方面，也没有换源。

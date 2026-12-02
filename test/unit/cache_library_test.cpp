@@ -390,6 +390,31 @@ TEST(ImageCacheDescriptorTest, KeyIsStableLowercaseHex) {
   EXPECT_EQ(std::string(media_library::kImageCacheType), "image");
 }
 
+TEST(ImageCacheDescriptorTest, KeySeparatesArtworkSizes) {
+  const ImageCacheDescriptor plain{"album:42", "primary"};
+  ImageCacheDescriptor small = plain;
+  small.width = 200;
+  small.height = 200;
+  ImageCacheDescriptor small_again = plain;
+  small_again.width = 200;
+  small_again.height = 200;
+  ImageCacheDescriptor wide = plain;
+  wide.width = 300;
+  wide.height = 200;
+
+  const std::string plain_key = media_library::image_cache_key(plain);
+  const std::string small_key = media_library::image_cache_key(small);
+  const std::string wide_key = media_library::image_cache_key(wide);
+
+  EXPECT_NE(small_key, plain_key);
+  EXPECT_NE(wide_key, small_key);
+  EXPECT_EQ(small_key, media_library::image_cache_key(small_again));
+  // 只有单独一边时尺寸不参与 key：宽度缺失的成对语义不成立。
+  ImageCacheDescriptor one_side = plain;
+  one_side.width = 200;
+  EXPECT_EQ(media_library::image_cache_key(one_side), plain_key);
+}
+
 TEST(ImageCacheDescriptorTest, KeyChangesWithResourceAndVariant) {
   const std::string base =
       media_library::image_cache_key({"album:42", "primary"});

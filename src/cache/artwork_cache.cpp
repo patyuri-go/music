@@ -9,14 +9,11 @@
 namespace media_library {
 
 ImageCacheDescriptor image_cache_descriptor_for(const ArtworkRef &ref) {
-  std::string resource_id = to_string(ref.owner);
-  if (ref.artwork_id.has_value() && !ref.artwork_id->empty()) {
-    resource_id.push_back('|');
-    resource_id += *ref.artwork_id;
-  }
   ImageCacheDescriptor descriptor;
-  descriptor.resource_id = std::move(resource_id);
+  descriptor.resource_id = to_string(ref.owner);
   descriptor.variant = ref.kind.empty() ? std::string("primary") : ref.kind;
+  descriptor.width = ref.width;
+  descriptor.height = ref.height;
   return descriptor;
 }
 

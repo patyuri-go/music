@@ -316,7 +316,7 @@ Track LocalLibrary::build_track(const repo::Track &row) {
     const std::string tag = cover_tag(album->cover_path, album->entity_id);
     if (!tag.empty()) {
       track.artwork = ArtworkRef{
-          ref_for(EntityType::Album, album->id), "primary", std::nullopt,
+          ref_for(EntityType::Album, album->id), "primary",
           std::to_string(std::hash<std::string>{}(tag))};
     }
   }
@@ -347,7 +347,7 @@ Album LocalLibrary::build_album(const repo::Album &row) {
   const std::string tag = cover_tag(row.cover_path, row.entity_id);
   if (!tag.empty()) {
     album.artwork =
-        ArtworkRef{album.ref, "primary", std::nullopt,
+        ArtworkRef{album.ref, "primary",
                    std::to_string(std::hash<std::string>{}(tag))};
   }
   return album;
@@ -362,7 +362,7 @@ Artist LocalLibrary::build_artist(const repo::Artist &row) {
   const std::string tag = cover_tag(cover.path, cover.entity_id);
   if (!tag.empty()) {
     artist.artwork =
-        ArtworkRef{artist.ref, "primary", std::nullopt,
+        ArtworkRef{artist.ref, "primary",
                    std::to_string(std::hash<std::string>{}(tag))};
   }
   return artist;
@@ -487,7 +487,7 @@ LocalLibrary::build_tracks(const std::vector<repo::Track> &rows) {
       const std::string tag = cover_tag(album.cover_path, album.entity_id);
       if (!tag.empty()) {
         track.artwork = ArtworkRef{
-            ref_for(EntityType::Album, album.id), "primary", std::nullopt,
+            ref_for(EntityType::Album, album.id), "primary",
             std::to_string(std::hash<std::string>{}(tag))};
       }
     }
@@ -538,7 +538,7 @@ LocalLibrary::build_albums(const std::vector<repo::Album> &rows) {
     const std::string tag = cover_tag(row.cover_path, row.entity_id);
     if (!tag.empty()) {
       album.artwork =
-          ArtworkRef{album.ref, "primary", std::nullopt,
+          ArtworkRef{album.ref, "primary",
                      std::to_string(std::hash<std::string>{}(tag))};
     }
     out.push_back(std::move(album));
@@ -585,7 +585,7 @@ LocalLibrary::build_artists(const std::vector<repo::Artist> &rows) {
     const auto cover_it = covers.find(row.id);
     if (cover_it != covers.end()) {
       artist.artwork = ArtworkRef{
-          artist.ref, "primary", std::nullopt,
+          artist.ref, "primary",
           std::to_string(std::hash<std::string>{}(cover_it->second))};
     }
     out.push_back(std::move(artist));
@@ -1084,7 +1084,13 @@ LocalLibrary::artwork_location(const ArtworkRef &ref, StreamIntent intent,
   std::unique_ptr<ByteStream> stream;
   std::shared_ptr<CacheLibrary> cache = cache_library_;
   if (cache != nullptr && cache->enabled()) {
-    const ImageCacheDescriptor descriptor = image_cache_descriptor_for(ref);
+    // 本地库不做缩放：尺寸不改变字节，生成缓存身份前清掉，避免同一张
+    // 原图因不同尺寸多存多行 descriptor。
+    ArtworkRef cache_ref = ref;
+    cache_ref.width.reset();
+    cache_ref.height.reset();
+    const ImageCacheDescriptor descriptor =
+        image_cache_descriptor_for(cache_ref);
     auto opened = cache->open(descriptor, source_factory, mime);
     if (opened.ok()) {
       stream = std::move(opened).value();
@@ -1225,7 +1231,7 @@ CatalogSnapshot LocalLibrary::snapshot() {
       }
       if (!row.cover_path.empty()) {
         album.artwork = ArtworkRef{
-            ref_for(EntityType::Album, row.id), "primary", std::nullopt,
+            ref_for(EntityType::Album, row.id), "primary",
             std::to_string(std::hash<std::string>{}(row.cover_path))};
         album_cover_tag[row.id] = album.artwork->cache_tag;
       }
@@ -1350,7 +1356,7 @@ CatalogSnapshot LocalLibrary::snapshot() {
         if (const auto cover = album_cover_tag.find(row.album_id);
             cover != album_cover_tag.end()) {
           track.artwork = ArtworkRef{ref_for(EntityType::Album, row.album_id),
-                                     "primary", std::nullopt, cover->second};
+                                     "primary", cover->second};
         }
       }
 

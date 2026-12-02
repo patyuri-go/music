@@ -29,8 +29,10 @@ struct AlbumLink {
 struct ArtworkRef {
   SourceRef owner;
   std::string kind{"primary"};
-  std::optional<std::string> artwork_id;
   std::string cache_tag;
+  // 请求尺寸：同一封面的表示变体，不改变封面身份。空表示按原图。
+  std::optional<int> width;
+  std::optional<int> height;
 };
 
 struct Restriction {

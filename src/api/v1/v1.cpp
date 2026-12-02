@@ -66,11 +66,6 @@ Json::Value artwork_json(const ArtworkRef &artwork) {
   Json::Value out;
   out["owner"] = ref_json(artwork.owner);
   out["kind"] = artwork.kind;
-  if (artwork.artwork_id.has_value()) {
-    out["artwork_id"] = *artwork.artwork_id;
-  } else {
-    out["artwork_id"] = Json::Value(Json::nullValue);
-  }
   out["cache_tag"] = artwork.cache_tag;
   return out;
 }
@@ -450,6 +445,18 @@ int int_param(const http_server::RequestPtr &req, const char *name, int fallback
   return fallback;
 }
 
+// 封面尺寸：缺失返回 nullopt；出现但不可解析或非正数时返回 0，
+// 由 stream_http 的归一化把整个尺寸作废。
+std::optional<int> size_param(const http_server::RequestPtr &req,
+                              const char *name) {
+  const std::optional<std::string> value = text_param(req, name);
+  if (!value.has_value()) {
+    return std::nullopt;
+  }
+  const int parsed = std::atoi(value->c_str());
+  return parsed > 0 ? parsed : 0;
+}
+
 bool bool_param(const http_server::RequestPtr &req, const char *name) {
   const std::optional<std::string> value = text_param(req, name);
   if (value.has_value()) {
@@ -743,6 +750,9 @@ void track_artwork(const http_server::RequestPtr &req, const std::string &ref,
   }
   media_library::ArtworkRef artwork;
   artwork.owner = *parsed;
+  // 尺寸是提示：w/h 只认这两个名字，缺失即按原图。
+  artwork.width = size_param(req, "w");
+  artwork.height = size_param(req, "h");
   stream_http::serve_artwork_async(
       req, artwork, req && req->isHead(), stream_http::Protocol::Native,
       std::move(callback));

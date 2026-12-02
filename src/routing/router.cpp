@@ -860,19 +860,19 @@ Result<AspectResult<ArtworkRef>> Router::resolve_artwork(const SourceRef &owner,
 }
 
 Result<AspectResult<ResolvedStream>>
-Router::resolve_artwork_source(const SourceRef &owner, StreamIntent intent,
+Router::resolve_artwork_source(const ArtworkRef &ref, StreamIntent intent,
                                const CallContext &ctx) {
   return run_aspect<ResolvedStream>(
-      owner, Aspect::Artwork, ctx,
-      [intent](Library &library, const SourceRef &candidate,
-               const CallContext &call_ctx) -> Result<ResolvedStream> {
+      ref.owner, Aspect::Artwork, ctx,
+      [intent, &ref](Library &library, const SourceRef &candidate,
+                     const CallContext &call_ctx) -> Result<ResolvedStream> {
         auto bytes = library.capability<ArtworkBytes>();
         if (!bytes.has_value()) {
           return Result<ResolvedStream>::failure(
               Error::make(ErrorCode::ProviderUnavailable,
                           "no artwork bytes"));
         }
-        ArtworkRef artwork;
+        ArtworkRef artwork = ref;
         artwork.owner = candidate;
         return bytes->get().artwork_location(artwork, intent, call_ctx);
       });

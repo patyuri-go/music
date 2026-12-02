@@ -741,7 +741,7 @@ TEST(RouterTest, ArtworkMetadataOnlyReturnsNoStream) {
   env.build();
 
   const auto result = env.router->resolve_artwork_source(
-      owner, StreamIntent::MetadataOnly, CallContext{});
+      ArtworkRef{owner}, StreamIntent::MetadataOnly, CallContext{});
   ASSERT_TRUE(result.ok()) << result.error().message;
   EXPECT_EQ(result.value().source.library_id, "local-main");
   EXPECT_FALSE(result.value().substituted);
@@ -774,7 +774,7 @@ TEST(RouterTest, ArtworkOpenReturnsPreparedStream) {
   env.build();
 
   const auto result = env.router->resolve_artwork_source(
-      owner, StreamIntent::OpenStream, CallContext{});
+      ArtworkRef{owner}, StreamIntent::OpenStream, CallContext{});
   ASSERT_TRUE(result.ok()) << result.error().message;
   EXPECT_FALSE(result.value().substituted);
   ASSERT_NE(result.value().value.stream, nullptr);
@@ -784,6 +784,45 @@ TEST(RouterTest, ArtworkOpenReturnsPreparedStream) {
   ASSERT_EQ(local->artwork_bytes().intents.size(), 1u);
   EXPECT_EQ(static_cast<int>(local->artwork_bytes().intents[0]),
             static_cast<int>(StreamIntent::OpenStream));
+}
+
+// 12b. 请求尺寸随候选一起透传：换源只换 owner，宽高保留。
+TEST(RouterTest, ArtworkSizeSurvivesCandidateSubstitution) {
+  Env env;
+  const auto local =
+      addLibrary(env.registry, "local-main", true, {CapabilityId::ArtworkRead});
+  const auto remote =
+      addLibrary(env.registry, "netease-main", true, {CapabilityId::ArtworkRead});
+  local->artwork_bytes().handler = [](const ArtworkRef &, StreamIntent) {
+    return artworkStreamFailWith(ErrorCode::NotFound);
+  };
+  std::vector<ArtworkRef> seen;
+  remote->artwork_bytes().handler = [&seen](const ArtworkRef &ref,
+                                            StreamIntent intent) {
+    seen.push_back(ref);
+    return artworkStreamFor(ref.owner, intent);
+  };
+  const SourceRef owner{"local-main", EntityType::Album, "2"};
+  const SourceRef remote_owner{"netease-main", EntityType::Album, "b-2"};
+  env.links->members = {owner, remote_owner};
+  env.links->order = {"local-main", "netease-main"};
+  env.build();
+
+  ArtworkRef request{owner};
+  request.kind = "front";
+  request.width = 300;
+  request.height = 200;
+  const auto result = env.router->resolve_artwork_source(
+      request, StreamIntent::OpenStream, CallContext{});
+  ASSERT_TRUE(result.ok()) << result.error().message;
+  EXPECT_TRUE(result.value().substituted);
+  ASSERT_EQ(seen.size(), 1u);
+  EXPECT_EQ(seen[0].owner, remote_owner);
+  EXPECT_EQ(seen[0].kind, "front");
+  ASSERT_TRUE(seen[0].width.has_value());
+  ASSERT_TRUE(seen[0].height.has_value());
+  EXPECT_EQ(*seen[0].width, 300);
+  EXPECT_EQ(*seen[0].height, 200);
 }
 
 // 13. 本地 artwork_location 返回 NotFound（典型：专辑有封面路径但没有
@@ -807,7 +846,7 @@ TEST(RouterTest, ArtworkStreamNotFoundFallsBackToNextCandidate) {
   env.build();
 
   const auto result = env.router->resolve_artwork_source(
-      owner, StreamIntent::OpenStream, CallContext{});
+      ArtworkRef{owner}, StreamIntent::OpenStream, CallContext{});
   ASSERT_TRUE(result.ok()) << result.error().message;
   EXPECT_EQ(result.value().source.library_id, "netease-main");
   EXPECT_TRUE(result.value().substituted);
@@ -844,7 +883,7 @@ TEST(RouterTest, ArtworkBytesUnavailableFallsBackToNextCandidate) {
   env.build();
 
   const auto result = env.router->resolve_artwork_source(
-      owner, StreamIntent::OpenStream, CallContext{});
+      ArtworkRef{owner}, StreamIntent::OpenStream, CallContext{});
   ASSERT_TRUE(result.ok()) << result.error().message;
   EXPECT_EQ(result.value().source.library_id, "netease-main");
   EXPECT_TRUE(result.value().substituted);
@@ -875,7 +914,7 @@ TEST(RouterTest, MissingArtworkCapabilityFallsBackAsProviderUnavailable) {
   env.build();
 
   const auto result = env.router->resolve_artwork_source(
-      owner, StreamIntent::OpenStream, CallContext{});
+      ArtworkRef{owner}, StreamIntent::OpenStream, CallContext{});
   ASSERT_TRUE(result.ok()) << result.error().message;
   EXPECT_EQ(result.value().source.library_id, "netease-main");
   ASSERT_EQ(result.value().attempts.size(), 2u);

@@ -366,7 +366,7 @@ Track NeteaseLibrary::track_from_song(
   if (song.album.id > 0 && !picture.empty()) {
     auto owner = api_enhanced::make_ref(EntityType::Album, song.album.id);
     if (owner.ok()) {
-      track.artwork = ArtworkRef{owner.value(), "primary", std::nullopt};
+      track.artwork = ArtworkRef{owner.value(), "primary"};
     }
   }
 
@@ -409,7 +409,7 @@ Album NeteaseLibrary::album_from_brief(
     album.artists.push_back(AlbumArtistLink{artist_ref.value(), artist.name});
   }
   if (brief.id > 0 && !brief.pic_url.empty()) {
-    album.artwork = ArtworkRef{album.ref, "primary", std::nullopt};
+    album.artwork = ArtworkRef{album.ref, "primary"};
   }
   return album;
 }
@@ -425,7 +425,7 @@ Artist NeteaseLibrary::artist_from_brief(
   artist.name = brief.name;
   artist.sort_name = brief.name;
   if (!brief.pic_url.empty()) {
-    artist.artwork = ArtworkRef{artist.ref, "primary", std::nullopt};
+    artist.artwork = ArtworkRef{artist.ref, "primary"};
   }
   return artist;
 }
@@ -1083,8 +1083,25 @@ Result<ArtworkRef> NeteaseLibrary::get_artwork(const SourceRef &owner,
         Error::make(ErrorCode::NotFound, "netease artwork not found"));
   }
   return Result<ArtworkRef>::success(
-      ArtworkRef{target, "primary", std::nullopt});
+      ArtworkRef{target, "primary"});
 }
+
+namespace {
+
+// 网易云图片 CDN 用 param={w}y{h} 指定尺寸；URL 自带 query 时改用 &。
+std::string with_artwork_param(std::string url, const std::optional<int> &width,
+                               const std::optional<int> &height) {
+  if (!width.has_value() || !height.has_value()) {
+    return url;
+  }
+  url += url.find('?') == std::string::npos ? "?param=" : "&param=";
+  url += std::to_string(*width);
+  url.push_back('y');
+  url += std::to_string(*height);
+  return url;
+}
+
+} // namespace
 
 Result<ResolvedStream>
 NeteaseLibrary::artwork_location(const ArtworkRef &ref, StreamIntent intent,
@@ -1105,14 +1122,17 @@ NeteaseLibrary::artwork_location(const ArtworkRef &ref, StreamIntent intent,
 
   const std::int64_t timeout = open_timeout_for(ctx, 8000);
   // source 懒打开：命中时完全不请求网易云元数据；未命中才取 picture URL。
-  auto source_factory = [this, owner = ref.owner, ctx, mime, timeout]()
-      -> Result<std::unique_ptr<ByteStream>> {
+  auto source_factory = [this, owner = ref.owner, width = ref.width,
+                         height = ref.height, ctx, mime,
+                         timeout]() -> Result<std::unique_ptr<ByteStream>> {
     const std::optional<std::string> picture = picture_of(owner, ctx);
     if (!picture.has_value() || picture->empty()) {
       return Result<std::unique_ptr<ByteStream>>::failure(Error::make(
           ErrorCode::NotFound, "netease artwork not found"));
     }
-    return make_http_stream(*picture, mime, std::nullopt, true, timeout, 0);
+    // 尺寸只在上游 URL 上体现；本地不解码、不缩放。
+    return make_http_stream(with_artwork_param(*picture, width, height), mime,
+                            std::nullopt, true, timeout, 0);
   };
 
   std::unique_ptr<ByteStream> stream;

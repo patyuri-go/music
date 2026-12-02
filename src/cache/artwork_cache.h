@@ -9,8 +9,8 @@
 
 namespace media_library {
 
-// 由 ArtworkRef 生成缓存身份：owner 字符串 + 可选 artwork_id；
-// variant 取 ArtworkRef.kind（空时回落 primary）。
+// 由 ArtworkRef 生成缓存身份：owner 字符串；variant 取 ArtworkRef.kind
+// （空时回落 primary）；width/height 原样带上，作为尺寸变体参与缓存键。
 ImageCacheDescriptor image_cache_descriptor_for(const ArtworkRef &ref);
 
 // 本地源文件的稳定内容标签：mtime(ns) + size。

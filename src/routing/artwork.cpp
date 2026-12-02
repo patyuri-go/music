@@ -32,7 +32,7 @@ public:
     Result<Sourced<ResolvedStream>> routed =
         ref.owner.entity_type == EntityType::Playlist
             ? router_->resolve_stream_in(ref.owner, Aspect::Artwork, intent, ctx)
-            : router_->resolve_artwork_source(ref.owner, intent, ctx);
+            : router_->resolve_artwork_source(ref, intent, ctx);
     if (!routed.ok()) {
       return Result<OpenedArtwork>::failure(routed.error());
     }

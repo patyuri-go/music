@@ -13,6 +13,13 @@ std::string image_cache_key(const ImageCacheDescriptor &desc) {
   payload.append(desc.resource_id);
   payload.push_back('|');
   payload.append(desc.variant);
+  // 尺寸只在成对出现时参与 key：无尺寸请求的 payload 与旧版逐字节一致。
+  if (desc.width.has_value() && desc.height.has_value()) {
+    payload.push_back('|');
+    payload.append(std::to_string(*desc.width));
+    payload.push_back('|');
+    payload.append(std::to_string(*desc.height));
+  }
   return sha256_hex(payload);
 }
 
