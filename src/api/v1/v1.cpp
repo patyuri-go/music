@@ -66,7 +66,6 @@ Json::Value artwork_json(const ArtworkRef &artwork) {
   Json::Value out;
   out["owner"] = ref_json(artwork.owner);
   out["kind"] = artwork.kind;
-  out["cache_tag"] = artwork.cache_tag;
   return out;
 }
 
@@ -291,11 +290,11 @@ Json::Value stream_json(const StreamMetadata &metadata) {
                             ? Json::Value(metadata.bitrate_kbps)
                             : Json::Value(Json::nullValue);
   out["mime_type"] = metadata.mime_type;
-  out["content_length"] = metadata.content_length > 0
+  out["content_length"] = metadata.size_bytes > 0
                               ? Json::Value(static_cast<Json::Int64>(
-                                    metadata.content_length))
+                                    metadata.size_bytes))
                               : Json::Value(Json::nullValue);
-  out["range_supported"] = metadata.range_supported;
+  out["range_supported"] = metadata.seekable;
   out["restrictions"] = restrictions_json(metadata.restrictions);
   return out;
 }

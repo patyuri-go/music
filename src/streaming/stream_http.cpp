@@ -638,8 +638,8 @@ void serve_artwork_async(const RequestPtr &req,
           res->setContentTypeString(
               meta.mime_type.empty() ? std::string("application/octet-stream")
                                      : meta.mime_type);
-          if (meta.content_length >= 0) {
-            res->addHeader("Content-Length", std::to_string(meta.content_length));
+          if (meta.size_bytes >= 0) {
+            res->addHeader("Content-Length", std::to_string(meta.size_bytes));
             res->addHeader("Accept-Ranges", "bytes");
           } else {
             res->addHeader("Accept-Ranges", "none");

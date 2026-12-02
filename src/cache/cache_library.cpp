@@ -7,6 +7,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -20,6 +22,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 #include <vector>
 
 namespace media_library {
@@ -141,13 +144,17 @@ struct CacheDescriptorRow {
   std::string mime_type;
   std::string content_sha256;
   std::int64_t created_at = 0;
+  std::string etag;
+  bool invalid = false;
+  std::int64_t validated_at = 0;
 };
 
 std::optional<CacheDescriptorRow>
 lookupDescriptor(db::Session &database, const std::string &key,
                  const std::string &type) {
   const db::ResultSet result = database.query(
-      "SELECT key, type, mime_type, content_sha256, created_at "
+      "SELECT key, type, mime_type, content_sha256, created_at, etag, "
+      "invalid, validated_at "
       "FROM cache_descriptors WHERE key=? AND type=?",
       {key, type});
   if (result.rows.empty()) {
@@ -160,6 +167,9 @@ lookupDescriptor(db::Session &database, const std::string &key,
   entry.mime_type = textAt(row, 2);
   entry.content_sha256 = textAt(row, 3);
   entry.created_at = intAt(row, 4);
+  entry.etag = textAt(row, 5);
+  entry.invalid = intAt(row, 6) != 0;
+  entry.validated_at = intAt(row, 7);
   return entry;
 }
 
@@ -195,7 +205,10 @@ void ensureSchema(db::Session &database) {
                 "type TEXT NOT NULL,"
                 "mime_type TEXT NOT NULL DEFAULT '',"
                 "content_sha256 TEXT NOT NULL,"
-                "created_at INTEGER NOT NULL)");
+                "created_at INTEGER NOT NULL,"
+                "etag TEXT NOT NULL DEFAULT '',"
+                "invalid INTEGER NOT NULL DEFAULT 0,"
+                "validated_at INTEGER NOT NULL DEFAULT 0)");
   database.exec("CREATE INDEX IF NOT EXISTS idx_cache_files_hit "
                 "ON cache_files(last_hit_at)");
   database.exec("CREATE INDEX IF NOT EXISTS idx_cache_descriptors_file "
@@ -270,6 +283,11 @@ struct CacheEntryState {
   std::string mime_type;
   std::string content_sha256;
   std::int64_t bytes = 0;
+  // 上游/内容校验器；空表示未知。
+  std::string etag;
+  // invalid=1 表示上游已确认变化，等下一次 open 回源覆盖。
+  std::shared_ptr<std::atomic<bool>> invalidated =
+      std::make_shared<std::atomic<bool>>(false);
   // 文件级引用：句柄活着期间阻止 GC 清理该文件。
   std::shared_ptr<const std::string> file_ref;
 };
@@ -287,7 +305,13 @@ public:
                   std::unique_ptr<ByteStream> inner)
       : state_(std::move(state)), inner_(std::move(inner)) {}
 
-  StreamInfo info() const override { return inner_->info(); }
+  StreamInfo info() const override {
+    StreamInfo out = inner_->info();
+    if (!state_->etag.empty()) {
+      out.etag = state_->etag;
+    }
+    return out;
+  }
   Status prepare() override { return inner_->prepare(); }
   Result<std::vector<std::byte>> read(std::size_t max_bytes) override {
     return inner_->read(max_bytes);
@@ -326,6 +350,8 @@ public:
   std::string type() const override { return state_->type; }
   std::int64_t size() const override { return state_->bytes; }
   std::string mime_type() const override { return state_->mime_type; }
+  std::string etag() const override { return state_->etag; }
+  bool invalidated() const override { return state_->invalidated->load(); }
 
   Status write(const std::byte *, std::size_t) override {
     return Status::failure(
@@ -333,7 +359,7 @@ public:
   }
 
   // 已提交对象的 commit 是幂等 no-op。
-  Status commit(std::string) override { return Status::success(); }
+  Status commit(std::string, std::string) override { return Status::success(); }
 
   void abort() override {}
 
@@ -393,6 +419,8 @@ struct CacheLibrary::Core {
     candidate.cache_file = path.string();
     candidate.mime_type = row.mime_type;
     candidate.content_sha256 = row.content_sha256;
+    candidate.etag = row.etag;
+    candidate.invalidated = std::make_shared<std::atomic<bool>>(row.invalid);
     candidate.bytes = file.bytes;
     candidate.file_ref = file_refs.acquire(candidate.cache_file);
     const auto state = std::make_shared<const CacheEntryState>(std::move(candidate));
@@ -439,6 +467,138 @@ struct CacheLibrary::Core {
     return files;
   }
 
+  // ---- 缓存再验证 ------------------------------------------------------
+  static constexpr std::int64_t kValidationIntervalSeconds = 7 * 24 * 3600;
+  static constexpr std::size_t kValidationCapacity = 256;
+  static constexpr int kValidationWorkers = 2;
+
+  void enqueueValidation(const std::string &key,
+                         const CacheValidator &validator) {
+    if (!validator) {
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(jobs_mu);
+      if (jobs_stop.load() || inflight.count(key) != 0 ||
+          jobs.size() >= kValidationCapacity) {
+        return;
+      }
+      inflight.insert(key);
+      jobs.push_back(ValidationJob{key, validator});
+    }
+    jobs_cv.notify_one();
+  }
+
+  // 失效条目回源按 key single-flight：后到的请求直接拿旧字节。
+  bool beginRefresh(const std::string &key) {
+    std::lock_guard<std::mutex> lock(jobs_mu);
+    return refreshing.insert(key).second;
+  }
+
+  void endRefresh(const std::string &key) {
+    std::lock_guard<std::mutex> lock(jobs_mu);
+    refreshing.erase(key);
+  }
+
+  void applyValidation(const std::string &key,
+                       const CacheValidation &result) {
+    // 校验失败（拿不到上游校验值）既不标记失效，也不刷新时间：
+    // 条目保持 stale，等下一轮再试。
+    if (!result.ok) {
+      return;
+    }
+    bool changed = result.changed;
+    try {
+      db::Session &database = openDb(database_path);
+      std::lock_guard<std::mutex> lock(write_mu);
+      if (!changed && !result.etag.empty()) {
+        const db::ResultSet stored = database.query(
+            "SELECT etag FROM cache_descriptors WHERE key=?", {key});
+        // 旧条目的 etag 为空表示没有基线，无法证明内容变了。
+        if (!stored.rows.empty() && !textAt(stored.rows.front(), 0).empty() &&
+            textAt(stored.rows.front(), 0) != result.etag) {
+          changed = true;
+        }
+      }
+      database.execute(
+          changed ? "UPDATE cache_descriptors SET invalid=1, validated_at=? "
+                    "WHERE key=?"
+                  : "UPDATE cache_descriptors SET validated_at=? WHERE key=?",
+          {nowSeconds(), key});
+    } catch (const std::exception &ex) {
+      std::cerr << "[cache] validation update failed: " << ex.what() << '\n';
+      return;
+    }
+    if (changed) {
+      // 仍保留旧 etag 与旧字节，只标记失效，供回源失败时回落。
+      std::lock_guard<std::mutex> lock(registry_mu);
+      const auto it = by_key.find(key);
+      if (const std::shared_ptr<const CacheEntryState> live =
+              it != by_key.end() ? it->second.lock() : nullptr) {
+        live->invalidated->store(true);
+      }
+    }
+  }
+
+  void runValidationWorker() {
+    for (;;) {
+      ValidationJob job;
+      {
+        std::unique_lock<std::mutex> lock(jobs_mu);
+        jobs_cv.wait(lock,
+                     [this] { return jobs_stop.load() || !jobs.empty(); });
+        if (jobs_stop.load()) {
+          return;
+        }
+        job = std::move(jobs.front());
+        jobs.pop_front();
+      }
+      CacheValidation result;
+      try {
+        if (job.validator) {
+          result = job.validator();
+        }
+      } catch (const std::exception &ex) {
+        std::cerr << "[cache] validation failed: " << ex.what() << '\n';
+        result = CacheValidation{};
+      }
+      {
+        std::lock_guard<std::mutex> lock(jobs_mu);
+        inflight.erase(job.key);
+      }
+      // 解析不到 URL、HEAD 失败、超时：不刷新 validated_at，下次继续重试。
+      if (!result.ok) {
+        continue;
+      }
+      applyValidation(job.key, result);
+    }
+  }
+
+  void startValidationWorkers() {
+    jobs_stop.store(false);
+    for (int i = 0; i < kValidationWorkers; ++i) {
+      workers.emplace_back([this] { runValidationWorker(); });
+    }
+  }
+
+  // 不等待队列排空：丢弃未开始任务，只 join 在飞线程。
+  void stopValidationWorkers() {
+    {
+      std::lock_guard<std::mutex> lock(jobs_mu);
+      jobs_stop.store(true);
+      jobs.clear();
+      inflight.clear();
+      refreshing.clear();
+    }
+    jobs_cv.notify_all();
+    for (auto &worker : workers) {
+      if (worker.joinable()) {
+        worker.join();
+      }
+    }
+    workers.clear();
+  }
+
   CacheLibraryOptions options;
   fs::path database_path;
   std::atomic<bool> ready{false};
@@ -455,6 +615,18 @@ struct CacheLibrary::Core {
       by_key;
   FileRefTable file_refs;
   std::unordered_set<std::string> pending_files;
+
+  struct ValidationJob {
+    std::string key;
+    CacheValidator validator;
+  };
+  std::mutex jobs_mu;
+  std::condition_variable jobs_cv;
+  std::deque<ValidationJob> jobs;
+  std::unordered_set<std::string> inflight;
+  std::unordered_set<std::string> refreshing;
+  std::atomic<bool> jobs_stop{false};
+  std::vector<std::thread> workers;
 };
 
 // 可写条目：临时文件 -> commit 时按内容 SHA-256 发布 -> descriptor 行指向文件行。
@@ -475,6 +647,8 @@ public:
   std::string type() const override { return type_; }
   std::int64_t size() const override { return bytes_; }
   std::string mime_type() const override { return mime_; }
+  std::string etag() const override { return etag_; }
+  bool invalidated() const override { return false; }
 
   Status write(const std::byte *data, std::size_t size) override {
     if (committed_) {
@@ -525,7 +699,7 @@ public:
     return Status::success();
   }
 
-  Status commit(std::string mime_type) override {
+  Status commit(std::string mime_type, std::string etag) override {
     if (committed_) {
       return Status::success();
     }
@@ -626,11 +800,13 @@ public:
           {content_sha_, stored_path, bytes_, now, now});
       database.execute(
           "INSERT INTO cache_descriptors(key, type, mime_type, "
-          "content_sha256, created_at) VALUES(?, ?, ?, ?, ?) "
+          "content_sha256, created_at, etag, invalid, validated_at) "
+          "VALUES(?, ?, ?, ?, ?, ?, 0, ?) "
           "ON CONFLICT(key) DO UPDATE SET "
           "type=excluded.type, mime_type=excluded.mime_type, "
-          "content_sha256=excluded.content_sha256",
-          {key_, type_, mime_type, content_sha_, now});
+          "content_sha256=excluded.content_sha256, etag=excluded.etag, "
+          "invalid=0, validated_at=excluded.validated_at",
+          {key_, type_, mime_type, content_sha_, now, etag, now});
       txn.commit();
     } catch (const std::exception &ex) {
       // 文件已发布不回收：留作孤儿由 GC 兜底，重试仍可复用。
@@ -646,10 +822,12 @@ public:
     state.mime_type = mime_type;
     state.content_sha256 = content_sha_;
     state.bytes = bytes_;
+    state.etag = etag;
     state.file_ref = core_->file_refs.acquire(stored_path);
     auto candidate = std::make_shared<const CacheEntryState>(std::move(state));
     state_ = core_->publishState(candidate);
     mime_ = std::move(mime_type);
+    etag_ = std::move(etag);
     committed_ = true;
     return Status::success();
   }
@@ -742,6 +920,7 @@ private:
   std::string key_;
   std::string type_;
   std::string mime_;
+  std::string etag_;
   std::ofstream output_;
   Sha256 hasher_;
   std::string content_sha_;
@@ -761,14 +940,16 @@ namespace {
 class CacheWriteStream final : public ByteStream {
 public:
   CacheWriteStream(std::shared_ptr<CacheObject> cache,
-                   SourceFactory source_factory, std::string mime_type)
+                   SourceFactory source_factory, std::string mime_type,
+                   std::function<void()> release = {})
       : cache_(std::move(cache)), source_factory_(std::move(source_factory)),
-        mime_(std::move(mime_type)) {}
+        mime_(std::move(mime_type)), release_(std::move(release)) {}
 
   ~CacheWriteStream() override {
     if (cache_ && !cache_done_) {
       cache_->abort();
     }
+    releaseGate();
   }
 
   StreamInfo info() const override {
@@ -777,7 +958,7 @@ public:
       StreamInfo info;
       info.mime_type = mime_;
       info.size_bytes = -1;
-      info.seekable = true;
+      info.seekable = false;
       return info;
     }
     return source_->info();
@@ -918,7 +1099,9 @@ private:
       return;
     }
     cache_done_ = true;
-    const Status status = cache_->commit(mime_);
+    const std::string etag =
+        source_ ? source_->info().etag.value_or(std::string{}) : std::string{};
+    const Status status = cache_->commit(mime_, etag);
     if (!status.ok()) {
       // EOF/长度命中时 commit 失败只记日志；客户端已经收到全部字节。
       std::cerr << "[cache] tee commit failed: " << status.error().message
@@ -926,6 +1109,7 @@ private:
       cache_->abort();
       cache_.reset();
     }
+    releaseGate();
   }
 
   void abortCache() {
@@ -934,6 +1118,15 @@ private:
     }
     cache_.reset();
     cache_done_ = true;
+    releaseGate();
+  }
+
+  void releaseGate() {
+    if (release_) {
+      std::function<void()> release = std::move(release_);
+      release_ = nullptr;
+      release();
+    }
   }
 
   std::shared_ptr<CacheObject> cache_;
@@ -945,6 +1138,7 @@ private:
   mutable bool source_failed_ = false;
   std::int64_t content_length_ = -1;
   std::int64_t bytes_written_ = 0;
+  std::function<void()> release_;
   bool started_ = false;
   bool bypassed_ = false;
   bool cache_done_ = false;
@@ -1024,6 +1218,7 @@ bool CacheLibrary::init(std::string &error) {
   }
 
   core_->ready.store(true);
+  core_->startValidationWorkers();
   if (core_->options.gc_interval_seconds > 0) {
     const int interval = core_->options.gc_interval_seconds;
     core_->gc_stop.store(false);
@@ -1048,6 +1243,7 @@ void CacheLibrary::shutdown() {
   if (core_->gc_thread.joinable()) {
     core_->gc_thread.join();
   }
+  core_->stopValidationWorkers();
   core_->ready.store(false);
 }
 
@@ -1060,7 +1256,8 @@ const std::filesystem::path &CacheLibrary::database_path() const noexcept {
 }
 
 Result<std::shared_ptr<const CacheObject>>
-CacheLibrary::match(const ImageCacheDescriptor &desc) {
+CacheLibrary::match(const ImageCacheDescriptor &desc,
+                    CacheValidator validator) {
   if (!core_->ready.load()) {
     return Result<std::shared_ptr<const CacheObject>>::failure(
         cacheError(ErrorCode::Internal, "cache library is not initialized"));
@@ -1120,6 +1317,11 @@ CacheLibrary::match(const ImageCacheDescriptor &desc) {
     }
 
     const auto state = core_->acquireState(*descriptor, *file, path);
+    if (validator && !descriptor->invalid && !state->invalidated->load() &&
+        now - descriptor->validated_at >
+            Core::kValidationIntervalSeconds) {
+      core_->enqueueValidation(key, validator);
+    }
     std::shared_ptr<const CacheObject> object =
         std::make_shared<const StoredCacheObject>(state);
     return Result<std::shared_ptr<const CacheObject>>::success(
@@ -1186,7 +1388,8 @@ CacheLibrary::create(const ImageCacheDescriptor &desc, Overwrite overwrite) {
 
 Result<std::unique_ptr<ByteStream>>
 CacheLibrary::open(const ImageCacheDescriptor &desc,
-                   SourceFactory source_factory, std::string mime_type) {
+                   SourceFactory source_factory, std::string mime_type,
+                   CacheValidator validator) {
   if (!core_->ready.load()) {
     return Result<std::unique_ptr<ByteStream>>::failure(
         cacheError(ErrorCode::Internal, "cache library is not initialized"));
@@ -1208,11 +1411,53 @@ CacheLibrary::open(const ImageCacheDescriptor &desc,
 
   // 命中直接读缓存；命中句柄在返回后由读流持有，写者不会在这里创建写对象。
   {
-    auto matched = match(desc);
+    auto matched = match(desc, validator);
     if (matched.ok()) {
-      std::shared_ptr<const CacheObject> object =
-          std::move(matched).value();
-      return object->open_read();
+      std::shared_ptr<const CacheObject> object = std::move(matched).value();
+      if (!object->invalidated()) {
+        return object->open_read();
+      }
+      // 失效条目：single-flight 回源覆盖；失败回落旧缓存字节。
+      const std::string key = object->key();
+      if (!source_factory || !core_->beginRefresh(key)) {
+        return object->open_read();
+      }
+      Result<std::unique_ptr<ByteStream>> opened =
+          Result<std::unique_ptr<ByteStream>>::failure(
+              cacheError(ErrorCode::Internal, "no source factory"));
+      try {
+        opened = source_factory();
+      } catch (const std::exception &ex) {
+        opened = Result<std::unique_ptr<ByteStream>>::failure(cacheError(
+            ErrorCode::Internal,
+            std::string("source factory failed: ") + ex.what()));
+      }
+      if (!opened.ok() || !opened.value()) {
+        core_->endRefresh(key);
+        return object->open_read();
+      }
+      auto writer = create_writer(desc, Overwrite::Yes);
+      if (!writer.ok()) {
+        core_->endRefresh(key);
+        return object->open_read();
+      }
+      // 放开旧句柄，否则 commit 会因 live reader 冲突而放弃覆盖。
+      object.reset();
+      auto pending = std::make_shared<std::unique_ptr<ByteStream>>(
+          std::move(opened).value());
+      SourceFactory once = [pending]() -> Result<std::unique_ptr<ByteStream>> {
+        if (!*pending) {
+          return Result<std::unique_ptr<ByteStream>>::failure(cacheError(
+              ErrorCode::Internal, "source stream already consumed"));
+        }
+        return Result<std::unique_ptr<ByteStream>>::success(
+            std::move(*pending));
+      };
+      auto release = [core = core_, key] { core->endRefresh(key); };
+      std::unique_ptr<ByteStream> stream(
+          new CacheWriteStream(std::move(writer).value(), std::move(once),
+                               std::move(mime_type), std::move(release)));
+      return Result<std::unique_ptr<ByteStream>>::success(std::move(stream));
     }
   }
 

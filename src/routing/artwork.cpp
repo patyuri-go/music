@@ -44,7 +44,7 @@ public:
     }
 
     OpenedArtwork out;
-    out.info.etag = sourced.value.metadata.cache_tag;
+    out.info.etag = sourced.value.metadata.etag.value_or(std::string{});
     out.info.library_id = std::move(sourced.origin.library_id);
     out.resolved = std::move(sourced.value);
     return Result<OpenedArtwork>::success(std::move(out));

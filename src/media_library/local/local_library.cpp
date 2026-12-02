@@ -315,9 +315,8 @@ Track LocalLibrary::build_track(const repo::Track &row) {
     }
     const std::string tag = cover_tag(album->cover_path, album->entity_id);
     if (!tag.empty()) {
-      track.artwork = ArtworkRef{
-          ref_for(EntityType::Album, album->id), "primary",
-          std::to_string(std::hash<std::string>{}(tag))};
+      track.artwork =
+          ArtworkRef{ref_for(EntityType::Album, album->id), "primary"};
     }
   }
 
@@ -346,9 +345,7 @@ Album LocalLibrary::build_album(const repo::Album &row) {
 
   const std::string tag = cover_tag(row.cover_path, row.entity_id);
   if (!tag.empty()) {
-    album.artwork =
-        ArtworkRef{album.ref, "primary",
-                   std::to_string(std::hash<std::string>{}(tag))};
+    album.artwork = ArtworkRef{album.ref, "primary"};
   }
   return album;
 }
@@ -361,9 +358,7 @@ Artist LocalLibrary::build_artist(const repo::Artist &row) {
   const CoverSource cover = cover_source_of(artist.ref);
   const std::string tag = cover_tag(cover.path, cover.entity_id);
   if (!tag.empty()) {
-    artist.artwork =
-        ArtworkRef{artist.ref, "primary",
-                   std::to_string(std::hash<std::string>{}(tag))};
+    artist.artwork = ArtworkRef{artist.ref, "primary"};
   }
   return artist;
 }
@@ -486,9 +481,8 @@ LocalLibrary::build_tracks(const std::vector<repo::Track> &rows) {
       }
       const std::string tag = cover_tag(album.cover_path, album.entity_id);
       if (!tag.empty()) {
-        track.artwork = ArtworkRef{
-            ref_for(EntityType::Album, album.id), "primary",
-            std::to_string(std::hash<std::string>{}(tag))};
+        track.artwork =
+            ArtworkRef{ref_for(EntityType::Album, album.id), "primary"};
       }
     }
 
@@ -537,9 +531,7 @@ LocalLibrary::build_albums(const std::vector<repo::Album> &rows) {
     }
     const std::string tag = cover_tag(row.cover_path, row.entity_id);
     if (!tag.empty()) {
-      album.artwork =
-          ArtworkRef{album.ref, "primary",
-                     std::to_string(std::hash<std::string>{}(tag))};
+      album.artwork = ArtworkRef{album.ref, "primary"};
     }
     out.push_back(std::move(album));
   }
@@ -584,9 +576,7 @@ LocalLibrary::build_artists(const std::vector<repo::Artist> &rows) {
     artist.sort_name = row.sort_name;
     const auto cover_it = covers.find(row.id);
     if (cover_it != covers.end()) {
-      artist.artwork = ArtworkRef{
-          artist.ref, "primary",
-          std::to_string(std::hash<std::string>{}(cover_it->second))};
+      artist.artwork = ArtworkRef{artist.ref, "primary"};
     }
     out.push_back(std::move(artist));
   }
@@ -850,8 +840,8 @@ LocalLibrary::resolve_playback(const TrackRef &ref, StreamIntent intent,
   StreamMetadata metadata;
   metadata.owner = ref;
   metadata.mime_type = mime_for(row->format);
-  metadata.content_length = row->size_bytes > 0 ? row->size_bytes : -1;
-  metadata.range_supported = true;
+  metadata.size_bytes = row->size_bytes > 0 ? row->size_bytes : -1;
+  metadata.seekable = true;
 
   if (intent == StreamIntent::MetadataOnly) {
     return R::success(ResolvedStream{std::move(metadata), nullptr});
@@ -862,10 +852,10 @@ LocalLibrary::resolve_playback(const TrackRef &ref, StreamIntent intent,
       open_timeout_for(ctx, storage_client::timeout_ms());
   auto probe = make_http_stream(
       locator, metadata.mime_type,
-      metadata.content_length > 0
-          ? std::optional<std::int64_t>(metadata.content_length)
+      metadata.size_bytes > 0
+          ? std::optional<std::int64_t>(metadata.size_bytes)
           : std::nullopt,
-      metadata.range_supported, timeout, 5);
+      metadata.seekable, timeout, 5);
   if (!probe.ok()) {
     return R::failure(probe.error());
   }
@@ -875,7 +865,7 @@ LocalLibrary::resolve_playback(const TrackRef &ref, StreamIntent intent,
   }
   const StreamInfo info = probe.value()->info();
   if (info.size_bytes > 0) {
-    metadata.content_length = info.size_bytes;
+    metadata.size_bytes = info.size_bytes;
   }
   if (!info.mime_type.empty()) {
     metadata.mime_type = info.mime_type;
@@ -989,13 +979,9 @@ Result<ArtworkRef> LocalLibrary::get_artwork(const SourceRef &owner,
     return Result<ArtworkRef>::failure(
         Error::make(ErrorCode::NotFound, "artwork not found"));
   }
-  // cache_tag 描述「哪张图」，与解析到哪个存储节点无关；有虚拟路径时
-  // 沿用路径哈希，保证已缓存的缩放结果不因回填 entity_id 而失效。
-  const std::string &tag = cover.path.empty() ? cover.entity_id : cover.path;
   ArtworkRef artwork;
   artwork.owner = owner;
   artwork.kind = "primary";
-  artwork.cache_tag = std::to_string(std::hash<std::string>{}(tag));
   return Result<ArtworkRef>::success(std::move(artwork));
 }
 
@@ -1018,8 +1004,9 @@ LocalLibrary::artwork_location(const ArtworkRef &ref, StreamIntent intent,
                           !ec;
 
   std::string mime = "image/jpeg";
-  std::int64_t content_length = -1;
-  std::string cache_tag;
+  std::int64_t size_bytes = -1;
+  // 只信实体文件的内容标签；拿不到就不发 etag。
+  std::optional<std::string> etag;
   if (local_file) {
     const std::string detected =
         http_util::mimeType(std::filesystem::path(resolved_path));
@@ -1028,32 +1015,17 @@ LocalLibrary::artwork_location(const ArtworkRef &ref, StreamIntent intent,
     }
     const std::uintmax_t size = std::filesystem::file_size(resolved_path, ec);
     if (!ec) {
-      content_length = static_cast<std::int64_t>(size);
+      size_bytes = static_cast<std::int64_t>(size);
     }
-    if (const auto tag = local_file_cache_tag(resolved_path)) {
-      cache_tag = *tag;
-    }
-  } else if (!cover.entity_id.empty()) {
-    // 存储服务按实体 id 提供内容；实体 id 是比虚拟路径更稳定的身份。
-    cache_tag = std::to_string(std::hash<std::string>{}(cover.entity_id));
-  }
-  if (cache_tag.empty()) {
-    cache_tag = ref.cache_tag;
-  }
-  if (cache_tag.empty()) {
-    const std::string identity = local_file
-                                     ? resolved_path
-                                     : (cover.entity_id.empty() ? cover.path
-                                                                : cover.entity_id);
-    cache_tag = std::to_string(std::hash<std::string>{}(identity));
+    etag = local_file_cache_tag(resolved_path);
   }
 
   StreamMetadata metadata;
   metadata.owner = ref.owner;
   metadata.mime_type = mime;
-  metadata.content_length = content_length;
-  metadata.range_supported = true;
-  metadata.cache_tag = cache_tag;
+  metadata.size_bytes = size_bytes;
+  metadata.seekable = true;
+  metadata.etag = std::move(etag);
 
   // MetadataOnly 不打开缓存，也不建立上游连接。
   if (intent == StreamIntent::MetadataOnly) {
@@ -1123,9 +1095,14 @@ LocalLibrary::artwork_location(const ArtworkRef &ref, StreamIntent intent,
     metadata.mime_type = info.mime_type;
   }
   if (info.size_bytes >= 0) {
-    metadata.content_length = info.size_bytes;
+    metadata.size_bytes = info.size_bytes;
   }
-  metadata.range_supported = info.seekable;
+  metadata.seekable = info.seekable;
+  // 没有本地实体文件时，版本号只能来自存储服务的响应头（ETag/Content-MD5/
+  // Last-Modified）；命中缓存时由缓存条目回放当初提交的同一个值。
+  if (!metadata.etag.has_value() && info.etag.has_value()) {
+    metadata.etag = info.etag;
+  }
   return R::success(
       ResolvedStream{std::move(metadata), std::move(stream)});
 }
@@ -1181,7 +1158,7 @@ CatalogSnapshot LocalLibrary::snapshot() {
   std::unordered_map<int, long long> album_duration;
   std::unordered_map<int, int> album_count;
   std::unordered_map<int, std::size_t> album_index_by_internal;
-  std::unordered_map<int, std::string> album_cover_tag;
+  std::unordered_set<int> album_cover_tag;
   {
     const auto result = db().query(
         "SELECT album_id, COUNT(*), COALESCE(SUM(duration_ms), 0) FROM track "
@@ -1230,10 +1207,9 @@ CatalogSnapshot LocalLibrary::snapshot() {
             ref_for(EntityType::AlbumArtist, artist_id), name->second});
       }
       if (!row.cover_path.empty()) {
-        album.artwork = ArtworkRef{
-            ref_for(EntityType::Album, row.id), "primary",
-            std::to_string(std::hash<std::string>{}(row.cover_path))};
-        album_cover_tag[row.id] = album.artwork->cache_tag;
+        album.artwork = ArtworkRef{ref_for(EntityType::Album, row.id),
+                                   "primary"};
+        album_cover_tag.insert(row.id);
       }
       out.album_track_count[row.id] = album_count[row.id];
       out.album_duration_ms[row.id] = album_duration[row.id];
@@ -1353,10 +1329,9 @@ CatalogSnapshot LocalLibrary::snapshot() {
                 ref_for(EntityType::AlbumArtist, artist_id), name->second});
           }
         }
-        if (const auto cover = album_cover_tag.find(row.album_id);
-            cover != album_cover_tag.end()) {
+        if (album_cover_tag.count(row.album_id) != 0) {
           track.artwork = ArtworkRef{ref_for(EntityType::Album, row.album_id),
-                                     "primary", cover->second};
+                                     "primary"};
         }
       }
 

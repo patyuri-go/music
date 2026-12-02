@@ -51,7 +51,7 @@ private:
 
 TEST(ArtworkCacheTest, DescriptorUsesOwnerAndVariant) {
   const SourceRef owner{"local-main", EntityType::Album, "42"};
-  const ArtworkRef ref{owner, "front", "tag"};
+  const ArtworkRef ref{owner, "front"};
   const auto desc = media_library::image_cache_descriptor_for(ref);
 
   EXPECT_EQ(desc.resource_id, "local-main:album:42");
@@ -62,7 +62,7 @@ TEST(ArtworkCacheTest, DescriptorUsesOwnerAndVariant) {
 
 TEST(ArtworkCacheTest, DescriptorOmitsEmptyKindAndDefaultsVariant) {
   const SourceRef owner{"local-main", EntityType::Track, "7"};
-  const ArtworkRef ref{owner, "", ""};
+  const ArtworkRef ref{owner, ""};
   const auto desc = media_library::image_cache_descriptor_for(ref);
 
   EXPECT_EQ(desc.resource_id, "local-main:track:7");

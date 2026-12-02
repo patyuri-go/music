@@ -22,7 +22,10 @@ namespace media_library {
 struct StreamInfo {
   std::string mime_type;
   std::int64_t size_bytes = -1; // -1 表示长度未知（不支持 Range）
-  bool seekable = true;
+  bool seekable = false;        // false 表示未知或不支持 Range
+  // 版本校验器：上游 Content-MD5 优先，缺失时回退 Last-Modified；
+  // 本地产物用 mtime(ns)+size。空表示未知，不表示未变化。
+  std::optional<std::string> etag;
 };
 
 class ByteStream {

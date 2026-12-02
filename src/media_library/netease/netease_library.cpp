@@ -2,6 +2,7 @@
 
 #include "api/api-enhanced/ids.h"
 #include "cache/artwork_cache.h"
+#include "http_client.h"
 #include "streaming/byte_stream.h"
 #include "media_library/netease/lyric_parser.h"
 
@@ -957,9 +958,9 @@ NeteaseLibrary::resolve_playback(const TrackRef &ref, StreamIntent intent,
   }
   metadata.mime_type = mime_of(url.value().type);
   if (url.value().size > 0) {
-    metadata.content_length = url.value().size;
+    metadata.size_bytes = url.value().size;
   }
-  metadata.range_supported = true;
+  metadata.seekable = true;
   if (url.value().free_trial) {
     metadata.restrictions.push_back(
         Restriction{RestrictionCode::VipRequired, "仅可试听"});
@@ -971,8 +972,8 @@ NeteaseLibrary::resolve_playback(const TrackRef &ref, StreamIntent intent,
 
   auto probe = make_http_stream(
       url.value().url, metadata.mime_type,
-      metadata.content_length > 0
-          ? std::optional<std::int64_t>(metadata.content_length)
+      metadata.size_bytes > 0
+          ? std::optional<std::int64_t>(metadata.size_bytes)
           : std::nullopt,
       true, open_timeout_for(ctx, 8000), 0);
   if (!probe.ok()) {
@@ -984,7 +985,7 @@ NeteaseLibrary::resolve_playback(const TrackRef &ref, StreamIntent intent,
   }
   const StreamInfo info = probe.value()->info();
   if (info.size_bytes > 0) {
-    metadata.content_length = info.size_bytes;
+    metadata.size_bytes = info.size_bytes;
   }
   if (!info.mime_type.empty()) {
     metadata.mime_type = info.mime_type;
@@ -1101,6 +1102,34 @@ std::string with_artwork_param(std::string url, const std::optional<int> &width,
   return url;
 }
 
+// 再验证只发 HEAD：上游图片直链不返回 ETag，但会给 Content-MD5（带 param
+// 的变体）或 Last-Modified。拿不到任何校验器就返回空，视为「无法判断」。
+std::optional<std::string> upstream_etag(const std::string &url) {
+  http_client::Url parsed;
+  if (!http_client::parseUrl(url, parsed)) {
+    return std::nullopt;
+  }
+  http_client::Client client(parsed);
+  const http_client::Response response =
+      client.request("HEAD", parsed.path, {}, std::string{});
+  if (response.status < 200 || response.status >= 300) {
+    return std::nullopt;
+  }
+  const std::string etag = response.header("etag");
+  if (!etag.empty()) {
+    return "etag:" + etag;
+  }
+  const std::string md5 = response.header("content-md5");
+  if (!md5.empty()) {
+    return "md5:" + md5;
+  }
+  const std::string modified = response.header("last-modified");
+  if (!modified.empty()) {
+    return "lm:" + modified;
+  }
+  return std::nullopt;
+}
+
 } // namespace
 
 Result<ResolvedStream>
@@ -1112,15 +1141,41 @@ NeteaseLibrary::artwork_location(const ArtworkRef &ref, StreamIntent intent,
   StreamMetadata metadata;
   metadata.owner = ref.owner;
   metadata.mime_type = mime;
-  metadata.content_length = -1; // 远端封面长度未知，OpenStream 探测后再补
-  metadata.range_supported = true;
-  metadata.cache_tag = ref.cache_tag;
-
-  if (intent == StreamIntent::MetadataOnly) {
-    return R::success(ResolvedStream{std::move(metadata), nullptr});
-  }
+  metadata.size_bytes = -1; // 远端封面长度未知，OpenStream 探测后再补
+  metadata.seekable = true;
 
   const std::int64_t timeout = open_timeout_for(ctx, 8000);
+  std::shared_ptr<CacheLibrary> cache = cache_library_;
+  const ImageCacheDescriptor descriptor = image_cache_descriptor_for(ref);
+  // 后台再验证：重新取当前封面 URL 再 HEAD，把上游校验值交给缓存库比较。
+  // 无参闭包，失败时 ok=false，缓存库据此不刷新 validated_at。
+  CacheValidator validator = [this, owner = ref.owner, width = ref.width,
+                               height = ref.height, ctx]() {
+    CacheValidation result;
+    const std::optional<std::string> picture = picture_of(owner, ctx);
+    if (!picture.has_value() || picture->empty()) {
+      return result;
+    }
+    const std::optional<std::string> etag =
+        upstream_etag(with_artwork_param(*picture, width, height));
+    if (!etag.has_value()) {
+      return result;
+    }
+    result.ok = true;
+    result.etag = *etag;
+    return result;
+  };
+
+  if (intent == StreamIntent::MetadataOnly) {
+    // 只问版本：命中缓存时把缓存的 etag 带上，并让缓存库按节流再验证。
+    if (cache != nullptr && cache->enabled()) {
+      auto matched = cache->match(descriptor, validator);
+      if (matched.ok() && !matched.value()->etag().empty()) {
+        metadata.etag = matched.value()->etag();
+      }
+    }
+    return R::success(ResolvedStream{std::move(metadata), nullptr});
+  }
   // source 懒打开：命中时完全不请求网易云元数据；未命中才取 picture URL。
   auto source_factory = [this, owner = ref.owner, width = ref.width,
                          height = ref.height, ctx, mime,
@@ -1136,10 +1191,8 @@ NeteaseLibrary::artwork_location(const ArtworkRef &ref, StreamIntent intent,
   };
 
   std::unique_ptr<ByteStream> stream;
-  std::shared_ptr<CacheLibrary> cache = cache_library_;
   if (cache != nullptr && cache->enabled()) {
-    const ImageCacheDescriptor descriptor = image_cache_descriptor_for(ref);
-    auto opened = cache->open(descriptor, source_factory, mime);
+    auto opened = cache->open(descriptor, source_factory, mime, validator);
     if (opened.ok()) {
       stream = std::move(opened).value();
     } else {
@@ -1168,12 +1221,13 @@ NeteaseLibrary::artwork_location(const ArtworkRef &ref, StreamIntent intent,
   }
   const StreamInfo info = stream->info();
   if (info.size_bytes >= 0) {
-    metadata.content_length = info.size_bytes;
+    metadata.size_bytes = info.size_bytes;
   }
   if (!info.mime_type.empty()) {
     metadata.mime_type = info.mime_type;
   }
-  metadata.range_supported = info.seekable;
+  metadata.seekable = info.seekable;
+  metadata.etag = info.etag;
   return R::success(
       ResolvedStream{std::move(metadata), std::move(stream)});
 }
@@ -1368,10 +1422,9 @@ NeteaseLibrary::get_playlist_artwork(const PlaylistRef &ref,
   StreamMetadata metadata;
   metadata.owner = ref;
   metadata.mime_type = mime;
-  metadata.content_length = -1; // 远端封面长度未知，OpenStream 探测后再补
-  metadata.range_supported = true;
-  // 歌单封面不进图片缓存：cache_tag 留空，也不碰 CacheLibrary。
-  metadata.cache_tag = std::string{};
+  metadata.size_bytes = -1; // 远端封面长度未知，OpenStream 探测后再补
+  metadata.seekable = true;
+  // 歌单封面不进图片缓存，也不发 etag。
 
   if (intent == StreamIntent::MetadataOnly) {
     return R::success(ResolvedStream{std::move(metadata), nullptr});
@@ -1414,12 +1467,12 @@ NeteaseLibrary::get_playlist_artwork(const PlaylistRef &ref,
   }
   const StreamInfo info = stream->info();
   if (info.size_bytes >= 0) {
-    metadata.content_length = info.size_bytes;
+    metadata.size_bytes = info.size_bytes;
   }
   if (!info.mime_type.empty()) {
     metadata.mime_type = info.mime_type;
   }
-  metadata.range_supported = info.seekable;
+  metadata.seekable = info.seekable;
   return R::success(ResolvedStream{std::move(metadata), std::move(stream)});
 }
 

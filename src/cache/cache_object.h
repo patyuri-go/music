@@ -26,9 +26,14 @@ public:
   virtual std::int64_t size() const = 0;
   virtual std::string mime_type() const = 0;
 
+  // 缓存内容对应的上游/内容校验器；空表示未知。
+  virtual std::string etag() const = 0;
+  // 条目是否已被判定失效：True 时该条目的字节可能已过期。
+  virtual bool invalidated() const = 0;
+
   // 项目使用 C++17，没有 std::span；tee 流直接从 vector<byte> 传指针+长度。
   virtual Status write(const std::byte *data, std::size_t size) = 0;
-  virtual Status commit(std::string mime_type) = 0; // 幂等
+  virtual Status commit(std::string mime_type, std::string etag) = 0; // 幂等
   virtual void abort() = 0;
 
   virtual Result<std::unique_ptr<ByteStream>> open_read() const = 0;

@@ -323,8 +323,8 @@ Result<ResolvedStream> streamFor(const TrackRef &ref, StreamIntent intent,
   ResolvedStream out;
   out.metadata.owner = ref;
   out.metadata.mime_type = "audio/wav";
-  out.metadata.content_length = 1234;
-  out.metadata.range_supported = true;
+  out.metadata.size_bytes = 1234;
+  out.metadata.seekable = true;
   if (intent == StreamIntent::OpenStream) {
     auto stream = std::make_unique<FakeByteStream>();
     EXPECT_TRUE(stream->prepare().ok());
@@ -640,7 +640,7 @@ TEST(RouterTest, StreamMetadataOnlyReturnsNoStream) {
   EXPECT_EQ(result.value().source.library_id, "local-main");
   EXPECT_EQ(result.value().value.metadata.owner.library_id, "local-main");
   EXPECT_EQ(result.value().value.metadata.mime_type, "audio/wav");
-  EXPECT_EQ(result.value().value.metadata.content_length, 1234);
+  EXPECT_EQ(result.value().value.metadata.size_bytes, 1234);
   EXPECT_EQ(result.value().value.stream, nullptr);
   ASSERT_EQ(local->resolver().intents.size(), 1u);
   EXPECT_EQ(static_cast<int>(local->resolver().intents[0]),
@@ -708,8 +708,8 @@ Result<ResolvedStream> artworkStreamFor(const SourceRef &owner,
   ResolvedStream out;
   out.metadata.owner = owner;
   out.metadata.mime_type = std::move(mime);
-  out.metadata.content_length = size;
-  out.metadata.range_supported = true;
+  out.metadata.size_bytes = size;
+  out.metadata.seekable = true;
   if (intent == StreamIntent::OpenStream) {
     auto stream = std::make_unique<FakeByteStream>();
     EXPECT_TRUE(stream->prepare().ok());
@@ -749,8 +749,8 @@ TEST(RouterTest, ArtworkMetadataOnlyReturnsNoStream) {
   const ResolvedStream &resolved = result.value().value;
   EXPECT_EQ(resolved.metadata.owner, owner);
   EXPECT_EQ(resolved.metadata.mime_type, "image/jpeg");
-  EXPECT_EQ(resolved.metadata.content_length, 1234);
-  EXPECT_TRUE(resolved.metadata.range_supported);
+  EXPECT_EQ(resolved.metadata.size_bytes, 1234);
+  EXPECT_TRUE(resolved.metadata.seekable);
   EXPECT_EQ(resolved.stream, nullptr);
   ASSERT_EQ(local->artwork_bytes().intents.size(), 1u);
   EXPECT_EQ(static_cast<int>(local->artwork_bytes().intents[0]),
@@ -780,7 +780,7 @@ TEST(RouterTest, ArtworkOpenReturnsPreparedStream) {
   ASSERT_NE(result.value().value.stream, nullptr);
   EXPECT_EQ(prepare_calls, 1);
   EXPECT_EQ(result.value().value.metadata.mime_type, "image/png");
-  EXPECT_EQ(result.value().value.metadata.content_length, 4321);
+  EXPECT_EQ(result.value().value.metadata.size_bytes, 4321);
   ASSERT_EQ(local->artwork_bytes().intents.size(), 1u);
   EXPECT_EQ(static_cast<int>(local->artwork_bytes().intents[0]),
             static_cast<int>(StreamIntent::OpenStream));
@@ -858,7 +858,7 @@ TEST(RouterTest, ArtworkStreamNotFoundFallsBackToNextCandidate) {
   const ResolvedStream &resolved = result.value().value;
   EXPECT_EQ(resolved.metadata.owner, remote_owner);
   EXPECT_EQ(resolved.metadata.mime_type, "image/jpeg");
-  EXPECT_EQ(resolved.metadata.content_length, 4321);
+  EXPECT_EQ(resolved.metadata.size_bytes, 4321);
   ASSERT_NE(resolved.stream, nullptr);
 }
 
@@ -952,7 +952,7 @@ TEST(RouterTest, ResolveStreamInDefaultsToOwnerLibrary) {
   EXPECT_EQ(result.value().attempts[0].library_id, "local-main");
   EXPECT_TRUE(result.value().attempts[0].ok);
   EXPECT_EQ(result.value().value.metadata.owner, owner);
-  EXPECT_EQ(result.value().value.metadata.content_length, 42);
+  EXPECT_EQ(result.value().value.metadata.size_bytes, 42);
 }
 
 // 18. 显式库优先：在指定库执行，owner 的实体字段原样传入；这不算换源。

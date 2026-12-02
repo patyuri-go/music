@@ -18,6 +18,19 @@ enum class Overwrite { No, Yes };
 using SourceFactory =
     std::function<Result<std::unique_ptr<ByteStream>>()>;
 
+// 缓存再验证的结果。ok=false 表示这次校验没完成（网络失败等），视同未变化，
+// 也不刷新 validated_at。changed 由缓存库结合已存 etag 判定，回调自己算的
+// 结果只作参考。
+struct CacheValidation {
+  bool ok = false;
+  bool changed = false;
+  std::string etag;
+};
+
+// 再验证回调：无参闭包，重新向上游确认一次。缓存库只在「命中且 stale」
+// 时在后台线程调用它，不会阻塞请求。
+using CacheValidator = std::function<CacheValidation()>;
+
 struct Stats {
   std::uint64_t entries = 0;
   std::uintmax_t bytes = 0;
@@ -64,8 +77,9 @@ public:
   const std::filesystem::path &database_path() const noexcept;
 
   // 命中返回只读对象；未命中返回 NotFound。库会顺带把 last_hit_at 推到当前。
+  // validator 非空且条目已过期（超过 7 天未校验）时，条目会被排入后台校验。
   virtual Result<std::shared_ptr<const CacheObject>>
-  match(const ImageCacheDescriptor &desc);
+  match(const ImageCacheDescriptor &desc, CacheValidator validator = {});
 
   // 仅创建临时写对象，commit 才落库。已有条目且 overwrite == No 时返回
   // Conflict。返回对象的 write/commit 由步骤 2 的 CacheWriteObject 实现。
@@ -73,10 +87,11 @@ public:
   create(const ImageCacheDescriptor &desc, Overwrite overwrite);
 
   // 命中 -> 直接读缓存；未命中 -> source_factory() 懒打开后返回 tee 写流。
+  // 命中但条目已失效时先尝试回源覆盖，回源失败才回落旧字节。
   // source_factory 在第一次需要 source 时调用。
   virtual Result<std::unique_ptr<ByteStream>>
   open(const ImageCacheDescriptor &desc, SourceFactory source_factory,
-       std::string mime_type);
+       std::string mime_type, CacheValidator validator = {});
 
   virtual void gc();
   virtual Stats stats() const;

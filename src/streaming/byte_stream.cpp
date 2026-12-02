@@ -338,6 +338,21 @@ private:
         info_.mime_type = it->second;
       }
     }
+    if (!info_.etag.has_value()) {
+      // 上游 ETag 优先；缺失时回退 Content-MD5，再回退 Last-Modified。
+      // 前缀用于区分来源，避免不同类型的校验值被拿来做相等比较。
+      const auto etag = stream.headers.find("etag");
+      const auto md5 = stream.headers.find("content-md5");
+      const auto modified = stream.headers.find("last-modified");
+      if (etag != stream.headers.end() && !etag->second.empty()) {
+        info_.etag = "etag:" + etag->second;
+      } else if (md5 != stream.headers.end() && !md5->second.empty()) {
+        info_.etag = "md5:" + md5->second;
+      } else if (modified != stream.headers.end() &&
+                 !modified->second.empty()) {
+        info_.etag = "lm:" + modified->second;
+      }
+    }
     handle_ = std::move(stream);
     {
       // 抓一份取消闭包，供 cancel() 从别的线程安全调用。

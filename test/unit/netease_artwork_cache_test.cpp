@@ -183,9 +183,9 @@ TEST(NeteaseArtworkCacheTest, PlaylistArtworkMetadataOnlyDoesNotHitUpstream) {
   EXPECT_EQ(resolved.value().stream, nullptr);
   EXPECT_EQ(resolved.value().metadata.owner, owner);
   EXPECT_EQ(resolved.value().metadata.mime_type, "image/jpeg");
-  EXPECT_EQ(resolved.value().metadata.content_length, -1);
-  EXPECT_TRUE(resolved.value().metadata.range_supported);
-  EXPECT_TRUE(resolved.value().metadata.cache_tag.empty());
+  EXPECT_EQ(resolved.value().metadata.size_bytes, -1);
+  EXPECT_TRUE(resolved.value().metadata.seekable);
+  EXPECT_FALSE(resolved.value().metadata.etag.has_value());
   EXPECT_EQ(transport->request_count("/playlist/detail"), 0);
   EXPECT_EQ(cache->stats().entries, 0u);
 }
@@ -332,7 +332,6 @@ TEST(NeteaseArtworkCacheTest, HitServesCachedBytesWithoutSource) {
   auto artwork = library->get_artwork(owner, media_library::CallContext{});
   ASSERT_TRUE(artwork.ok()) << artwork.error().message;
   const ArtworkRef ref = artwork.value();
-  EXPECT_TRUE(ref.cache_tag.empty());
 
   const auto descriptor = media_library::image_cache_descriptor_for(ref);
   const std::string payload = "cached-cover";
@@ -357,7 +356,7 @@ TEST(NeteaseArtworkCacheTest, HitServesCachedBytesWithoutSource) {
   ASSERT_NE(resolved.value().stream, nullptr);
   EXPECT_EQ(resolved.value().stream->local_path(), std::nullopt);
   EXPECT_EQ(resolved.value().metadata.mime_type, "image/jpeg");
-  EXPECT_TRUE(resolved.value().metadata.cache_tag.empty());
+  EXPECT_FALSE(resolved.value().metadata.etag.has_value());
 
   std::string content;
   ASSERT_TRUE(readAll(*resolved.value().stream, content));

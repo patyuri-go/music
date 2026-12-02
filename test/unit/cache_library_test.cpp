@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -323,7 +324,10 @@ void recreateSchema(const fs::path &database_path) {
                 "type TEXT NOT NULL,"
                 "mime_type TEXT NOT NULL DEFAULT '',"
                 "content_sha256 TEXT NOT NULL,"
-                "created_at INTEGER NOT NULL)");
+                "created_at INTEGER NOT NULL,"
+                "etag TEXT NOT NULL DEFAULT '',"
+                "invalid INTEGER NOT NULL DEFAULT 0,"
+                "validated_at INTEGER NOT NULL DEFAULT 0)");
   session->exec("CREATE INDEX IF NOT EXISTS idx_cache_files_hit "
                 "ON cache_files(last_hit_at)");
   session->exec("CREATE INDEX IF NOT EXISTS idx_cache_descriptors_file "
@@ -352,7 +356,7 @@ std::shared_ptr<CacheObject> commitViaWriter(CacheLibrary &library,
   if (!writeString(*object, data)) {
     return nullptr;
   }
-  if (!object->commit(mime_type).ok()) {
+  if (!object->commit(mime_type, "").ok()) {
     return nullptr;
   }
   return object;
@@ -466,9 +470,10 @@ TEST(CacheLibraryDbTest, InitCreatesSchema) {
 
   const auto descriptor_columns =
       session->query("PRAGMA table_info(cache_descriptors)");
-  ASSERT_EQ(descriptor_columns.rows.size(), 5u);
+  ASSERT_EQ(descriptor_columns.rows.size(), 8u);
   const std::vector<std::string> descriptor_expected = {
-      "key", "type", "mime_type", "content_sha256", "created_at",
+      "key",         "type",     "mime_type",    "content_sha256",
+      "created_at",  "etag",     "invalid",      "validated_at",
   };
   for (std::size_t i = 0; i < descriptor_expected.size(); ++i) {
     EXPECT_EQ(std::get<std::string>(descriptor_columns.rows[i].at(1).value),
@@ -567,7 +572,7 @@ TEST(CacheObjectTest, CommitPublishesVersionedFileAndCleansTemp) {
   EXPECT_EQ(object->size(), 5);
   EXPECT_EQ(countRegularFiles(dir.path() / "tmp"), 1u);
 
-  ASSERT_TRUE(object->commit("image/png").ok());
+  ASSERT_TRUE(object->commit("image/png", "").ok());
   EXPECT_EQ(object->size(), 5);
   EXPECT_EQ(object->mime_type(), "image/png");
   ASSERT_TRUE(object->path().has_value());
@@ -604,10 +609,10 @@ TEST(CacheObjectTest, CommitIsIdempotent) {
   ASSERT_TRUE(created.ok()) << created.error().message;
   std::shared_ptr<CacheObject> object = created.value();
   ASSERT_TRUE(writeString(*object, "abc"));
-  ASSERT_TRUE(object->commit("image/png").ok());
+  ASSERT_TRUE(object->commit("image/png", "").ok());
   const std::string path = *object->path();
 
-  ASSERT_TRUE(object->commit("image/webp").ok());
+  ASSERT_TRUE(object->commit("image/webp", "").ok());
   EXPECT_EQ(*object->path(), path);
   EXPECT_EQ(object->mime_type(), "image/png");
   EXPECT_EQ(rowCount(library.database_path()), 1);
@@ -700,7 +705,7 @@ TEST(CacheObjectTest, CommitConflictWithLiveReaderThenRetry) {
   ASSERT_TRUE(created.ok()) << created.error().message;
   std::shared_ptr<CacheObject> writer = created.value();
   ASSERT_TRUE(writeString(*writer, "new"));
-  const auto conflict = writer->commit("image/png");
+  const auto conflict = writer->commit("image/png", "");
   ASSERT_FALSE(conflict.ok());
   EXPECT_EQ(conflict.error().code, ErrorCode::Conflict);
   EXPECT_FALSE(writer->path().has_value());
@@ -723,7 +728,7 @@ TEST(CacheObjectTest, CommitConflictWithLiveReaderThenRetry) {
   old_stream = Result<std::unique_ptr<ByteStream>>::failure(
       media_library::Error::make(ErrorCode::NotFound, "released"));
 
-  ASSERT_TRUE(writer->commit("image/png").ok());
+  ASSERT_TRUE(writer->commit("image/png", "").ok());
   const auto after = loadEntry(library.database_path(), desc);
   ASSERT_TRUE(after.has_value());
   EXPECT_NE(after->cache_file, old_path);
@@ -752,7 +757,7 @@ TEST(CacheObjectTest, CommitRenameFailureIsRetryable) {
   std::shared_ptr<CacheObject> object = created.value();
   ASSERT_TRUE(writeString(*object, "abc"));
 
-  const auto failed = object->commit("image/png");
+  const auto failed = object->commit("image/png", "");
   ASSERT_FALSE(failed.ok());
   EXPECT_EQ(failed.error().code, ErrorCode::Internal);
   EXPECT_FALSE(object->path().has_value());
@@ -760,7 +765,7 @@ TEST(CacheObjectTest, CommitRenameFailureIsRetryable) {
   EXPECT_EQ(rowCount(library.database_path()), 0);
 
   fs::remove(blocker);
-  ASSERT_TRUE(object->commit("image/png").ok());
+  ASSERT_TRUE(object->commit("image/png", "").ok());
   ASSERT_TRUE(object->path().has_value());
   EXPECT_TRUE(fs::is_regular_file(*object->path()));
   EXPECT_EQ(countRegularFiles(dir.path() / "tmp"), 0u);
@@ -788,7 +793,7 @@ TEST(CacheObjectTest, CommitDbFailureIsRetryable) {
     session->exec("DROP TABLE cache_descriptors");
   }
 
-  const auto failed = object->commit("image/png");
+  const auto failed = object->commit("image/png", "");
   ASSERT_FALSE(failed.ok());
   EXPECT_FALSE(object->path().has_value());
   // 内容寻址先查 cache_files 再 rename；表被删后不会发布文件。
@@ -797,7 +802,7 @@ TEST(CacheObjectTest, CommitDbFailureIsRetryable) {
   EXPECT_EQ(countRegularFiles(dir.path() / "tmp"), 1u);
 
   recreateSchema(library.database_path());
-  ASSERT_TRUE(object->commit("image/png").ok());
+  ASSERT_TRUE(object->commit("image/png", "").ok());
   EXPECT_TRUE(fs::is_regular_file(*object->path()));
   EXPECT_EQ(rowCount(library.database_path()), 1);
   EXPECT_EQ(loadEntry(library.database_path(), desc)->bytes, 3);
@@ -1288,7 +1293,7 @@ TEST(CacheLibraryTest, CreateConflictsOnExistingEntryThenOverwrites) {
   ASSERT_TRUE(created.ok()) << created.error().message;
   std::shared_ptr<CacheObject> writer = created.value();
   ASSERT_TRUE(writeString(*writer, "new"));
-  ASSERT_TRUE(writer->commit("image/jpeg").ok());
+  ASSERT_TRUE(writer->commit("image/jpeg", "").ok());
 
   const auto entry = loadEntry(library.database_path(), desc);
   ASSERT_TRUE(entry.has_value());
@@ -1621,4 +1626,67 @@ TEST(CacheDedupTest, StatsCountsFilesNotDescriptors) {
   const media_library::Stats stats = library.stats();
   EXPECT_EQ(stats.entries, 1u);
   EXPECT_EQ(stats.bytes, 10u);
+}
+
+TEST(CacheLibraryRevalidationTest, ChangedEtagInvalidatesEntryAndServesOldBytes) {
+  const TempCacheDir dir;
+  CacheLibraryOptions options;
+  options.directory = dir.path();
+
+  CacheLibrary library(options);
+  std::string error;
+  ASSERT_TRUE(library.init(error)) << error;
+
+  const ImageCacheDescriptor desc{"owner:9", "primary"};
+  auto created = library.create(desc, Overwrite::No);
+  ASSERT_TRUE(created.ok()) << created.error().message;
+  std::shared_ptr<CacheObject> object = created.value();
+  ASSERT_TRUE(writeString(*object, "old"));
+  ASSERT_TRUE(object->commit("image/png", "etag:v1").ok());
+
+  // 让条目变成 stale：再验证只在超过 7 天时入队。
+  {
+    auto session = db::openSqliteSession(library.database_path().string());
+    session->exec("UPDATE cache_descriptors SET validated_at=0");
+  }
+
+  int calls = 0;
+  auto validator = [&calls] {
+    ++calls;
+    media_library::CacheValidation result;
+    result.ok = true;
+    result.etag = "etag:v2";
+    return result;
+  };
+
+  auto matched = library.match(desc, validator);
+  ASSERT_TRUE(matched.ok()) << matched.error().message;
+  EXPECT_EQ(matched.value()->etag(), "etag:v1");
+
+  // 后台线程比对上游 etag 后应把条目标记为失效。
+  bool invalid = false;
+  for (int attempt = 0; attempt < 100 && !invalid; ++attempt) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    auto session = db::openSqliteSession(library.database_path().string());
+    const auto rows = session->query(
+        "SELECT invalid FROM cache_descriptors WHERE key=?",
+        {media_library::image_cache_key(desc)});
+    invalid = !rows.rows.empty() &&
+              std::get<std::int64_t>(rows.rows.front().at(0).value) != 0;
+  }
+  EXPECT_TRUE(invalid);
+
+  // 失效条目回源失败时必须回落旧字节，而不是 5xx。
+  auto opened = library.open(
+      desc,
+      []() -> media_library::Result<std::unique_ptr<ByteStream>> {
+        return media_library::Result<std::unique_ptr<ByteStream>>::failure(
+            media_library::Error::make(media_library::ErrorCode::ProviderUnavailable,
+                                       "upstream down"));
+      },
+      "image/png");
+  ASSERT_TRUE(opened.ok()) << opened.error().message;
+  std::string content;
+  ASSERT_TRUE(readAll(*opened.value(), content));
+  EXPECT_EQ(content, "old");
 }

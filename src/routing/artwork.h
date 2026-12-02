@@ -17,7 +17,7 @@ namespace media_library {
 
 // 封面元信息。只描述，不含字节。
 struct ArtworkInfo {
-  std::string etag;        // 来自 ArtworkRef::cache_tag
+  std::string etag;        // 来自 StreamMetadata::etag；未知时为空
   std::string library_id;  // 仅用于 X-Musicd-Origin 归因，不属于领域模型
 };
 
