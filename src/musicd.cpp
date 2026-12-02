@@ -499,6 +499,9 @@ int main(int argc, char *argv[]) {
   cache_options.max_bytes = cfg.image_cache.max_bytes;
   cache_options.revalidate_interval_ms =
       cfg.image_cache.revalidate_interval_ms;
+  cache_options.revalidate_workers = cfg.image_cache.revalidate_workers;
+  cache_options.revalidate_queue_capacity =
+      static_cast<std::size_t>(cfg.image_cache.revalidate_queue_capacity);
   cache_options.gc_interval_seconds = cfg.image_cache.gc_interval_seconds;
 
   media_library::MediaRuntimeOptions runtime_options;

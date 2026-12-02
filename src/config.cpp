@@ -295,6 +295,14 @@ const Config &load(const std::string &file) {
         loaded.image_cache.revalidate_interval_ms =
             cache["revalidate_interval_ms"].asInt64();
       }
+      if (cache.isMember("revalidate_workers")) {
+        loaded.image_cache.revalidate_workers =
+            static_cast<int>(cache["revalidate_workers"].asInt64());
+      }
+      if (cache.isMember("revalidate_queue_capacity")) {
+        loaded.image_cache.revalidate_queue_capacity =
+            cache["revalidate_queue_capacity"].asInt64();
+      }
       if (cache.isMember("gc_interval_seconds")) {
         loaded.image_cache.gc_interval_seconds =
             static_cast<int>(cache["gc_interval_seconds"].asInt64());
@@ -601,6 +609,13 @@ const Config &load(const std::string &file) {
   }
   if (loaded.image_cache.revalidate_interval_ms < 0) {
     throw std::runtime_error("image_cache.revalidate_interval_ms 不能为负数");
+  }
+  if (loaded.image_cache.revalidate_workers < 0) {
+    throw std::runtime_error("image_cache.revalidate_workers 不能为负数");
+  }
+  if (loaded.image_cache.revalidate_queue_capacity < 0) {
+    throw std::runtime_error(
+        "image_cache.revalidate_queue_capacity 不能为负数");
   }
   if (loaded.image_cache.gc_interval_seconds < 1) {
     throw std::runtime_error("image_cache.gc_interval_seconds 必须为正数");

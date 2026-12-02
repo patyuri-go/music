@@ -16,6 +16,10 @@ struct ImageCacheConfig {
   // 再验证间隔（毫秒）。命中缓存且距上次验证超过该值时入队再验证；
   // 0 表示每次命中都入队。与过期淘汰无关：GC 不再按时间删除文件。
   std::int64_t revalidate_interval_ms{604800000};
+  // 后台再验证线程数；0 表示关闭后台再验证（命中不再入队）。
+  int revalidate_workers{2};
+  // 再验证队列容量；0 表示不限制（按 key 去重，规模受缓存条目数约束）。
+  std::int64_t revalidate_queue_capacity{256};
   int gc_interval_seconds{3600};
 };
 

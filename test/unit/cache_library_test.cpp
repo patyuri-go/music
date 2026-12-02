@@ -1690,3 +1690,41 @@ TEST(CacheLibraryRevalidationTest, ChangedEtagInvalidatesEntryAndServesOldBytes)
   ASSERT_TRUE(readAll(*opened.value(), content));
   EXPECT_EQ(content, "old");
 }
+
+TEST(CacheLibraryRevalidationTest, ZeroWorkersNeverEnqueuesValidator) {
+  const TempCacheDir dir;
+  CacheLibraryOptions options;
+  options.directory = dir.path();
+  options.revalidate_workers = 0;
+
+  CacheLibrary library(options);
+  std::string error;
+  ASSERT_TRUE(library.init(error)) << error;
+
+  const ImageCacheDescriptor desc{"owner:11", "primary"};
+  auto created = library.create(desc, Overwrite::No);
+  ASSERT_TRUE(created.ok()) << created.error().message;
+  std::shared_ptr<CacheObject> object = created.value();
+  ASSERT_TRUE(writeString(*object, "old"));
+  ASSERT_TRUE(object->commit("image/png", "etag:v1").ok());
+
+  // 让条目 stale：正常情况下会触发再验证入队。
+  {
+    auto session = db::openSqliteSession(library.database_path().string());
+    session->exec("UPDATE cache_descriptors SET validated_at=0");
+  }
+
+  std::atomic<int> calls{0};
+  auto validator = [&calls] {
+    calls.fetch_add(1);
+    media_library::CacheValidation result;
+    result.ok = true;
+    result.etag = "etag:v2";
+    return result;
+  };
+
+  auto matched = library.match(desc, validator);
+  ASSERT_TRUE(matched.ok()) << matched.error().message;
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  EXPECT_EQ(calls.load(), 0);
+}

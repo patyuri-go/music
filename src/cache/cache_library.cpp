@@ -474,8 +474,6 @@ struct CacheLibrary::Core {
   }
 
   // ---- 缓存再验证 ------------------------------------------------------
-  static constexpr std::size_t kValidationCapacity = 256;
-  static constexpr int kValidationWorkers = 2;
 
   void enqueueValidation(const std::string &key,
                          const CacheValidator &validator) {
@@ -484,8 +482,10 @@ struct CacheLibrary::Core {
     }
     {
       std::lock_guard<std::mutex> lock(jobs_mu);
-      if (jobs_stop.load() || inflight.count(key) != 0 ||
-          jobs.size() >= kValidationCapacity) {
+      const std::size_t capacity = options.revalidate_queue_capacity;
+      if (options.revalidate_workers <= 0 || jobs_stop.load() ||
+          inflight.count(key) != 0 ||
+          (capacity != 0 && jobs.size() >= capacity)) {
         return;
       }
       inflight.insert(key);
@@ -580,8 +580,11 @@ struct CacheLibrary::Core {
   }
 
   void startValidationWorkers() {
+    if (options.revalidate_workers <= 0) {
+      return;
+    }
     jobs_stop.store(false);
-    for (int i = 0; i < kValidationWorkers; ++i) {
+    for (int i = 0; i < options.revalidate_workers; ++i) {
       workers.emplace_back([this] { runValidationWorker(); });
     }
   }

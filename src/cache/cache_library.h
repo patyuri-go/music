@@ -3,6 +3,8 @@
 
 #include "cache/cache_descriptor.h"
 #include "cache/cache_object.h"
+
+#include <cstddef>
 #include "media_library/error.h"
 
 #include <cstdint>
@@ -49,6 +51,10 @@ struct CacheLibraryOptions {
   // 0 表示不按 TTL 清理。
   // 再验证间隔（毫秒）：命中且超过该值才入队验证，0 表示每次命中都验证。
   std::int64_t revalidate_interval_ms = 604800000;
+  // 后台再验证线程数；0 = 关闭后台再验证。
+  int revalidate_workers = 2;
+  // 再验证队列容量；0 = 不限制。
+  std::size_t revalidate_queue_capacity = 256;
   // 0 表示不启动后台 GC 线程。
   int gc_interval_seconds = 3600;
 };
