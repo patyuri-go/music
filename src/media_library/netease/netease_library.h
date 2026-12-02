@@ -90,10 +90,6 @@ public:
                                         const CallContext &ctx) override;
   Result<Playlist> get_playlist(const PlaylistRef &ref,
                                 const CallContext &ctx) override;
-  // 歌单封面字节出口：每次直接问平台要 coverImgUrl，不进图片缓存。
-  Result<ResolvedStream> get_playlist_artwork(const PlaylistRef &ref,
-                                              StreamIntent intent,
-                                              const CallContext &ctx) override;
 
   // 封面字节出口：内部构造并探测远端 http 图片流，locator 不出库。
   Result<ResolvedStream> artwork_location(const ArtworkRef &ref,
@@ -120,9 +116,9 @@ private:
   bool member_active() const;
 
   // 按 owner 类型取封面 URL：专辑/艺术家一次请求，曲目走 song/detail。
-  // 取不到返回 nullopt，由调用方翻译成 NotFound。
-  std::optional<std::string> picture_of(const SourceRef &owner,
-                                        const CallContext &ctx) const;
+  // 上游失败原样上报；没有封面（或实体不支持）返回 NotFound。
+  Result<std::string> picture_url(const SourceRef &owner,
+                                  const CallContext &ctx) const;
 
   std::string library_id_;
   std::string display_name_;

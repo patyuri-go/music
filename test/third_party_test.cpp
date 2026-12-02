@@ -268,7 +268,8 @@ void runSubsonic(const Config &cfg) {
             static_cast<unsigned char>(playlist_cover.body[1]) == 0xD8,
         "网易云歌单封面含 JPEG magic");
 
-  // 歌单本轮不支持尺寸：size 被静默忽略，仍回原图。
+  // 歌单封面已并入通用路径：size 会拼进上游 URL；fake 不解析 param，
+  // 所以字节仍是原图，用来确认并入后没有改变取图通路。
   const Response playlist_sized = get(
       cfg, cfg.subsonic_port,
       "/rest/getCoverArt?id=" + urlEncodeRef(netease_playlist_ref) +
@@ -276,7 +277,7 @@ void runSubsonic(const Config &cfg) {
   check(playlist_sized.status == 200 &&
             playlist_sized.body.size() ==
                 static_cast<std::size_t>(fixture::kNeteasePlaylistCoverSize),
-        "歌单封面忽略 size，仍回原图（实际 " +
+        "歌单封面 size 走上游 param，fake 仍回原图（实际 " +
             std::to_string(playlist_sized.body.size()) + " 字节）");
 
   // getPlaylist / getPlaylists 的 coverArt 必须与 id 同串。

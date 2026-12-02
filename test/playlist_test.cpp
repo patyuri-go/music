@@ -49,7 +49,7 @@ std::string fixtureEnv(const char *key) {
   return std::string{value};
 }
 
-// fake_netease 的端点命中计数：用来证明歌单封面每次都打上游、不进缓存。
+// fake_netease 的端点命中计数：用来证明歌单封面与普通封面一样进图片缓存。
 Json::Value neteaseStats(int port) {
   const Response r =
       test_http::httpRequest("127.0.0.1", port, "GET", "/__control/stats");
@@ -262,8 +262,9 @@ int main(int argc, char **argv) {
   check(r.header("x-musicd-origin") == "netease-main",
         "X-Musicd-Origin = netease-main（实际 " + r.header("x-musicd-origin") +
             "）");
-  check(r.header("etag").empty(), "网易云歌单封面 ETag 留空（实际 " +
-                                      r.header("etag") + "）");
+  const std::string playlist_etag = r.header("etag");
+  check(!playlist_etag.empty(),
+        "网易云歌单封面带 ETag（实际 " + playlist_etag + "）");
 
   const int first_count =
       pathCount(neteaseStats(netease_port), "/playlist/detail");
@@ -271,17 +272,25 @@ int main(int argc, char **argv) {
         "首次请求恰好请求一次 /playlist/detail（实际 " +
             std::to_string(first_count) + "）");
 
-  // 歌单封面不进图片缓存：第二次仍要重新问平台。
+  // 歌单封面也进图片缓存：第二次命中缓存，不再问平台。
   r = test_http::httpRequest(host, port, "GET", netease_url);
   check(r.status == 200 && r.body.size() ==
                                static_cast<std::size_t>(
                                    fixture::kNeteasePlaylistCoverSize),
         "第二次请求仍出完整封面");
+  check(r.header("etag") == playlist_etag,
+        "缓存命中沿用同一 ETag（实际 " + r.header("etag") + "）");
   const int second_count =
       pathCount(neteaseStats(netease_port), "/playlist/detail");
-  check(second_count == pathCount(before, "/playlist/detail") + 2,
-        "第二次请求仍打一次 /playlist/detail（实际 " +
+  check(second_count == first_count,
+        "第二次请求命中缓存，不再打 /playlist/detail（实际 " +
             std::to_string(second_count) + "）");
+
+  // 条件请求在图片缓存路口直接 304，不需要读字节。
+  r = test_http::httpRequest(host, port, "GET", netease_url, "",
+                             {"If-None-Match: " + playlist_etag});
+  check(r.status == 304, "歌单封面 If-None-Match 命中 -> 304（实际 " +
+                             std::to_string(r.status) + "）");
 
   // HEAD 只要元数据，不应请求平台。
   r = test_http::httpRequest(host, port, "HEAD", netease_url);

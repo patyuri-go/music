@@ -254,6 +254,8 @@ int main() {
         auto resp = drogon::HttpResponse::newHttpResponse();
         resp->setStatusCode(drogon::k200OK);
         resp->setContentTypeString("image/jpeg");
+        // 固定 Last-Modified：封面带稳定校验值，缓存能存下 etag 供再验证。
+        resp->addHeader("Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT");
         resp->setBody(fixture::kNeteasePlaylistCoverBytes());
         if (req->method() == drogon::Head) {
           resp->setBody("");

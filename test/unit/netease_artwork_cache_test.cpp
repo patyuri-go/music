@@ -1,8 +1,8 @@
 // 网易云封面 -> CacheLibrary 接线的离线单元测试。
 //
 // 用 FakeNeteaseTransport 提供 /album、/playlist/detail 响应；缓存预先填充后，
-// artwork_location 必须从缓存返回字节，不建立任何 HTTP 连接。歌单封面则
-// 走独立出口 get_playlist_artwork：每次都问平台，不写图片缓存。
+// artwork_location 必须从缓存返回字节，不建立任何 HTTP 连接。歌单封面与
+// 专辑/单曲封面完全同路：命中阅读缓存，未命中才问平台并写回缓存。
 
 #include "api/api-enhanced/client.h"
 #include "api/api-enhanced/transport.h"
@@ -111,7 +111,7 @@ bool readAll(ByteStream &stream, std::string &out) {
 
 } // namespace
 
-TEST(NeteaseArtworkCacheTest, PlaylistArtworkAlwaysHitsUpstreamAndSkipsCache) {
+TEST(NeteaseArtworkCacheTest, PlaylistArtworkMissHitsUpstream) {
   const TempCacheDir dir;
   CacheLibraryOptions options;
   options.directory = dir.path();
@@ -121,8 +121,8 @@ TEST(NeteaseArtworkCacheTest, PlaylistArtworkAlwaysHitsUpstreamAndSkipsCache) {
   ASSERT_TRUE(cache->init(error)) << error;
 
   auto transport = std::make_shared<api_enhanced::FakeNeteaseTransport>();
-  // coverImgUrl 故意指向一个不可用地址：这里只关心上游 detail 的调用次数，
-  // 打开图片流失败不影响计数断言，也不会访问真实网络。
+  // coverImgUrl 故意指向不可用地址：只关心未命中时确实问了平台，以及
+  // 失败不留缓存条目；不会访问真实网络。
   transport->set_reply(
       "/playlist/detail",
       {true,
@@ -134,24 +134,13 @@ TEST(NeteaseArtworkCacheTest, PlaylistArtworkAlwaysHitsUpstreamAndSkipsCache) {
       "netease-main", "网易云音乐", client, std::string{}, cache);
 
   const SourceRef owner{"netease-main", EntityType::Playlist, "3571089302"};
-  const auto first = library->get_playlist_artwork(
-      owner, media_library::StreamIntent::OpenStream,
-      media_library::CallContext{});
-  const auto second = library->get_playlist_artwork(
-      owner, media_library::StreamIntent::OpenStream,
-      media_library::CallContext{});
-  // 歌单封面不走图片缓存：两次调用都要重新问平台。
-  EXPECT_FALSE(first.ok());
-  EXPECT_FALSE(second.ok());
-  EXPECT_EQ(transport->request_count("/playlist/detail"), 2);
-
-  // 也不写任何缓存条目：descriptor 查不到，统计仍为 0。
   ArtworkRef ref;
   ref.owner = owner;
-  const auto descriptor = media_library::image_cache_descriptor_for(ref);
-  const auto cached = cache->match(descriptor);
-  ASSERT_FALSE(cached.ok());
-  EXPECT_EQ(cached.error().code, media_library::ErrorCode::NotFound);
+  const auto resolved = library->artwork_location(
+      ref, media_library::StreamIntent::OpenStream, media_library::CallContext{});
+  // 取图失败会原样上报，但歌单封面确实走了平台 detail 通道。
+  EXPECT_FALSE(resolved.ok());
+  EXPECT_EQ(transport->request_count("/playlist/detail"), 1);
   EXPECT_EQ(cache->stats().entries, 0u);
 }
 
@@ -176,8 +165,10 @@ TEST(NeteaseArtworkCacheTest, PlaylistArtworkMetadataOnlyDoesNotHitUpstream) {
       "netease-main", "网易云音乐", client, std::string{}, cache);
 
   const SourceRef owner{"netease-main", EntityType::Playlist, "3571089302"};
-  const auto resolved = library->get_playlist_artwork(
-      owner, media_library::StreamIntent::MetadataOnly,
+  ArtworkRef ref;
+  ref.owner = owner;
+  const auto resolved = library->artwork_location(
+      ref, media_library::StreamIntent::MetadataOnly,
       media_library::CallContext{});
   ASSERT_TRUE(resolved.ok()) << resolved.error().message;
   EXPECT_EQ(resolved.value().stream, nullptr);
@@ -211,9 +202,10 @@ TEST(NeteaseArtworkCacheTest, PlaylistArtworkDetailFailureKeepsProviderUnavailab
       "netease-main", "网易云音乐", client, std::string{}, cache);
 
   const SourceRef owner{"netease-main", EntityType::Playlist, "3571089302"};
-  const auto resolved = library->get_playlist_artwork(
-      owner, media_library::StreamIntent::OpenStream,
-      media_library::CallContext{});
+  ArtworkRef ref;
+  ref.owner = owner;
+  const auto resolved = library->artwork_location(
+      ref, media_library::StreamIntent::OpenStream, media_library::CallContext{});
   ASSERT_FALSE(resolved.ok());
   EXPECT_EQ(resolved.error().code,
             media_library::ErrorCode::ProviderUnavailable);
@@ -242,9 +234,10 @@ TEST(NeteaseArtworkCacheTest, PlaylistArtworkEmptyCoverIsNotFound) {
       "netease-main", "网易云音乐", client, std::string{}, cache);
 
   const SourceRef owner{"netease-main", EntityType::Playlist, "3571089302"};
-  const auto resolved = library->get_playlist_artwork(
-      owner, media_library::StreamIntent::OpenStream,
-      media_library::CallContext{});
+  ArtworkRef ref;
+  ref.owner = owner;
+  const auto resolved = library->artwork_location(
+      ref, media_library::StreamIntent::OpenStream, media_library::CallContext{});
   ASSERT_FALSE(resolved.ok());
   EXPECT_EQ(resolved.error().code, media_library::ErrorCode::NotFound);
   EXPECT_EQ(transport->request_count("/playlist/detail"), 1);
@@ -271,17 +264,17 @@ TEST(NeteaseArtworkCacheTest, PlaylistArtworkDetailNotFoundStaysNotFound) {
       "netease-main", "网易云音乐", client, std::string{}, cache);
 
   const SourceRef owner{"netease-main", EntityType::Playlist, "3571089302"};
-  const auto resolved = library->get_playlist_artwork(
-      owner, media_library::StreamIntent::OpenStream,
-      media_library::CallContext{});
+  ArtworkRef ref;
+  ref.owner = owner;
+  const auto resolved = library->artwork_location(
+      ref, media_library::StreamIntent::OpenStream, media_library::CallContext{});
   ASSERT_FALSE(resolved.ok());
   EXPECT_EQ(resolved.error().code, media_library::ErrorCode::NotFound);
   EXPECT_EQ(transport->request_count("/playlist/detail"), 1);
 }
 
-// 歌单走 artwork_location 已不再有专用分支：picture_of 对 Playlist 直接
-// 返回空，自然 NotFound，绝不能误发 playlist/detail。
-TEST(NeteaseArtworkCacheTest, PlaylistArtworkLocationDoesNotHitPlaylistDetail) {
+// 歌单封面与普通封面同走图片缓存：预填后命中缓存，绝不再问 platform detail。
+TEST(NeteaseArtworkCacheTest, PlaylistArtworkHitServesCachedBytesWithoutSource) {
   const TempCacheDir dir;
   CacheLibraryOptions options;
   options.directory = dir.path();
@@ -299,12 +292,36 @@ TEST(NeteaseArtworkCacheTest, PlaylistArtworkLocationDoesNotHitPlaylistDetail) {
   const SourceRef owner{"netease-main", EntityType::Playlist, "3571089302"};
   ArtworkRef ref;
   ref.owner = owner;
-  const auto resolved =
-      library->artwork_location(ref, media_library::StreamIntent::OpenStream,
-                                media_library::CallContext{});
-  ASSERT_FALSE(resolved.ok());
-  EXPECT_EQ(resolved.error().code, media_library::ErrorCode::NotFound);
+
+  const auto descriptor = media_library::image_cache_descriptor_for(ref);
+  const std::string payload = "cached-playlist-cover";
+  auto filled = cache->open(
+      descriptor,
+      [payload]() -> Result<std::unique_ptr<ByteStream>> {
+        return Result<std::unique_ptr<ByteStream>>::success(
+            std::make_unique<MemoryStream>(payload));
+      },
+      "image/jpeg");
+  ASSERT_TRUE(filled.ok()) << filled.error().message;
+  std::string primed;
+  ASSERT_TRUE(readAll(*filled.value(), primed));
+  EXPECT_EQ(primed, payload);
+
+  const auto resolved = library->artwork_location(
+      ref, media_library::StreamIntent::OpenStream, media_library::CallContext{});
+  ASSERT_TRUE(resolved.ok()) << resolved.error().message;
+  ASSERT_NE(resolved.value().stream, nullptr);
+  EXPECT_EQ(resolved.value().stream->local_path(), std::nullopt);
+  EXPECT_EQ(resolved.value().metadata.mime_type, "image/jpeg");
+  EXPECT_EQ(resolved.value().metadata.size_bytes,
+            static_cast<std::int64_t>(payload.size()));
+  // 命中缓存后 platform detail 一次都不应该被请求。
   EXPECT_EQ(transport->request_count("/playlist/detail"), 0);
+  EXPECT_EQ(cache->stats().entries, 1u);
+
+  std::string content;
+  ASSERT_TRUE(readAll(*resolved.value().stream, content));
+  EXPECT_EQ(content, payload);
 }
 
 TEST(NeteaseArtworkCacheTest, HitServesCachedBytesWithoutSource) {

@@ -143,22 +143,6 @@ public:
   }
 };
 
-// 只实现声明式查询，故意不覆写 get_playlist_artwork：用来验证接口默认
-// 实现会明确返回 NotFound。
-class BarePlaylistReader final : public PlaylistReader {
-public:
-  Result<Page<Playlist>> list_playlists(const PageRequest &,
-                                        const CallContext &) override {
-    return Result<Page<Playlist>>::failure(
-        Error::make(ErrorCode::Unsupported, "not used"));
-  }
-  Result<Playlist> get_playlist(const PlaylistRef &,
-                                const CallContext &) override {
-    return Result<Playlist>::failure(
-        Error::make(ErrorCode::Unsupported, "not used"));
-  }
-};
-
 class FakePlaylistReader final : public PlaylistReader {
 public:
   std::function<Result<ResolvedStream>(const PlaylistRef &, StreamIntent)>
@@ -175,17 +159,6 @@ public:
                                 const CallContext &) override {
     return Result<Playlist>::failure(
         Error::make(ErrorCode::Unsupported, "not used"));
-  }
-  Result<ResolvedStream>
-  get_playlist_artwork(const PlaylistRef &ref, StreamIntent intent,
-                       const CallContext &) override {
-    calls.push_back(ref.library_id);
-    intents.push_back(intent);
-    if (!handler) {
-      return Result<ResolvedStream>::failure(
-          Error::make(ErrorCode::NotFound, "no playlist artwork handler"));
-    }
-    return handler(ref, intent);
   }
 };
 
@@ -930,9 +903,9 @@ TEST(RouterTest, ResolveStreamInDefaultsToOwnerLibrary) {
   Env env;
   const auto local =
       addLibrary(env.registry, "local-main", true, {CapabilityId::ArtworkRead});
-  local->playlist_reader().handler = [](const PlaylistRef &ref,
-                                        StreamIntent intent) {
-    return artworkStreamFor(ref, intent, "image/jpeg", 42);
+  local->artwork_bytes().handler = [](const ArtworkRef &ref,
+                                      StreamIntent intent) {
+    return artworkStreamFor(ref.owner, intent, "image/jpeg", 42);
   };
   const SourceRef owner{"local-main", EntityType::Playlist, "pl-1"};
   env.links->has_link = true;
@@ -960,16 +933,16 @@ TEST(RouterTest, ResolveStreamInExplicitLibraryKeepsOwnerEntity) {
   Env env;
   const auto local =
       addLibrary(env.registry, "local-main", true, {CapabilityId::ArtworkRead});
-  local->playlist_reader().handler = [](const PlaylistRef &, StreamIntent) {
+  local->artwork_bytes().handler = [](const ArtworkRef &, StreamIntent) {
     return artworkStreamFailWith(ErrorCode::Internal);
   };
   const auto remote =
       addLibrary(env.registry, "netease-main", true, {CapabilityId::ArtworkRead});
   std::optional<SourceRef> seen;
-  remote->playlist_reader().handler = [&seen](const PlaylistRef &ref,
-                                              StreamIntent intent) {
-    seen = ref;
-    return artworkStreamFor(ref, intent, "image/jpeg", 7);
+  remote->artwork_bytes().handler = [&seen](const ArtworkRef &ref,
+                                            StreamIntent intent) {
+    seen = ref.owner;
+    return artworkStreamFor(ref.owner, intent, "image/jpeg", 7);
   };
   const SourceRef owner{"local-main", EntityType::Playlist, "pl-1"};
   env.build();
@@ -1025,9 +998,9 @@ TEST(MediaRouterTest, ResolveStreamInEnvelopeIsSingleSource) {
   Env env;
   const auto local =
       addLibrary(env.registry, "local-main", true, {CapabilityId::ArtworkRead});
-  local->playlist_reader().handler = [](const PlaylistRef &ref,
-                                        StreamIntent intent) {
-    return artworkStreamFor(ref, intent, "image/jpeg", 3);
+  local->artwork_bytes().handler = [](const ArtworkRef &ref,
+                                      StreamIntent intent) {
+    return artworkStreamFor(ref.owner, intent, "image/jpeg", 3);
   };
   env.build();
   const std::shared_ptr<media_library::MediaRouter> router =
@@ -1064,17 +1037,6 @@ TEST(RouterTest, ResolveStreamInNonPlaylistUsesArtworkBytes) {
   EXPECT_EQ(result.value().source.entity_type, EntityType::Album);
   ASSERT_EQ(local->artwork_bytes().calls.size(), 1u);
   EXPECT_TRUE(local->playlist_reader().calls.empty());
-}
-
-// 23. PlaylistReader 的默认 get_playlist_artwork 明确 NotFound，不静默回退。
-TEST(PlaylistReaderTest, DefaultArtworkIsNotFound) {
-  BarePlaylistReader reader;
-  const SourceRef owner{"local-main", EntityType::Playlist, "pl-1"};
-  const auto result = reader.get_playlist_artwork(
-      owner, StreamIntent::MetadataOnly, CallContext{});
-  ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().code, ErrorCode::NotFound);
-  EXPECT_NE(result.error().message.find("not supported"), std::string::npos);
 }
 
 } // namespace
