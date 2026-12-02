@@ -497,7 +497,8 @@ int main(int argc, char *argv[]) {
   cache_options.enabled = cfg.image_cache.enabled;
   cache_options.directory = cfg.image_cache.dir;
   cache_options.max_bytes = cfg.image_cache.max_bytes;
-  cache_options.ttl_days = cfg.image_cache.ttl_days;
+  cache_options.revalidate_interval_ms =
+      cfg.image_cache.revalidate_interval_ms;
   cache_options.gc_interval_seconds = cfg.image_cache.gc_interval_seconds;
 
   media_library::MediaRuntimeOptions runtime_options;

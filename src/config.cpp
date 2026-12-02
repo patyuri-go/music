@@ -291,9 +291,9 @@ const Config &load(const std::string &file) {
               static_cast<std::uintmax_t>(value);
         }
       }
-      if (cache.isMember("ttl_days")) {
-        loaded.image_cache.ttl_days =
-            static_cast<int>(cache["ttl_days"].asInt64());
+      if (cache.isMember("revalidate_interval_ms")) {
+        loaded.image_cache.revalidate_interval_ms =
+            cache["revalidate_interval_ms"].asInt64();
       }
       if (cache.isMember("gc_interval_seconds")) {
         loaded.image_cache.gc_interval_seconds =
@@ -599,8 +599,8 @@ const Config &load(const std::string &file) {
   if (loaded.image_cache.dir.empty()) {
     throw std::runtime_error("image_cache.dir 不能为空");
   }
-  if (loaded.image_cache.ttl_days < 0) {
-    throw std::runtime_error("image_cache.ttl_days 不能为负数");
+  if (loaded.image_cache.revalidate_interval_ms < 0) {
+    throw std::runtime_error("image_cache.revalidate_interval_ms 不能为负数");
   }
   if (loaded.image_cache.gc_interval_seconds < 1) {
     throw std::runtime_error("image_cache.gc_interval_seconds 必须为正数");

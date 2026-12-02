@@ -47,7 +47,8 @@ struct CacheLibraryOptions {
   // 软上限；0 表示不限制。
   std::uintmax_t max_bytes = 0;
   // 0 表示不按 TTL 清理。
-  int ttl_days = 0;
+  // 再验证间隔（毫秒）：命中且超过该值才入队验证，0 表示每次命中都验证。
+  std::int64_t revalidate_interval_ms = 604800000;
   // 0 表示不启动后台 GC 线程。
   int gc_interval_seconds = 3600;
 };

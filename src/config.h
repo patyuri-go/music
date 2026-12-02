@@ -13,7 +13,9 @@ struct ImageCacheConfig {
   bool enabled{true};
   fs::path dir{"./img_tmp"};
   std::uintmax_t max_bytes{2ull * 1024 * 1024 * 1024};
-  int ttl_days{30};
+  // 再验证间隔（毫秒）。命中缓存且距上次验证超过该值时入队再验证；
+  // 0 表示每次命中都入队。与过期淘汰无关：GC 不再按时间删除文件。
+  std::int64_t revalidate_interval_ms{604800000};
   int gc_interval_seconds{3600};
 };
 

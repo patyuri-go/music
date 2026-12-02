@@ -316,6 +316,25 @@ Cell readSqliteCell(const soci::row &row, std::size_t index,
     return Cell{Value{text}};
   }
 
+  // SOCI 的 holder 可能按更窄的整数类型存储（例如 db_int16 实际存 uint16），
+  // row.get<T> 会因此抛 std::bad_cast。SQLite 后端手里有 stmt，直接按列取
+  // 数值可以绕开 holder 的类型转换。
+  if (stmt != nullptr) {
+    const int column = static_cast<int>(index);
+    switch (declared) {
+    case soci::db_double:
+      return Cell{Value{sqlite3_column_double(stmt, column)}};
+    case soci::db_int8:
+    case soci::db_int16:
+    case soci::db_int32:
+    case soci::db_int64:
+      return Cell{
+          Value{std::int64_t{sqlite3_column_int64(stmt, column)}}};
+    default:
+      break;
+    }
+  }
+
   switch (declared) {
   case soci::db_double:
     return Cell{Value{row.get<double>(index)}};

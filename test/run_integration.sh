@@ -80,7 +80,7 @@ if [[ $SOURCE_CONFIG_MISSING -eq 1 ]]; then
     "enabled": true,
     "dir": "./img_tmp",
     "max_bytes": 2147483648,
-    "ttl_days": 30,
+    "revalidate_interval_ms": 604800000,
     "gc_interval_seconds": 3600
   },
   "library_priority": [

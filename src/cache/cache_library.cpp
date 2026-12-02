@@ -38,6 +38,12 @@ std::int64_t nowSeconds() {
       .count();
 }
 
+std::int64_t nowMillis() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             Clock::now().time_since_epoch())
+      .count();
+}
+
 std::string randomHex(std::size_t bytes) {
   static thread_local std::mt19937_64 rng{std::random_device{}()};
   static constexpr char kHex[] = "0123456789abcdef";
@@ -468,7 +474,6 @@ struct CacheLibrary::Core {
   }
 
   // ---- 缓存再验证 ------------------------------------------------------
-  static constexpr std::int64_t kValidationIntervalSeconds = 7 * 24 * 3600;
   static constexpr std::size_t kValidationCapacity = 256;
   static constexpr int kValidationWorkers = 2;
 
@@ -524,7 +529,7 @@ struct CacheLibrary::Core {
           changed ? "UPDATE cache_descriptors SET invalid=1, validated_at=? "
                     "WHERE key=?"
                   : "UPDATE cache_descriptors SET validated_at=? WHERE key=?",
-          {nowSeconds(), key});
+          {nowMillis(), key});
     } catch (const std::exception &ex) {
       std::cerr << "[cache] validation update failed: " << ex.what() << '\n';
       return;
@@ -806,7 +811,7 @@ public:
           "type=excluded.type, mime_type=excluded.mime_type, "
           "content_sha256=excluded.content_sha256, etag=excluded.etag, "
           "invalid=0, validated_at=excluded.validated_at",
-          {key_, type_, mime_type, content_sha_, now, etag, now});
+          {key_, type_, mime_type, content_sha_, now, etag, nowMillis()});
       txn.commit();
     } catch (const std::exception &ex) {
       // 文件已发布不回收：留作孤儿由 GC 兜底，重试仍可复用。
@@ -1318,8 +1323,8 @@ CacheLibrary::match(const ImageCacheDescriptor &desc,
 
     const auto state = core_->acquireState(*descriptor, *file, path);
     if (validator && !descriptor->invalid && !state->invalidated->load() &&
-        now - descriptor->validated_at >
-            Core::kValidationIntervalSeconds) {
+        nowMillis() - descriptor->validated_at >
+            core_->options.revalidate_interval_ms) {
       core_->enqueueValidation(key, validator);
     }
     std::shared_ptr<const CacheObject> object =
@@ -1512,17 +1517,6 @@ void CacheLibrary::gc() {
       }
       return files;
     };
-
-    if (core_->options.ttl_days > 0) {
-      const std::int64_t cutoff =
-          now - static_cast<std::int64_t>(core_->options.ttl_days) * 86400;
-      for (const CacheFileRow &file :
-           listFiles("SELECT content_sha256, cache_file, bytes, last_hit_at "
-                     "FROM cache_files WHERE last_hit_at < ?",
-                     {cutoff})) {
-        evictFile(file);
-      }
-    }
 
     // 没有任何 descriptor 指向的文件：立即清理，不依赖 TTL 配置。
     for (const CacheFileRow &file :
