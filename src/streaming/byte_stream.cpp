@@ -127,7 +127,7 @@ public:
   open(std::string locator, std::string mime_type,
        std::optional<std::int64_t> size, bool seekable,
        std::int64_t open_timeout_ms, int max_redirects,
-       std::size_t buffer_bytes) {
+       std::size_t buffer_bytes, http_client::CancelHook abandon) {
     if (locator.empty()) {
       return Result<std::unique_ptr<ByteStream>>::failure(
           internal_error("byte stream has no locator"));
@@ -138,7 +138,7 @@ public:
     info.seekable = seekable;
     std::unique_ptr<ByteStream> stream(new HttpByteStream(
         std::move(locator), std::move(info), open_timeout_ms, max_redirects,
-        buffer_bytes));
+        buffer_bytes, std::move(abandon)));
     return Result<std::unique_ptr<ByteStream>>::success(std::move(stream));
   }
 
@@ -172,6 +172,10 @@ public:
     if (!ensure_open()) {
       return Result<std::vector<std::byte>>::failure(open_error_);
     }
+    if (abandoned()) {
+      return Result<std::vector<std::byte>>::failure(
+          Error::make(ErrorCode::Cancelled, "remote stream cancelled"));
+    }
     std::size_t want = std::min<std::size_t>(max_bytes, kReadChunk);
     if (info_.size_bytes >= 0) {
       const std::int64_t remaining = info_.size_bytes - offset_;
@@ -193,7 +197,7 @@ public:
     if (got < 0) {
       // 传输错误或已取消。绝不能当成 EOF —— 否则客户端会把截断的音频
       // 当作完整文件静默接受。
-      const bool was_cancelled = cancelled_.load();
+      const bool was_cancelled = abandoned();
       close_handle();
       if (was_cancelled) {
         return Result<std::vector<std::byte>>::failure(
@@ -243,10 +247,18 @@ public:
 private:
   HttpByteStream(std::string locator, StreamInfo info,
                  std::int64_t open_timeout_ms, int max_redirects,
-                 std::size_t buffer_bytes)
+                 std::size_t buffer_bytes, http_client::CancelHook abandon)
       : locator_(std::move(locator)), info_(std::move(info)),
         open_timeout_ms_(open_timeout_ms), max_redirects_(max_redirects),
-        buffer_bytes_(buffer_bytes) {}
+        buffer_bytes_(buffer_bytes), abandon_(std::move(abandon)) {}
+
+  // 取消标志或调用方给的放弃判据任一为真。
+  bool abandoned() const {
+    if (cancelled_.load()) {
+      return true;
+    }
+    return abandon_ && abandon_();
+  }
 
   // 显式传入优先；否则用启动时注入的全局值；两者都没有就交给
   // http_client 的默认水位。
@@ -266,7 +278,7 @@ private:
     if (open_) {
       return true;
     }
-    if (cancelled_.load()) {
+    if (abandoned()) {
       open_error_ = Error::make(ErrorCode::Cancelled, "remote stream cancelled");
       return false;
     }
@@ -284,7 +296,8 @@ private:
     }
     http_client::Stream stream = http_client::openStream(
         base, base.path, extra, open_timeout_ms_,
-        probing ? 0 : max_redirects_, effective_buffer_bytes());
+        probing ? 0 : max_redirects_, effective_buffer_bytes(),
+        abandon_ ? http_client::CancelHook(abandon_) : http_client::CancelHook{});
     if (probing && stream.status >= 300 && stream.status < 400) {
       // 存储节点把上游直链以 3xx 交出来：只记地址，不跟过去连云。
       std::string location;
@@ -397,6 +410,8 @@ private:
   mutable std::mutex cancel_mutex_;
   std::function<void()> cancel_fn_;
   std::atomic<bool> cancelled_{false};
+  // 调用方给的放弃判据（断连/预算）；可空。
+  http_client::CancelHook abandon_;
 };
 
 } // namespace
@@ -410,10 +425,10 @@ Result<std::unique_ptr<ByteStream>>
 make_http_stream(std::string locator, std::string mime_type,
                  std::optional<std::int64_t> size, bool seekable,
                  std::int64_t open_timeout_ms, int max_redirects,
-                 std::size_t buffer_bytes) {
+                 std::size_t buffer_bytes, http_client::CancelHook abandon) {
   return HttpByteStream::open(std::move(locator), std::move(mime_type), size,
                               seekable, open_timeout_ms, max_redirects,
-                              buffer_bytes);
+                              buffer_bytes, std::move(abandon));
 }
 
 void set_upstream_buffer_bytes(std::size_t bytes) {

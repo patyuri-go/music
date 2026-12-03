@@ -2,6 +2,7 @@
 #define MEDIA_LIBRARY_BYTE_STREAM_H
 
 #include "media_library/error.h"
+#include "http_client.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -84,11 +85,14 @@ Result<std::unique_ptr<ByteStream>> make_file_stream(std::string path,
 // 暴露（此时响应头已发出）。
 // `buffer_bytes` 是生产端（libcurl 写回调）与消费端之间的字节水位，决定
 // 「最多能提前下载多少」；0 表示用 defaults 里配置的水位。
+//
+// `abandon` 是调用方的放弃判据（客户端断开 / 请求预算耗尽）：等待响应头
+// 期间被轮询，curl progress 回调也会调用它，命中后立即中止上游。
 Result<std::unique_ptr<ByteStream>> make_http_stream(
     std::string locator, std::string mime_type,
     std::optional<std::int64_t> size = std::nullopt, bool seekable = true,
     std::int64_t open_timeout_ms = 0, int max_redirects = 0,
-    std::size_t buffer_bytes = 0);
+    std::size_t buffer_bytes = 0, http_client::CancelHook abandon = {});
 
 // 由启动代码注入（来自 config 的 http_stream.upstream_buffer_bytes）。
 // 单独放在这里而不是让 media_library 反向依赖 stream_http：字节层只需要

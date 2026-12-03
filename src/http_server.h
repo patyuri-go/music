@@ -308,6 +308,15 @@ void onBlockingRegex(drogon::HttpMethod method, const std::string &pattern,
 std::shared_ptr<media_library::RequestCancel>
 requestCancel(const RequestPtr &req);
 
+// 取本请求的取消令牌，没有就创建一个并挂到 attributes 上。
+//
+// 异步流式路由不走 run_blocking，需要在入口自己拿令牌：已有则复用（避免
+// 覆盖调用链上游挂的令牌），没有才以给定 deadline 创建。deadline 为
+// nullopt 表示只做断连检测，不设整请求截止时间。
+std::shared_ptr<media_library::RequestCancel>
+ensureRequestCancel(const RequestPtr &req,
+                    std::optional<std::int64_t> deadline_ms = std::nullopt);
+
 // 启动/停止阻塞 API 池。必须在 app().run() 之前启动、之后停止。
 // request_timeout_ms 为 0 表示不设整请求截止时间。
 void startRequestPool(int workers, int queue, int request_timeout_ms);

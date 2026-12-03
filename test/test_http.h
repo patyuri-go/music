@@ -8,10 +8,13 @@
 //   - 读取到 EOF（服务端一律 Connection: close）
 //   - 解析响应头（键统一小写）
 //   - chunked 响应体解码（musicd 的异步流用 Transfer-Encoding: chunked）
+//   - 读到指定字节数就断开（模拟客户端中途放弃长流）
+//   - recv 超时（避免服务端卡住时测试永久挂起）
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <cctype>
@@ -81,27 +84,51 @@ inline std::string decodeChunked(const std::string &raw) {
   return out;
 }
 
-inline Response httpRequest(
-    const std::string &host, int port, const std::string &method,
-    const std::string &path, const std::string &body = std::string(),
-    const std::vector<std::string> &extra_headers = {}) {
-  Response resp;
+namespace detail {
+
+// 连不上返回 -1。超时由 socket 选项控制，避免服务端卡住时测试永久挂起。
+inline int connectTo(const std::string &host, int port, int recv_timeout_ms) {
   const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) {
-    return resp;
+    return -1;
   }
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_port = htons(static_cast<uint16_t>(port));
   if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
     ::close(fd);
-    return resp;
+    return -1;
   }
   if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0) {
     ::close(fd);
-    return resp;
+    return -1;
   }
+  if (recv_timeout_ms > 0) {
+    timeval tv{};
+    tv.tv_sec = recv_timeout_ms / 1000;
+    tv.tv_usec = (recv_timeout_ms % 1000) * 1000;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  }
+  return fd;
+}
 
+inline bool sendAll(int fd, const std::string &raw) {
+  std::size_t sent = 0;
+  while (sent < raw.size()) {
+    const ssize_t n = ::send(fd, raw.data() + sent, raw.size() - sent, 0);
+    if (n <= 0) {
+      return false;
+    }
+    sent += static_cast<std::size_t>(n);
+  }
+  return true;
+}
+
+inline std::string buildRequest(const std::string &host, int port,
+                                const std::string &method,
+                                const std::string &path,
+                                const std::string &body,
+                                const std::vector<std::string> &extra_headers) {
   std::ostringstream req;
   req << method << " " << path << " HTTP/1.1\r\n";
   req << "Host: " << host << ":" << port << "\r\n";
@@ -114,26 +141,11 @@ inline Response httpRequest(
     req << "Content-Type: application/json\r\n";
   }
   req << "\r\n" << body;
-  const std::string raw_req = req.str();
-  std::size_t sent = 0;
-  while (sent < raw_req.size()) {
-    const ssize_t n =
-        ::send(fd, raw_req.data() + sent, raw_req.size() - sent, 0);
-    if (n <= 0) {
-      ::close(fd);
-      return resp;
-    }
-    sent += static_cast<std::size_t>(n);
-  }
+  return req.str();
+}
 
-  std::string raw;
-  char buf[16384];
-  ssize_t n = 0;
-  while ((n = ::recv(fd, buf, sizeof(buf), 0)) > 0) {
-    raw.append(buf, static_cast<std::size_t>(n));
-  }
-  ::close(fd);
-
+inline Response parseResponse(const std::string &raw) {
+  Response resp;
   const std::size_t head_end = raw.find("\r\n\r\n");
   if (head_end == std::string::npos) {
     return resp;
@@ -170,6 +182,74 @@ inline Response httpRequest(
     resp.body = body_raw;
   }
   return resp;
+}
+
+} // namespace detail
+
+// 正常请求：读到 EOF。recv_timeout_ms<=0 表示不设超时。
+inline Response httpRequest(
+    const std::string &host, int port, const std::string &method,
+    const std::string &path, const std::string &body = std::string(),
+    const std::vector<std::string> &extra_headers = {},
+    int recv_timeout_ms = 0) {
+  const int fd = detail::connectTo(host, port, recv_timeout_ms);
+  if (fd < 0) {
+    return {};
+  }
+  if (!detail::sendAll(fd, detail::buildRequest(host, port, method, path, body,
+                                                extra_headers))) {
+    ::close(fd);
+    return {};
+  }
+
+  std::string raw;
+  char buf[16384];
+  ssize_t n = 0;
+  while ((n = ::recv(fd, buf, sizeof(buf), 0)) > 0) {
+    raw.append(buf, static_cast<std::size_t>(n));
+  }
+  ::close(fd);
+  return detail::parseResponse(raw);
+}
+
+// 半开请求：读到响应体至少 byte_limit 字节就主动断开，模拟客户端中途
+// 放弃长流（播放器拖动/关闭）。返回已读到的部分，body 可能被截断。
+//
+// 断连用 shutdown(SHUT_RDWR) + close：让服务端立刻看到 FIN，而不是等
+// 内核缓冲里的数据被读完。
+inline Response httpRequestPartial(
+    const std::string &host, int port, const std::string &method,
+    const std::string &path, std::size_t byte_limit,
+    const std::string &body = std::string(),
+    const std::vector<std::string> &extra_headers = {},
+    int recv_timeout_ms = 10000) {
+  const int fd = detail::connectTo(host, port, recv_timeout_ms);
+  if (fd < 0) {
+    return {};
+  }
+  if (!detail::sendAll(fd, detail::buildRequest(host, port, method, path, body,
+                                                extra_headers))) {
+    ::close(fd);
+    return {};
+  }
+
+  std::string raw;
+  char buf[16384];
+  for (;;) {
+    const std::size_t head_end = raw.find("\r\n\r\n");
+    if (head_end != std::string::npos &&
+        raw.size() - (head_end + 4) >= byte_limit) {
+      break;
+    }
+    const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+    if (n <= 0) {
+      break;
+    }
+    raw.append(buf, static_cast<std::size_t>(n));
+  }
+  ::shutdown(fd, SHUT_RDWR);
+  ::close(fd);
+  return detail::parseResponse(raw);
 }
 
 } // namespace test_http

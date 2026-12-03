@@ -58,4 +58,38 @@ TEST(RequestCancelTest, NoDeadlineNeverExpires) {
   EXPECT_FALSE(cancel.should_stop());
 }
 
+TEST(RequestCancelTest, ClearDeadlineKeepsLongStreamAlive) {
+  // 模拟流式入口：setup 有一个已经到期的预算，交出响应后清除。
+  RequestCancel cancel(std::int64_t{0});
+  ASSERT_TRUE(cancel.expired());
+
+  cancel.clear_deadline();
+  EXPECT_FALSE(cancel.deadline().has_value());
+  EXPECT_FALSE(cancel.expired());
+  // 关键：清除之后再检查也不会把惰性过期记成 Deadline。
+  EXPECT_FALSE(cancel.should_stop());
+  EXPECT_EQ(cancel.reason(), StopReason::None);
+}
+
+TEST(RequestCancelTest, ClearDeadlineDoesNotReviveAnExplicitCancel) {
+  // 已经因断连停止的令牌，清除 deadline 也不能让它「复活」。
+  RequestCancel cancel(std::int64_t{0});
+  ASSERT_TRUE(cancel.cancel(StopReason::ClientGone));
+
+  cancel.clear_deadline();
+  EXPECT_FALSE(cancel.deadline().has_value());
+  EXPECT_TRUE(cancel.stopped());
+  EXPECT_TRUE(cancel.should_stop());
+  EXPECT_EQ(cancel.reason(), StopReason::ClientGone);
+}
+
+TEST(RequestCancelTest, ClearDeadlineDoesNotReschedule) {
+  // 单向：清除后再设过 deadline 也只能还是「无截止时间」。
+  const std::int64_t deadline = media_library::monotonic_ms() + 60 * 1000;
+  RequestCancel cancel(deadline);
+  cancel.clear_deadline();
+  EXPECT_FALSE(cancel.deadline().has_value());
+  EXPECT_FALSE(cancel.expired());
+}
+
 } // namespace

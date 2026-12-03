@@ -37,7 +37,23 @@ std::int64_t open_timeout_for(const CallContext &ctx,
       duration_cast<milliseconds>(steady_clock::now().time_since_epoch())
           .count();
   const std::int64_t left = *ctx.deadline_ms() - now;
-  return left > 0 ? left : 1;
+  if (left <= 0) {
+    return 1;
+  }
+  // 请求预算与库自身的传输上限取小：流式请求的 30s setup 预算不该把
+  // 存储原本的 1.2s 超时放松掉。
+  return std::min(left, fallback_ms);
+}
+
+// 探针阶段的放弃判据：库把流交给 HTTP 层之前，客户端断开或预算耗尽
+// 也要能立刻停掉上游。lambda 捕获令牌（而不是 ctx 引用），因为调用
+// 可能发生在发起请求的栈帧之外。
+http_client::CancelHook abandon_hook(const CallContext &ctx) {
+  std::shared_ptr<RequestCancel> cancel = ctx.cancel;
+  if (cancel == nullptr) {
+    return {};
+  }
+  return [cancel]() { return cancel->should_stop(); };
 }
 
 // publishTime 是毫秒时间戳；0/缺省视为「无日期」，不猜。
@@ -993,7 +1009,7 @@ NeteaseLibrary::resolve_playback(const TrackRef &ref, StreamIntent intent,
       metadata.size_bytes > 0
           ? std::optional<std::int64_t>(metadata.size_bytes)
           : std::nullopt,
-      true, open_timeout_for(ctx, 8000), 0);
+      true, open_timeout_for(ctx, 8000), 0, 0, abandon_hook(ctx));
   if (!probe.ok()) {
     return R::failure(probe.error());
   }
@@ -1217,15 +1233,16 @@ NeteaseLibrary::artwork_location(const ArtworkRef &ref, StreamIntent intent,
   }
   // source 懒打开：命中时完全不请求网易云元数据；未命中才取 picture URL。
   auto source_factory = [this, owner = ref.owner, width = ref.width,
-                         height = ref.height, ctx, mime,
-                         timeout]() -> Result<std::unique_ptr<ByteStream>> {
+                         height = ref.height, ctx, mime, timeout,
+                         abandon = abandon_hook(ctx)]()
+      -> Result<std::unique_ptr<ByteStream>> {
     const auto picture = picture_url(owner, ctx);
     if (!picture.ok()) {
       return Result<std::unique_ptr<ByteStream>>::failure(picture.error());
     }
     // 尺寸只在上游 URL 上体现；本地不解码、不缩放。
     return make_http_stream(with_artwork_param(picture.value(), width, height), mime,
-                            std::nullopt, true, timeout, 0);
+                            std::nullopt, true, timeout, 0, 0, abandon);
   };
 
   std::unique_ptr<ByteStream> stream;

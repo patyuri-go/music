@@ -90,11 +90,16 @@ struct Stream {
 // `buffer_bytes` 是生产者与消费者之间的字节水位：curl 写回调攒到这个量就
 // 阻塞，直到读侧消费。没有它，慢消费者会让整个远端文件堆进内存。
 // 传 0 使用默认值（1 MiB）。
+//
+// `abandon` 是调用方的放弃判据（客户端断开 / 请求预算耗尽）。它在等待
+// 响应头期间被轮询，也会在 curl 的 progress 回调里被调用；返回 true 时
+// 立即中止上游，`timed_out` 保持 false（这不是超时）。
 Stream openStream(const Url &base, const std::string &path,
                   const std::vector<std::string> &extra_headers,
                   std::int64_t header_timeout_ms = 0,
                   int max_redirects = 0,
-                  std::size_t buffer_bytes = 0);
+                  std::size_t buffer_bytes = 0,
+                  CancelHook abandon = {});
 
 } // namespace http_client
 

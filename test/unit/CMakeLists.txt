@@ -22,6 +22,7 @@ add_executable(unit_tests
   ./http_stream_buffer_test.cpp
   ./stream_plan_test.cpp
   ./stream_scheduler_test.cpp
+  ./stream_cancel_test.cpp
   ./cache_library_test.cpp
   ./artwork_cache_test.cpp
   ./netease_artwork_cache_test.cpp

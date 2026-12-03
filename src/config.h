@@ -131,6 +131,9 @@ struct HttpStreamConfig {
   // 单次等待上限：等 Drogon 交回 ResponseStream，以及等慢客户端腾出
   // 发送缓冲。超时即中止上游并断连。
   int send_timeout_ms{30000};
+  // 开流阶段的预算（从流式入口算起，含排队、打开上游、探测响应头）。
+  // 响应一旦提交就清除，不限制长音频本身。0 表示不设预算。
+  int setup_timeout_ms{30000};
   // 上游生产者与消费者之间的字节水位。写满就阻塞 curl，把背压传回上游。
   // 这是「不把整个文件读进内存」的唯一保障。
   int upstream_buffer_bytes{1024 * 1024};

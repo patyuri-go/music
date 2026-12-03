@@ -27,7 +27,7 @@ std::int64_t monotonic_ms();
 class RequestCancel {
 public:
   explicit RequestCancel(std::optional<std::int64_t> deadline_ms = std::nullopt)
-      : deadline_(deadline_ms) {}
+      : deadline_(deadline_ms.value_or(kNoDeadline)) {}
 
   // 返回是否由本次调用置位。幂等。
   bool cancel(StopReason why) const noexcept {
@@ -45,10 +45,25 @@ public:
 
   bool stopped() const noexcept { return reason() != StopReason::None; }
 
-  std::optional<std::int64_t> deadline() const noexcept { return deadline_; }
+  std::optional<std::int64_t> deadline() const noexcept {
+    const std::int64_t value = deadline_.load(std::memory_order_relaxed);
+    if (value == kNoDeadline) {
+      return std::nullopt;
+    }
+    return value;
+  }
 
   bool expired() const noexcept {
-    return deadline_.has_value() && monotonic_ms() >= *deadline_;
+    const std::int64_t value = deadline_.load(std::memory_order_relaxed);
+    return value != kNoDeadline && monotonic_ms() >= value;
+  }
+
+  // 清除截止时间：用于「setup 已完成、响应已提交」的切点。
+  //
+  // 单向操作：只能清除，不能延长或改期。清除后即使之前设过 deadline，
+  // 也不再因时间推进而转成 Deadline —— 长音频不会被 setup 预算截断。
+  void clear_deadline() noexcept {
+    deadline_.store(kNoDeadline, std::memory_order_relaxed);
   }
 
   // 统一检查点：先看已取消，再懒判截止时间。
@@ -64,10 +79,13 @@ public:
   }
 
 private:
+  static constexpr std::int64_t kNoDeadline = -1;
+
   // 逻辑上只写一次；用 mutable 让 const 上下文（CallContext 的 const 引用）
   // 也能做惰性 deadline 判定。
   mutable std::atomic<StopReason> reason_{StopReason::None};
-  std::optional<std::int64_t> deadline_;
+  // -1 表示无截止时间；只允许创建时设置、之后清除，不延长。
+  std::atomic<std::int64_t> deadline_;
 };
 
 inline std::int64_t monotonic_ms() {
