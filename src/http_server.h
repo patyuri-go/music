@@ -8,12 +8,17 @@
 #include <drogon/utils/HttpConstraint.h>
 
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+namespace media_library {
+class RequestCancel;
+}
 
 // HTTP 服务端底座：Drogon 之上的极薄一层。
 //
@@ -147,6 +152,48 @@ ResponsePtr invoke_handler(F &f, const RequestPtr &req, A &&...args) {
   }
 }
 
+// 把同步 handler 投到 http_api_pool：池满立即 503，排队/执行超时 504，
+// 客户端断开只取消不再构造业务响应。实现见 http_server.cpp。
+void run_blocking(const RequestPtr &req,
+                  std::function<void(const ResponsePtr &)> &&callback,
+                  std::function<ResponsePtr()> &&task);
+
+template <typename F, typename Tuple, std::size_t... I>
+void register_blocking_path(drogon::HttpMethod method,
+                            const std::string &pattern, F f,
+                            std::index_sequence<I...>) {
+  drogon::app().registerHandler(
+      pattern,
+      [f](const RequestPtr &req,
+          std::function<void(const ResponsePtr &)> &&callback,
+          std::decay_t<std::tuple_element_t<I, Tuple>>... args) {
+        std::function<ResponsePtr()> task =
+            [f, req, args...]() mutable -> ResponsePtr {
+          return invoke_handler(f, req, std::move(args)...);
+        };
+        run_blocking(req, std::move(callback), std::move(task));
+      },
+      {drogon::internal::HttpConstraint{method}});
+}
+
+template <typename F, typename Tuple, std::size_t... I>
+void register_blocking_regex(drogon::HttpMethod method,
+                             const std::string &pattern, F f,
+                             std::index_sequence<I...>) {
+  drogon::app().registerHandlerViaRegex(
+      pattern,
+      [f](const RequestPtr &req,
+          std::function<void(const ResponsePtr &)> &&callback,
+          std::decay_t<std::tuple_element_t<I, Tuple>>... args) {
+        std::function<ResponsePtr()> task =
+            [f, req, args...]() mutable -> ResponsePtr {
+          return invoke_handler(f, req, std::move(args)...);
+        };
+        run_blocking(req, std::move(callback), std::move(task));
+      },
+      {drogon::internal::HttpConstraint{method}});
+}
+
 template <typename F, typename Tuple, std::size_t... I>
 void register_path(drogon::HttpMethod method, const std::string &pattern, F f,
                    std::index_sequence<I...>) {
@@ -237,6 +284,35 @@ void onRegex(drogon::HttpMethod method, const std::string &pattern, F handler) {
       std::make_index_sequence<std::tuple_size<args>::value>{});
 }
 
+// 阻塞注册：handler 形态与 on() 相同，但不在 Drogon IO 线程执行。
+// 只给会等待上游/数据库的 handler 用；纯内存的快速 handler 仍走 on()。
+template <typename F>
+void onBlocking(drogon::HttpMethod method, const std::string &pattern,
+                F handler) {
+  using args = typename detail::handler_traits<std::decay_t<F>>::args;
+  detail::register_blocking_path<F, args>(
+      method, pattern, std::move(handler),
+      std::make_index_sequence<std::tuple_size<args>::value>{});
+}
+
+template <typename F>
+void onBlockingRegex(drogon::HttpMethod method, const std::string &pattern,
+                     F handler) {
+  using args = typename detail::handler_traits<std::decay_t<F>>::args;
+  detail::register_blocking_regex<F, args>(
+      method, pattern, std::move(handler),
+      std::make_index_sequence<std::tuple_size<args>::value>{});
+}
+
+// 取本请求的取消令牌；非阻塞路由没有令牌，返回 nullptr。
+std::shared_ptr<media_library::RequestCancel>
+requestCancel(const RequestPtr &req);
+
+// 启动/停止阻塞 API 池。必须在 app().run() 之前启动、之后停止。
+// request_timeout_ms 为 0 表示不设整请求截止时间。
+void startRequestPool(int workers, int queue, int request_timeout_ms);
+void stopRequestPool();
+
 // 同 on()，但 handler 形态是
 //   void(const RequestPtr&, std::function<void(const ResponsePtr&)>, Arg1, ...)
 // callback 可以从任意线程调用；路由本身不阻塞 Drogon 的 IO 线程。
@@ -279,6 +355,18 @@ template <typename F>
 void onPortRegex(int port, drogon::HttpMethod method, const std::string &pattern,
                  F handler) {
   onRegex(method, portPrefix(port) + pattern, std::move(handler));
+}
+
+template <typename F>
+void onPortBlocking(int port, drogon::HttpMethod method,
+                    const std::string &path, F handler) {
+  onBlocking(method, portPrefix(port) + path, std::move(handler));
+}
+
+template <typename F>
+void onPortBlockingRegex(int port, drogon::HttpMethod method,
+                         const std::string &pattern, F handler) {
+  onBlockingRegex(method, portPrefix(port) + pattern, std::move(handler));
 }
 
 template <typename F>

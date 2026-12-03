@@ -1039,4 +1039,42 @@ TEST(RouterTest, ResolveStreamInNonPlaylistUsesArtworkBytes) {
   EXPECT_TRUE(local->playlist_reader().calls.empty());
 }
 
+// 23. 取消令牌已置位时，候选循环不得再进入库实现。
+TEST(RouterTest, CancelledContextStopsBeforeAttempt) {
+  Env env;
+  const auto local = addLibrary(env.registry, "local-main");
+  env.links->members = {trackRef("local-main", "10")};
+  env.links->order = {"local-main"};
+  env.build();
+
+  CallContext ctx;
+  ctx.cancel = std::make_shared<media_library::RequestCancel>();
+  ctx.cancel->cancel(media_library::StopReason::ClientGone);
+
+  const auto result = env.router->resolve_playback(
+      trackRef("local-main", "10"), StreamIntent::OpenStream, ctx);
+  ASSERT_FALSE(result.ok());
+  EXPECT_EQ(result.error().code, ErrorCode::Cancelled);
+  EXPECT_TRUE(local->resolver().calls.empty());
+}
+
+// 24. 过期 deadline 在检查点惰性转成 Timeout，并同样阻止进入库实现。
+TEST(RouterTest, ExpiredDeadlineStopsBeforeAttempt) {
+  Env env;
+  const auto local = addLibrary(env.registry, "local-main");
+  env.links->members = {trackRef("local-main", "10")};
+  env.links->order = {"local-main"};
+  env.build();
+
+  CallContext ctx;
+  ctx.cancel =
+      std::make_shared<media_library::RequestCancel>(std::int64_t{0});
+
+  const auto result = env.router->resolve_playback(
+      trackRef("local-main", "10"), StreamIntent::OpenStream, ctx);
+  ASSERT_FALSE(result.ok());
+  EXPECT_EQ(result.error().code, ErrorCode::Timeout);
+  EXPECT_TRUE(local->resolver().calls.empty());
+}
+
 } // namespace

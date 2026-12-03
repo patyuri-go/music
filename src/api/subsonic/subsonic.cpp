@@ -48,6 +48,12 @@ ArtistRef artist_ref_of(const SourceRef &ref) { return ref; }
 TrackRef track_ref_of(const SourceRef &ref) { return ref; }
 PlaylistRef playlist_ref_of(const SourceRef &ref) { return ref; }
 
+CallContext context_of(const http_server::RequestPtr &req) {
+  CallContext ctx;
+  ctx.cancel = http_server::requestCancel(req);
+  return ctx;
+}
+
 constexpr const char *kServerVersion = "0.1.0";
 
 // Subsonic search2/search3 的规范默认值是 20；单类最多回 100 条。
@@ -289,7 +295,7 @@ http_server::ResponsePtr handle_song(const http_server::RequestPtr &req) {
     return failure_response(Code::Ok, "media runtime is not initialized");
   }
   media_library::Result<media_library::Sourced<Track>> result =
-      router->get_track(*ref, CallContext{});
+      router->get_track(*ref, context_of(req));
   if (!result.ok()) {
     return failure_response(code_of(result.error().code),
                             error_name(result.error().code));
@@ -318,7 +324,7 @@ http_server::ResponsePtr handle_album(const http_server::RequestPtr &req) {
   }
   const AlbumRef album_ref = album_ref_of(*ref);
   media_library::Result<media_library::Sourced<Album>> album =
-      router->get_album(album_ref, CallContext{});
+      router->get_album(album_ref, context_of(req));
   if (!album.ok()) {
     return failure_response(code_of(album.error().code),
                             error_name(album.error().code));
@@ -336,7 +342,7 @@ http_server::ResponsePtr handle_album(const http_server::RequestPtr &req) {
   for (int round = 0; round < kFetchAllMaxPages; ++round) {
     page.cursor = cursor;
     media_library::Result<media_library::Sourced<media_library::Page<Track>>>
-        tracks = router->list_album_tracks(album_ref, page, CallContext{});
+        tracks = router->list_album_tracks(album_ref, page, context_of(req));
     if (!tracks.ok()) {
       break;
     }
@@ -384,7 +390,7 @@ http_server::ResponsePtr handle_artist(const http_server::RequestPtr &req) {
                                    ? media_library::as_artist_ref(ref)
                                    : artist_ref_of(ref);
   media_library::Result<media_library::Sourced<Artist>> artist =
-      router->get_artist(artist_ref, CallContext{});
+      router->get_artist(artist_ref, context_of(req));
   if (!artist.ok()) {
     return failure_response(code_of(artist.error().code),
                             error_name(artist.error().code));
@@ -397,7 +403,7 @@ http_server::ResponsePtr handle_artist(const http_server::RequestPtr &req) {
   for (int round = 0; round < kFetchAllMaxPages; ++round) {
     page.cursor = cursor;
     media_library::Result<media_library::Sourced<media_library::Page<Album>>>
-        albums = router->list_artist_albums(artist_ref, page, CallContext{});
+        albums = router->list_artist_albums(artist_ref, page, context_of(req));
     if (!albums.ok()) {
       break;
     }
@@ -449,7 +455,7 @@ http_server::ResponsePtr handle_album_info2(const http_server::RequestPtr &req) 
 
   AlbumInfo info;
   media_library::Result<media_library::Sourced<AlbumInfo>> resolved =
-      router->resolve_album_info(album_ref_of(*ref), CallContext{});
+      router->resolve_album_info(album_ref_of(*ref), context_of(req));
   if (resolved.ok()) {
     info = std::move(resolved.value().value);
   }
@@ -480,7 +486,7 @@ http_server::ResponsePtr handle_artist_info2(const http_server::RequestPtr &req)
   // 网易云两种引用都能取到同一位艺术家的简介。
   ArtistInfo info;
   media_library::Result<media_library::Sourced<ArtistInfo>> resolved =
-      router->resolve_artist_info(*parsed, CallContext{});
+      router->resolve_artist_info(*parsed, context_of(req));
   if (resolved.ok()) {
     info = std::move(resolved.value().value);
   }
@@ -603,7 +609,7 @@ http_server::ResponsePtr handle_search(const http_server::RequestPtr &req, bool 
       query.library_id = folder;
     }
     media_library::Result<media_library::RoutedPage<media_library::SearchHit>>
-        result = router->search(query, CallContext{});
+        result = router->search(query, context_of(req));
     if (!result.ok()) {
       return failure_response(code_of(result.error().code),
                               error_name(result.error().code));
@@ -657,7 +663,7 @@ http_server::ResponsePtr handle_playlists(const http_server::RequestPtr &req) {
   }
   const Paging paging = subsonic::paging(req, g_session.default_page_size);
   media_library::Result<media_library::RoutedPage<Playlist>> result =
-      directory->list_playlists(page_of(paging), CallContext{});
+      directory->list_playlists(page_of(paging), context_of(req));
   if (!result.ok()) {
     return failure_response(code_of(result.error().code),
                             error_name(result.error().code));
@@ -688,7 +694,7 @@ http_server::ResponsePtr handle_playlist(const http_server::RequestPtr &req) {
   }
   media_library::Result<media_library::Sourced<Playlist>> result =
       directory->get_playlist(playlist_ref_of(*ref),
-                              CallContext{});
+                              context_of(req));
   if (!result.ok()) {
     return failure_response(code_of(result.error().code),
                             error_name(result.error().code));
@@ -845,7 +851,7 @@ http_server::ResponsePtr handle_lyrics_by_song_id(const http_server::RequestPtr 
     return failure_response(Code::Ok, "media runtime is not initialized");
   }
   media_library::Result<media_library::Sourced<media_library::Lyrics>> result =
-      router->resolve_lyrics(track_ref_of(*ref), CallContext{});
+      router->resolve_lyrics(track_ref_of(*ref), context_of(req));
   if (!result.ok()) {
     return failure_response(code_of(result.error().code),
                             error_name(result.error().code));
@@ -939,7 +945,8 @@ http_server::ResponsePtr handle_lyrics_by_song_id(const http_server::RequestPtr 
 // handler 自己负责写访问日志（这样才能覆盖到「参数缺失」这类早退分支）。
 void route(const char *method_name,
            std::function<http_server::ResponsePtr(
-               const http_server::RequestPtr &)> handler) {
+               const http_server::RequestPtr &)> handler,
+           bool blocking = false) {
   const std::string base = std::string("/rest/") + method_name;
   const std::string dotted = base + ".view";
   const bool log = g_session.log_requests;
@@ -971,8 +978,13 @@ void route(const char *method_name,
   // Subsonic 客户端 GET/POST 都会用；HEAD 供 stream/coverArt 探测。
   for (const drogon::HttpMethod method :
        {drogon::Get, drogon::Post, drogon::Head}) {
-    http_server::onPort(g_session.port, method, base, wrap);
-    http_server::onPort(g_session.port, method, dotted, wrap);
+    if (blocking) {
+      http_server::onPortBlocking(g_session.port, method, base, wrap);
+      http_server::onPortBlocking(g_session.port, method, dotted, wrap);
+    } else {
+      http_server::onPort(g_session.port, method, base, wrap);
+      http_server::onPort(g_session.port, method, dotted, wrap);
+    }
   }
 
   // 预检必须挂在**精确路径**上：Drogon 的路由器先查精确路径表，命中后若没有
@@ -1046,21 +1058,23 @@ void register_routes() {
   route("getMusicFolders", handle_music_folders);
   route("getUser", handle_user);
   route("getUsers", handle_users);
-  route("getSong", handle_song);
-  route("getAlbum", handle_album);
-  route("getArtist", handle_artist);
-  route("getAlbumInfo2", handle_album_info2);
-  route("getArtistInfo2", handle_artist_info2);
+  route("getSong", handle_song, true);
+  route("getAlbum", handle_album, true);
+  route("getArtist", handle_artist, true);
+  route("getAlbumInfo2", handle_album_info2, true);
+  route("getArtistInfo2", handle_artist_info2, true);
   route_async("stream", handle_stream);
   route_async("download", handle_stream);
   route_async("getCoverArt", handle_cover_art);
   route("search2",
-        [](const http_server::RequestPtr &req) { return handle_search(req, false); });
+        [](const http_server::RequestPtr &req) { return handle_search(req, false); },
+        true);
   route("search3",
-        [](const http_server::RequestPtr &req) { return handle_search(req, true); });
-  route("getPlaylists", handle_playlists);
-  route("getPlaylist", handle_playlist);
-  route("getLyricsBySongId", handle_lyrics_by_song_id);
+        [](const http_server::RequestPtr &req) { return handle_search(req, true); },
+        true);
+  route("getPlaylists", handle_playlists, true);
+  route("getPlaylist", handle_playlist, true);
+  route("getLyricsBySongId", handle_lyrics_by_song_id, true);
 }
 
 } // namespace

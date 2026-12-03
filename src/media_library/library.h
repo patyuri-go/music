@@ -3,6 +3,7 @@
 
 #include "media_library/domain.h"
 #include "media_library/error.h"
+#include "media_library/request_cancel.h"
 #include "media_library/source_ref.h"
 #include "media_library/stream_resolve.h"
 
@@ -19,9 +20,31 @@
 
 namespace media_library {
 
+// 一次调用携带的全部横切状态：取消/超时令牌与展示偏好。
+// 令牌由 HTTP 入口创建，沿 Router → Library → Transport 一路共享。
 struct CallContext {
-  std::optional<std::int64_t> deadline_ms;
+  std::shared_ptr<RequestCancel> cancel;
   std::string locale;
+
+  bool stopped() const { return cancel != nullptr && cancel->should_stop(); }
+
+  std::optional<std::int64_t> deadline_ms() const {
+    return cancel != nullptr ? cancel->deadline() : std::nullopt;
+  }
+
+  // 只在 stopped() 为真后调用；会先补一次惰性 deadline 判定。
+  Error stop_error() const {
+    if (cancel != nullptr) {
+      cancel->should_stop();
+      if (cancel->reason() == StopReason::Deadline) {
+        Error error =
+            Error::make(ErrorCode::Timeout, "request deadline exceeded");
+        error.retryable = true;
+        return error;
+      }
+    }
+    return Error::make(ErrorCode::Cancelled, "client disconnected");
+  }
 };
 
 struct LibraryIdentity {

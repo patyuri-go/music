@@ -352,6 +352,7 @@ struct RouteBuilder {
   int port;
   RouteSpec spec;
   std::vector<drogon::HttpMethod> verbs{drogon::Get};
+  bool blocking_route = false;
 
   RouteBuilder(int p, std::string raw)
       : port(p), spec(makeRouteSpec(raw)) {}
@@ -361,12 +362,26 @@ struct RouteBuilder {
     return *this;
   }
 
+  // 会等待上游/数据库的 handler 走独立池，不占 Drogon IO 线程。
+  RouteBuilder &blocking() {
+    blocking_route = true;
+    return *this;
+  }
+
   template <typename F> void operator()(F f) const {
     for (const drogon::HttpMethod method : verbs) {
       if (spec.regex) {
-        http_server::onPortRegex(port, method, spec.pattern, f);
+        if (blocking_route) {
+          http_server::onPortBlockingRegex(port, method, spec.pattern, f);
+        } else {
+          http_server::onPortRegex(port, method, spec.pattern, f);
+        }
       } else {
-        http_server::onPort(port, method, spec.pattern, f);
+        if (blocking_route) {
+          http_server::onPortBlocking(port, method, spec.pattern, f);
+        } else {
+          http_server::onPort(port, method, spec.pattern, f);
+        }
       }
     }
   }
@@ -475,6 +490,16 @@ int main(int argc, char *argv[]) {
               << "/" << options.image_queue << std::endl;
   }
 
+  // 元数据 API 的独立阻塞池：与音视频/封面池隔离，慢查询不挤占字节流。
+  http_server::startRequestPool(cfg.http_api_pool.request_workers,
+                                cfg.http_api_pool.request_queue,
+                                cfg.http_api_pool.request_timeout_ms);
+  std::cout << "[boot] http_api_pool workers="
+            << cfg.http_api_pool.request_workers
+            << " queue=" << cfg.http_api_pool.request_queue
+            << " timeout_ms=" << cfg.http_api_pool.request_timeout_ms
+            << std::endl;
+
   // 本地库的字节来源：外部存储服务。其余库（网易云等）不走这条链路。
   {
     storage_client::Options storage;
@@ -580,13 +605,12 @@ int main(int argc, char *argv[]) {
   MUSICD_ROUTE(app, "/api/v1/health/providers")([](const http_server::RequestPtr &req) {
     return api_v1::provider_health(req);
   });
-  MUSICD_ROUTE(app, "/api/v1/search")([](const http_server::RequestPtr &req) {
-    return api_v1::search(req);
-  });
-  MUSICD_ROUTE(app, "/api/v1/tracks/<string>")([](const http_server::RequestPtr &req,
-                                                std::string ref) {
-    return api_v1::track(req, ref);
-  });
+  MUSICD_ROUTE(app, "/api/v1/search").blocking()(
+      [](const http_server::RequestPtr &req) { return api_v1::search(req); });
+  MUSICD_ROUTE(app, "/api/v1/tracks/<string>").blocking()(
+      [](const http_server::RequestPtr &req, std::string ref) {
+        return api_v1::track(req, ref);
+      });
   MUSICD_ROUTE(app, "/api/v1/tracks/<string>/stream")
       .methods(drogon::Get, drogon::Head)
       .async([](const http_server::RequestPtr &req,
@@ -594,10 +618,10 @@ int main(int argc, char *argv[]) {
                 std::string ref) {
         api_v1::track_stream(req, ref, std::move(callback));
       });
-  MUSICD_ROUTE(app, "/api/v1/tracks/<string>/lyrics")([](const http_server::RequestPtr &req,
-                                                       std::string ref) {
-    return api_v1::track_lyrics(req, ref);
-  });
+  MUSICD_ROUTE(app, "/api/v1/tracks/<string>/lyrics").blocking()(
+      [](const http_server::RequestPtr &req, std::string ref) {
+        return api_v1::track_lyrics(req, ref);
+      });
   MUSICD_ROUTE(app, "/api/v1/tracks/<string>/artwork")
       .methods(drogon::Get, drogon::Head)
       .async([](const http_server::RequestPtr &req,
@@ -605,29 +629,28 @@ int main(int argc, char *argv[]) {
                 std::string ref) {
         api_v1::track_artwork(req, ref, std::move(callback));
       });
-  MUSICD_ROUTE(app, "/api/v1/albums/<string>")([](const http_server::RequestPtr &req,
-                                                std::string ref) {
-    return api_v1::album(req, ref);
-  });
-  MUSICD_ROUTE(app, "/api/v1/albums/<string>/tracks")([](const http_server::RequestPtr &req,
-                                                       std::string ref) {
-    return api_v1::album_tracks(req, ref);
-  });
-  MUSICD_ROUTE(app, "/api/v1/artists/<string>")([](const http_server::RequestPtr &req,
-                                                 std::string ref) {
-    return api_v1::artist(req, ref);
-  });
-  MUSICD_ROUTE(app, "/api/v1/artists/<string>/albums")([](const http_server::RequestPtr &req,
-                                                        std::string ref) {
-    return api_v1::artist_albums(req, ref);
-  });
-  MUSICD_ROUTE(app, "/api/v1/playlists")([](const http_server::RequestPtr &req) {
-    return api_v1::playlists(req);
-  });
-  MUSICD_ROUTE(app, "/api/v1/playlists/<string>")([](const http_server::RequestPtr &req,
-                                                   std::string ref) {
-    return api_v1::playlist(req, ref);
-  });
+  MUSICD_ROUTE(app, "/api/v1/albums/<string>").blocking()(
+      [](const http_server::RequestPtr &req, std::string ref) {
+        return api_v1::album(req, ref);
+      });
+  MUSICD_ROUTE(app, "/api/v1/albums/<string>/tracks").blocking()(
+      [](const http_server::RequestPtr &req, std::string ref) {
+        return api_v1::album_tracks(req, ref);
+      });
+  MUSICD_ROUTE(app, "/api/v1/artists/<string>").blocking()(
+      [](const http_server::RequestPtr &req, std::string ref) {
+        return api_v1::artist(req, ref);
+      });
+  MUSICD_ROUTE(app, "/api/v1/artists/<string>/albums").blocking()(
+      [](const http_server::RequestPtr &req, std::string ref) {
+        return api_v1::artist_albums(req, ref);
+      });
+  MUSICD_ROUTE(app, "/api/v1/playlists").blocking()(
+      [](const http_server::RequestPtr &req) { return api_v1::playlists(req); });
+  MUSICD_ROUTE(app, "/api/v1/playlists/<string>").blocking()(
+      [](const http_server::RequestPtr &req, std::string ref) {
+        return api_v1::playlist(req, ref);
+      });
   MUSICD_ROUTE(app, "/api/v1/playlists/<string>/artwork")
       .methods(drogon::Get, drogon::Head)
       .async([](const http_server::RequestPtr &req,
@@ -1256,8 +1279,9 @@ int main(int argc, char *argv[]) {
 
   drogon::app().run();
 
-  // 关停顺序：先停入站（run 已返回），再关字节出口的池，最后关下游依赖；
+  // 关停顺序：先停入站（run 已返回），再关阻塞池，最后关下游依赖；
   // 否则 worker 会在存储/媒体库已经拆掉之后继续写响应。
+  http_server::stopRequestPool();
   stream_http::Scheduler::instance().stop();
   storage_client::shutdown();
   // MediaRuntime 析构会按注册逆序关闭全部库，再关闭共享缓存。

@@ -29,14 +29,14 @@ std::int64_t now_ms() {
 // 探测流的等待上限：有 deadline 时只给剩余时间，避免把整个请求拖死。
 std::int64_t open_timeout_for(const CallContext &ctx,
                               std::int64_t fallback_ms) {
-  if (!ctx.deadline_ms.has_value()) {
+  if (!ctx.deadline_ms().has_value()) {
     return fallback_ms;
   }
   using namespace std::chrono;
   const std::int64_t now =
       duration_cast<milliseconds>(steady_clock::now().time_since_epoch())
           .count();
-  const std::int64_t left = *ctx.deadline_ms - now;
+  const std::int64_t left = *ctx.deadline_ms() - now;
   return left > 0 ? left : 1;
 }
 
@@ -758,8 +758,14 @@ Result<Page<SearchHit>> NeteaseLibrary::search(const SearchQuery &query,
     }
   };
 
+  if (ctx.stopped()) {
+    return R::failure(ctx.stop_error());
+  }
   if (want_tracks) {
     auto page_result = client->search_songs(query.text, limit, offset, ctx);
+    if (ctx.stopped()) {
+      return R::failure(ctx.stop_error());
+    }
     if (!page_result.ok()) {
       note_error(page_result.error());
     } else {
@@ -796,8 +802,14 @@ Result<Page<SearchHit>> NeteaseLibrary::search(const SearchQuery &query,
     }
   }
 
+  if (ctx.stopped()) {
+    return R::failure(ctx.stop_error());
+  }
   if (want_albums) {
     auto page_result = client->search_albums(query.text, limit, offset, ctx);
+    if (ctx.stopped()) {
+      return R::failure(ctx.stop_error());
+    }
     if (!page_result.ok()) {
       note_error(page_result.error());
     } else {
@@ -829,8 +841,14 @@ Result<Page<SearchHit>> NeteaseLibrary::search(const SearchQuery &query,
     }
   }
 
+  if (ctx.stopped()) {
+    return R::failure(ctx.stop_error());
+  }
   if (want_artists) {
     auto page_result = client->search_artists(query.text, limit, offset, ctx);
+    if (ctx.stopped()) {
+      return R::failure(ctx.stop_error());
+    }
     if (!page_result.ok()) {
       note_error(page_result.error());
     } else {
@@ -1396,6 +1414,9 @@ Result<Playlist> NeteaseLibrary::get_playlist(const PlaylistRef &ref,
   constexpr int kMaxPages = 20;
   const std::int64_t total = detail.value().track_count;
   for (int page_index = 0; page_index < kMaxPages; ++page_index) {
+    if (ctx.stopped()) {
+      return R::failure(ctx.stop_error());
+    }
     const std::int64_t offset =
         static_cast<std::int64_t>(page_index) * kPageSize;
     if (total > 0 && offset >= total) {
@@ -1403,6 +1424,9 @@ Result<Playlist> NeteaseLibrary::get_playlist(const PlaylistRef &ref,
     }
     auto fetched = client->playlist_tracks(id.value(), kPageSize,
                                            static_cast<int>(offset), ctx);
+    if (ctx.stopped()) {
+      return R::failure(ctx.stop_error());
+    }
     if (!fetched.ok()) {
       // 已经拿到的部分仍然有价值；首屏失败才整体失败。
       if (playlist.tracks.empty()) {

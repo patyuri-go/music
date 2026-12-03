@@ -1,7 +1,18 @@
 #include "http_server.h"
 
+#include "http_api_pool.h"
+#include "media_library/error.h"
+#include "media_library/request_cancel.h"
+
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <utility>
 
 namespace http_server {
 namespace {
@@ -41,6 +52,149 @@ std::string decodeComponent(const std::string &in, bool plus_is_space) {
     out.push_back(c);
   }
   return out;
+}
+
+// ------------------------------------------------------------------ API 池
+
+std::mutex g_pool_mutex;
+std::shared_ptr<http_api_pool::Pool> g_request_pool;
+std::atomic<int> g_request_timeout_ms{30000};
+
+constexpr const char *kCancelAttribute = "musicd.request_cancel";
+
+ResponsePtr minimal_error(int status, media_library::ErrorCode code,
+                          const char *message, bool retry_after = false) {
+  std::string body = "{\"code\":\"";
+  body.append(media_library::error_code_name(code));
+  body.append("\",\"message\":\"");
+  body.append(message);
+  body.append("\"}");
+  auto response =
+      textResponse(status, std::move(body), "application/json; charset=utf-8");
+  if (retry_after) {
+    response->addHeader("Retry-After", "1");
+  }
+  return response;
+}
+
+ResponsePtr timeout_response() {
+  return minimal_error(504, media_library::ErrorCode::Timeout,
+                       "request deadline exceeded");
+}
+
+ResponsePtr busy_response() {
+  return minimal_error(503, media_library::ErrorCode::ProviderUnavailable,
+                       "request pool is full", true);
+}
+
+ResponsePtr internal_response() {
+  return minimal_error(500, media_library::ErrorCode::Internal,
+                       "internal server error");
+}
+
+struct BlockingState {
+  std::shared_ptr<media_library::RequestCancel> cancel;
+  std::weak_ptr<trantor::TcpConnection> connection;
+  trantor::EventLoop *loop = nullptr;
+  trantor::TimerId timer = 0;
+  std::mutex mutex;
+  bool done = false;
+  std::function<void(const ResponsePtr &)> callback;
+};
+
+// 恰好一次：先置 done，再取消 timer，最后在锁外回调。
+// 断连时 response 为空：Drogon 的连接已经没了，不再调用业务 callback
+// （其包装层会无条件解引用响应），只释放闭包；定时器先到则回 504。
+void finish_blocking(const std::shared_ptr<BlockingState> &state,
+                     ResponsePtr response) {
+  std::function<void(const ResponsePtr &)> callback;
+  trantor::EventLoop *loop = nullptr;
+  trantor::TimerId timer = 0;
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (state->done) {
+      return;
+    }
+    state->done = true;
+    callback = std::move(state->callback);
+    loop = state->loop;
+    state->loop = nullptr;
+    timer = state->timer;
+    state->timer = 0;
+  }
+  if (loop != nullptr && timer != 0) {
+    loop->invalidateTimer(timer);
+  }
+  if (callback && response) {
+    callback(response);
+  }
+}
+
+void arm_disconnect_timer(const std::shared_ptr<BlockingState> &state) {
+  const std::shared_ptr<trantor::TcpConnection> connection =
+      state->connection.lock();
+  if (!connection) {
+    return;
+  }
+  trantor::EventLoop *loop = connection->getLoop();
+  if (loop == nullptr) {
+    return;
+  }
+
+  std::weak_ptr<BlockingState> weak = state;
+  const trantor::TimerId id = loop->runEvery(0.05, [weak]() {
+    const std::shared_ptr<BlockingState> current = weak.lock();
+    if (!current) {
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(current->mutex);
+      if (current->done) {
+        return;
+      }
+    }
+
+    // connected() 只能在本连接的 IO 线程读；timer 就挂在同一个 loop 上。
+    const std::shared_ptr<trantor::TcpConnection> conn =
+        current->connection.lock();
+    if (!conn || !conn->connected()) {
+      if (current->cancel->cancel(media_library::StopReason::ClientGone)) {
+        LOG_DEBUG << "client disconnected before response";
+      }
+      finish_blocking(current, nullptr);
+      return;
+    }
+
+    // 先显式置位再取原因，保证 warn 只在首次到期时记一次。
+    if (current->cancel->expired()) {
+      if (current->cancel->cancel(media_library::StopReason::Deadline)) {
+        LOG_WARN << "request deadline exceeded";
+      }
+    }
+    if (current->cancel->should_stop()) {
+      if (current->cancel->reason() == media_library::StopReason::Deadline) {
+        finish_blocking(current, timeout_response());
+      } else {
+        finish_blocking(current, nullptr);
+      }
+    }
+  });
+
+  // timer 可能已经触发并完成（极端调度），此时立即撤销。
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (state->done) {
+      loop->invalidateTimer(id);
+      return;
+    }
+    state->loop = loop;
+    state->timer = id;
+  }
+}
+
+ResponsePtr stop_response(media_library::StopReason reason) {
+  return reason == media_library::StopReason::Deadline ? timeout_response()
+                                                       : nullptr;
 }
 
 } // namespace
@@ -176,5 +330,102 @@ void setWorkerThreads(std::size_t count) {
 void setQuietLogging() {
   drogon::app().setLogLevel(trantor::Logger::kWarn);
 }
+
+std::shared_ptr<media_library::RequestCancel>
+requestCancel(const RequestPtr &req) {
+  if (!req || !req->attributes()) {
+    return nullptr;
+  }
+  return req->attributes()
+      ->get<std::shared_ptr<media_library::RequestCancel>>(kCancelAttribute);
+}
+
+void startRequestPool(int workers, int queue, int request_timeout_ms) {
+  auto fresh = std::make_shared<http_api_pool::Pool>(workers, queue);
+  std::shared_ptr<http_api_pool::Pool> old;
+  {
+    std::lock_guard<std::mutex> lock(g_pool_mutex);
+    old = std::move(g_request_pool);
+    g_request_pool = std::move(fresh);
+    g_request_timeout_ms.store(request_timeout_ms);
+  }
+  if (old) {
+    old->stop();
+  }
+}
+
+void stopRequestPool() {
+  std::shared_ptr<http_api_pool::Pool> old;
+  {
+    std::lock_guard<std::mutex> lock(g_pool_mutex);
+    old = std::move(g_request_pool);
+  }
+  if (old) {
+    old->stop();
+  }
+}
+
+namespace detail {
+
+void run_blocking(const RequestPtr &req,
+                  std::function<void(const ResponsePtr &)> &&callback,
+                  std::function<ResponsePtr()> &&task) {
+  auto state = std::make_shared<BlockingState>();
+  state->callback = std::move(callback);
+  if (req) {
+    state->connection = req->getConnectionPtr();
+  }
+
+  const int timeout_ms = g_request_timeout_ms.load();
+  std::optional<std::int64_t> deadline;
+  if (timeout_ms > 0) {
+    deadline = media_library::monotonic_ms() + timeout_ms;
+  }
+  state->cancel = std::make_shared<media_library::RequestCancel>(deadline);
+  if (req && req->attributes()) {
+    // 业务 handler 通过 context_of(req) 取同一个令牌。
+    req->attributes()->insert(kCancelAttribute, state->cancel);
+  }
+
+  arm_disconnect_timer(state);
+
+  std::shared_ptr<http_api_pool::Pool> pool;
+  {
+    std::lock_guard<std::mutex> lock(g_pool_mutex);
+    pool = g_request_pool;
+  }
+  if (!pool) {
+    finish_blocking(state, busy_response());
+    return;
+  }
+
+  auto job = [state, task = std::move(task)]() mutable {
+    // 任务可能在队列里等到过期：此时不再执行 handler，直接回 Timeout。
+    if (state->cancel->expired() &&
+        state->cancel->cancel(media_library::StopReason::Deadline)) {
+      LOG_WARN << "request deadline exceeded while queued";
+    }
+    if (state->cancel->should_stop()) {
+      finish_blocking(state, stop_response(state->cancel->reason()));
+      return;
+    }
+    ResponsePtr response;
+    try {
+      response = task();
+    } catch (const std::exception &) {
+      response = internal_response();
+    } catch (...) {
+      response = internal_response();
+    }
+    finish_blocking(state, std::move(response));
+  };
+
+  if (!pool->submit(std::move(job))) {
+    // 队列满：提交者不等待，直接让 HTTP 层回 503 + Retry-After。
+    finish_blocking(state, busy_response());
+  }
+}
+
+} // namespace detail
 
 } // namespace http_server

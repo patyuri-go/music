@@ -501,6 +501,7 @@ PageRequest page_of(const http_server::RequestPtr &req) {
 
 CallContext context_of(const http_server::RequestPtr &req) {
   CallContext ctx;
+  ctx.cancel = http_server::requestCancel(req);
   if (const std::optional<std::string> locale = text_param(req, "locale");
       locale.has_value()) {
     ctx.locale = *locale;

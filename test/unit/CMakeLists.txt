@@ -15,6 +15,9 @@ add_executable(unit_tests
   ./json_util_test.cpp
   ./router_test.cpp
   ./registry_test.cpp
+  ./request_cancel_test.cpp
+  ./http_api_pool_test.cpp
+  ./http_blocking_test.cpp
   ./byte_stream_test.cpp
   ./http_stream_buffer_test.cpp
   ./stream_plan_test.cpp
@@ -30,6 +33,8 @@ add_executable(unit_tests
   ${PROJECT_SOURCE_DIR}/src/db.cpp
   ${PROJECT_SOURCE_DIR}/src/db/session.cpp
   ${PROJECT_SOURCE_DIR}/src/db/soci_session.cpp
+  ${PROJECT_SOURCE_DIR}/src/http_api_pool.cpp
+  ${PROJECT_SOURCE_DIR}/src/http_server.cpp
   ${PROJECT_SOURCE_DIR}/src/media_library/source_ref.cpp
   ${PROJECT_SOURCE_DIR}/src/routing/aspect.cpp
   ${PROJECT_SOURCE_DIR}/src/runtime/registry.cpp
@@ -55,6 +60,7 @@ target_include_directories(unit_tests PRIVATE
 
 target_link_libraries(unit_tests PRIVATE
   GTest::gtest_main
+  Drogon::Drogon
   JsonCpp::JsonCpp
   pugixml::pugixml
   CURL::libcurl

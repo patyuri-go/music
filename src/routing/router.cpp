@@ -325,8 +325,7 @@ bool Router::should_fall_back(ErrorCode code) noexcept {
 // ---------------------------------------------------------------------------
 
 Result<Track> Router::get_track(const TrackRef &ref, const CallContext &ctx) {
-  auto lease = registry_->acquire(ref.library_id, CapabilityId::CatalogRead, now_ms(),
-                              ctx.deadline_ms);
+  auto lease = registry_->acquire(ref.library_id, CapabilityId::CatalogRead, now_ms(), ctx);
   if (!lease.ok()) {
     return Result<Track>::failure(lease.error());
   }
@@ -350,8 +349,7 @@ Result<Track> Router::get_track(const TrackRef &ref, const CallContext &ctx) {
 }
 
 Result<Album> Router::get_album(const AlbumRef &ref, const CallContext &ctx) {
-  auto lease = registry_->acquire(ref.library_id, CapabilityId::CatalogRead, now_ms(),
-                              ctx.deadline_ms);
+  auto lease = registry_->acquire(ref.library_id, CapabilityId::CatalogRead, now_ms(), ctx);
   if (!lease.ok()) {
     return Result<Album>::failure(lease.error());
   }
@@ -376,8 +374,7 @@ Result<Album> Router::get_album(const AlbumRef &ref, const CallContext &ctx) {
 
 Result<Artist> Router::get_artist(const ArtistRef &ref,
                                   const CallContext &ctx) {
-  auto lease = registry_->acquire(ref.library_id, CapabilityId::CatalogRead, now_ms(),
-                              ctx.deadline_ms);
+  auto lease = registry_->acquire(ref.library_id, CapabilityId::CatalogRead, now_ms(), ctx);
   if (!lease.ok()) {
     return Result<Artist>::failure(lease.error());
   }
@@ -403,8 +400,7 @@ Result<Artist> Router::get_artist(const ArtistRef &ref,
 Result<Page<Track>> Router::list_album_tracks(const AlbumRef &ref,
                                               const PageRequest &page,
                                               const CallContext &ctx) {
-  auto lease = registry_->acquire(ref.library_id, CapabilityId::CatalogRead, now_ms(),
-                              ctx.deadline_ms);
+  auto lease = registry_->acquire(ref.library_id, CapabilityId::CatalogRead, now_ms(), ctx);
   if (!lease.ok()) {
     return Result<Page<Track>>::failure(lease.error());
   }
@@ -430,8 +426,7 @@ Result<Page<Track>> Router::list_album_tracks(const AlbumRef &ref,
 Result<Page<Album>> Router::list_artist_albums(const ArtistRef &ref,
                                                const PageRequest &page,
                                                const CallContext &ctx) {
-  auto lease = registry_->acquire(ref.library_id, CapabilityId::CatalogRead, now_ms(),
-                              ctx.deadline_ms);
+  auto lease = registry_->acquire(ref.library_id, CapabilityId::CatalogRead, now_ms(), ctx);
   if (!lease.ok()) {
     return Result<Page<Album>>::failure(lease.error());
   }
@@ -458,8 +453,7 @@ Result<Page<Album>> Router::list_artist_albums(const ArtistRef &ref,
 // 歌单读取走 PlaylistRead 能力，不走 CatalogReader。
 Result<Playlist> Router::get_playlist(const PlaylistRef &ref,
                                       const CallContext &ctx) {
-  auto lease = registry_->acquire(ref.library_id, CapabilityId::PlaylistRead, now_ms(),
-                              ctx.deadline_ms);
+  auto lease = registry_->acquire(ref.library_id, CapabilityId::PlaylistRead, now_ms(), ctx);
   if (!lease.ok()) {
     return Result<Playlist>::failure(lease.error());
   }
@@ -485,8 +479,7 @@ Result<Playlist> Router::get_playlist(const PlaylistRef &ref,
 Result<Page<Playlist>> Router::list_playlists(const std::string &library_id,
                                               const PageRequest &page,
                                               const CallContext &ctx) {
-  auto lease = registry_->acquire(library_id, CapabilityId::PlaylistRead, now_ms(),
-                              ctx.deadline_ms);
+  auto lease = registry_->acquire(library_id, CapabilityId::PlaylistRead, now_ms(), ctx);
   if (!lease.ok()) {
     return Result<Page<Playlist>>::failure(lease.error());
   }
@@ -513,8 +506,7 @@ Result<Page<Playlist>> Router::list_playlists(const std::string &library_id,
 Result<Page<SearchHit>> Router::search_in(const std::string &library_id,
                                           const SearchQuery &query,
                                           const CallContext &ctx) {
-  auto lease = registry_->acquire(library_id, CapabilityId::Search, now_ms(),
-                              ctx.deadline_ms);
+  auto lease = registry_->acquire(library_id, CapabilityId::Search, now_ms(), ctx);
   if (!lease.ok()) {
     return Result<Page<SearchHit>>::failure(lease.error());
   }
@@ -659,8 +651,8 @@ Router::run_candidates(const SourceRef &requested,
   std::optional<Error> last_error;
 
   for (const SourceRef &candidate : candidates) {
-    if (ctx.deadline_ms.has_value() && current_ms() >= *ctx.deadline_ms) {
-      last_error = Error::make(ErrorCode::Timeout, "request deadline exceeded");
+    if (ctx.stopped()) {
+      last_error = ctx.stop_error();
       break;
     }
 
@@ -668,8 +660,7 @@ Router::run_candidates(const SourceRef &requested,
     AspectAttempt attempt;
     attempt.library_id = candidate.library_id;
 
-    auto lease = registry_->acquire(candidate.library_id, capability_for(aspect), now_ms(),
-                           ctx.deadline_ms);
+    auto lease = registry_->acquire(candidate.library_id, capability_for(aspect), now_ms(), ctx);
     if (!lease.ok()) {
       attempt.ok = false;
       attempt.error = lease.error().code;
@@ -735,8 +726,8 @@ Router::run_aspect_best(const SourceRef &ref, Aspect aspect,
   bool has_value = false;
 
   for (const SourceRef &candidate : candidates) {
-    if (ctx.deadline_ms.has_value() && current_ms() >= *ctx.deadline_ms) {
-      last_error = Error::make(ErrorCode::Timeout, "request deadline exceeded");
+    if (ctx.stopped()) {
+      last_error = ctx.stop_error();
       break;
     }
 
@@ -745,7 +736,7 @@ Router::run_aspect_best(const SourceRef &ref, Aspect aspect,
     attempt.library_id = candidate.library_id;
 
     auto lease = registry_->acquire(candidate.library_id, capability_for(aspect),
-                                    now_ms(), ctx.deadline_ms);
+                                    now_ms(), ctx);
     if (!lease.ok()) {
       attempt.ok = false;
       attempt.error = lease.error().code;
@@ -1055,6 +1046,9 @@ Result<AggregatedPage<SearchHit>> Router::search(const SearchQuery &query,
   int remaining_skip = skip;
   std::size_t index = 0;
   while (index < candidates.size()) {
+    if (ctx.stopped()) {
+      return Result<AggregatedPage<SearchHit>>::failure(ctx.stop_error());
+    }
     const std::size_t tier = tier_of.at(candidates[index].library_id);
     std::size_t group_end = index + 1;
     while (group_end < candidates.size() &&
@@ -1084,7 +1078,7 @@ Result<AggregatedPage<SearchHit>> Router::search(const SearchQuery &query,
       }
 
       auto lease = registry_->acquire(library_id, CapabilityId::Search,
-                                      now_ms(), ctx.deadline_ms);
+                                      now_ms(), ctx);
       if (!lease.ok()) {
         status.state = source_state_from(lease.error().code);
         status.error = lease.error();
@@ -1112,6 +1106,14 @@ Result<AggregatedPage<SearchHit>> Router::search(const SearchQuery &query,
       std::optional<std::string> source_cursor;
       bool source_ok = true;
       while (collected < want) {
+        if (ctx.stopped()) {
+          source_ok = false;
+          const Error stop = ctx.stop_error();
+          status.state = source_state_from(stop.code);
+          status.error = stop;
+          failures.push_back(stop);
+          break;
+        }
         SearchQuery part = query;
         part.page.cursor = source_cursor;
         part.page.offset = 0;
@@ -1171,6 +1173,12 @@ Result<AggregatedPage<SearchHit>> Router::search(const SearchQuery &query,
         lease.value().finish(status.error);
       }
       statuses[library_id] = std::move(status);
+
+      // 客户端已经走了或预算耗尽：不再查后面的来源，把释放与状态收尾
+      // 留给上面的 finish()，然后如实返回停止原因。
+      if (ctx.stopped()) {
+        return Result<AggregatedPage<SearchHit>>::failure(ctx.stop_error());
+      }
 
       if (static_cast<int>(tier_items.size()) >= needed) {
         // 本层后面的库排在这个前缀之后，不需要查。

@@ -186,7 +186,7 @@ TEST(RegistryTest, RegistryOwnsLibraryUntilRemoved) {
 TEST(RegistryTest, AcquireUnknownIdIsInvalidRequest) {
   const auto registry = make_library_registry();
   const auto result =
-      registry->acquire("missing", CapabilityId::CatalogRead, 0, std::nullopt);
+      registry->acquire("missing", CapabilityId::CatalogRead, 0, media_library::CallContext{});
   ASSERT_FALSE(result.ok());
   EXPECT_EQ(result.error().code, ErrorCode::InvalidRequest);
   EXPECT_EQ(result.error().library_id, "missing");
@@ -196,7 +196,7 @@ TEST(RegistryTest, AcquireUnknownIdIsInvalidRequest) {
 TEST(RegistryTest, AcquireEmptyIdIsInvalidRequest) {
   const auto registry = make_library_registry();
   const auto result =
-      registry->acquire("", CapabilityId::CatalogRead, 0, std::nullopt);
+      registry->acquire("", CapabilityId::CatalogRead, 0, media_library::CallContext{});
   ASSERT_FALSE(result.ok());
   EXPECT_EQ(result.error().code, ErrorCode::InvalidRequest);
 }
@@ -207,7 +207,7 @@ TEST(RegistryTest, LeaseSurvivesRemove) {
   auto library = makeFakeLibrary("lib-a", {CapabilityId::CatalogRead});
   ASSERT_TRUE(registry->add(library, registrationFor("lib-a")).ok());
 
-  auto lease = registry->acquire("lib-a", CapabilityId::CatalogRead, 0, std::nullopt);
+  auto lease = registry->acquire("lib-a", CapabilityId::CatalogRead, 0, media_library::CallContext{});
   ASSERT_TRUE(lease.ok());
   EXPECT_TRUE(lease.value().holds());
   ASSERT_NE(lease.value().library(), nullptr);
@@ -232,9 +232,9 @@ TEST(RegistryTest, LeaseFinishIsIdempotent) {
   registration.limits.max_concurrency = 2;
   ASSERT_TRUE(registry->add(library, registration).ok());
 
-  auto lease_a = registry->acquire("lib-a", CapabilityId::CatalogRead, 0, std::nullopt);
+  auto lease_a = registry->acquire("lib-a", CapabilityId::CatalogRead, 0, media_library::CallContext{});
   ASSERT_TRUE(lease_a.ok());
-  auto lease_b = registry->acquire("lib-a", CapabilityId::CatalogRead, 0, std::nullopt);
+  auto lease_b = registry->acquire("lib-a", CapabilityId::CatalogRead, 0, media_library::CallContext{});
   ASSERT_TRUE(lease_b.ok()); // 两个名额都已占用
 
   // 第一次 finish 归还一个名额；第二次必须是 no-op。
@@ -244,13 +244,16 @@ TEST(RegistryTest, LeaseFinishIsIdempotent) {
   EXPECT_FALSE(lease_a.value().holds());
 
   // 只归还了一个名额，所以还能再借到一个。
-  auto lease_c = registry->acquire("lib-a", CapabilityId::CatalogRead, 0, std::nullopt);
+  auto lease_c = registry->acquire("lib-a", CapabilityId::CatalogRead, 0, media_library::CallContext{});
   ASSERT_TRUE(lease_c.ok());
 
   // 名额此时已满；给一个已经过去的 deadline，应立即超时。
   // 若第二次 finish 重复归还，这里会错误地借到名额。
+  media_library::CallContext expired;
+  expired.cancel =
+      std::make_shared<media_library::RequestCancel>(std::int64_t{0});
   const auto blocked =
-      registry->acquire("lib-a", CapabilityId::CatalogRead, 0, std::int64_t{0});
+      registry->acquire("lib-a", CapabilityId::CatalogRead, 0, expired);
   ASSERT_FALSE(blocked.ok());
   EXPECT_EQ(blocked.error().code, ErrorCode::Timeout);
 }

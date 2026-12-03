@@ -80,14 +80,14 @@ std::string mime_for(const std::string &format) {
 // 至少 1ms，避免 deadline 已过时把 0 传给 libcurl（0 表示不限制）。
 std::int64_t open_timeout_for(const CallContext &ctx,
                               std::int64_t fallback_ms) {
-  if (!ctx.deadline_ms.has_value()) {
+  if (!ctx.deadline_ms().has_value()) {
     return fallback_ms;
   }
   using namespace std::chrono;
   const std::int64_t now =
       duration_cast<milliseconds>(steady_clock::now().time_since_epoch())
           .count();
-  const std::int64_t left = *ctx.deadline_ms - now;
+  const std::int64_t left = *ctx.deadline_ms() - now;
   return left > 0 ? left : 1;
 }
 

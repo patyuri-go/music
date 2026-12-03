@@ -136,6 +136,17 @@ struct HttpStreamConfig {
   int upstream_buffer_bytes{1024 * 1024};
 };
 
+// 会阻塞的 HTTP API handler 专用池（搜索、歌单、详情、歌词等）。
+//
+// 与音频/封面池隔离：慢的元数据查询不挤占字节流线程，反之亦然。
+// 队列满时立即 503；排队或执行超过请求预算时回 504。
+struct HttpApiPoolConfig {
+  // 整个请求的预算（从 HTTP 入口开始算，含排队）。0 表示不设预算。
+  int request_timeout_ms{30000};
+  int request_workers{8};
+  int request_queue{256};
+};
+
 // 主库配置。主库只支持 PostgreSQL；SQLite 仅用于本地缓存库
 // （见 db::openSqliteSession）。
 struct DatabaseConfig {
@@ -155,6 +166,7 @@ struct Config {
   SubsonicConfig subsonic;
   ImageCacheConfig image_cache;
   HttpStreamConfig http_stream;
+  HttpApiPoolConfig http_api_pool;
   LocalLibraryConfig local;
   NeteaseConfig netease;
   // 每个方面一条顺序；数组顺序无意义。未配置的方面走内建顺序。

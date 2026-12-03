@@ -2,6 +2,7 @@
 
 #include "http_client.h"
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -17,6 +18,13 @@ namespace {
 std::int64_t now_ms() {
   using namespace std::chrono;
   return duration_cast<milliseconds>(system_clock::now().time_since_epoch())
+      .count();
+}
+
+// 与 RequestCancel 的 deadline 同一时基。
+std::int64_t monotonic_ms() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
       .count();
 }
 
@@ -87,18 +95,35 @@ public:
       const std::string &path,
       const std::vector<std::pair<std::string, std::string>> &query,
       const media_library::CallContext &ctx) override {
-    (void)ctx;
-    // http_client::Client 内部固定 30s 超时，timeout_ms 暂未生效：
-    // 真的超时控制要等 N2 换成自己的 asio 客户端。
-    (void)timeout_ms_;
+    if (ctx.stopped()) {
+      return media_library::Result<std::string>::failure(ctx.stop_error());
+    }
+
+    std::int64_t timeout_ms = timeout_ms_ > 0 ? timeout_ms_ : 0;
+    if (const std::optional<std::int64_t> deadline = ctx.deadline_ms();
+        deadline.has_value()) {
+      const std::int64_t left = *deadline - monotonic_ms();
+      if (left <= 0) {
+        ctx.stopped();
+        return media_library::Result<std::string>::failure(ctx.stop_error());
+      }
+      // 单次上游超时与整请求预算取较早者：不能拿 30s 去赌只剩 2s 的预算。
+      if (timeout_ms <= 0 || left < timeout_ms) {
+        timeout_ms = left;
+      }
+    }
 
     std::string target = path_prefix_;
     target.append(path);
     target.push_back('?');
     target.append(build_query(query));
 
+    const http_client::CancelHook cancelled = [&ctx] { return ctx.stopped(); };
     const http_client::Response response =
-        client_.request("GET", target, {}, std::string());
+        client_.request("GET", target, {}, std::string(), cancelled, timeout_ms);
+    if (response.status == 0 && ctx.stopped()) {
+      return media_library::Result<std::string>::failure(ctx.stop_error());
+    }
     if (response.status != 200) {
       return media_library::Result<std::string>::failure(
           http_error(response.status, path));
@@ -114,12 +139,6 @@ private:
 
 // 节流装饰器：一个实例只服务一个库。
 // 时间基准用 steady_clock——间隔是「等了多久」，不受系统时间调整影响。
-std::int64_t monotonic_ms() {
-  return std::chrono::duration_cast<std::chrono::milliseconds>(
-             std::chrono::steady_clock::now().time_since_epoch())
-      .count();
-}
-
 class ThrottledTransport final : public NeteaseTransport {
 public:
   ThrottledTransport(std::shared_ptr<NeteaseTransport> inner,
@@ -141,7 +160,7 @@ public:
     // 两道闸门都按「真实请求」计数，所以必须在 inner_->get() 之外持锁。
     // 先等名额再等间隔：占着名额干等间隔会无谓压低并行度。
     if (!acquire_slot(ctx)) {
-      return media_library::Result<std::string>::failure(deadline_error());
+      return media_library::Result<std::string>::failure(ctx.stop_error());
     }
     media_library::Result<std::string> result = inner_->get(path, query, ctx);
     release_slot();
@@ -149,67 +168,36 @@ public:
   }
 
 private:
-  media_library::Error deadline_error() const {
-    media_library::Error error = media_library::Error::make(
-        media_library::ErrorCode::Timeout, "netease request deadline exceeded");
-    error.retryable = true;
-    return error;
-  }
-
   // 拿名额 + 等到允许发起的时刻；成功时时间线已推到下一次。
+  // 返回 false 表示 ctx 已停止，原因由调用方通过 ctx.stop_error() 取。
   bool acquire_slot(const media_library::CallContext &ctx) {
     std::unique_lock<std::mutex> lock(mutex_);
-    const std::int64_t deadline =
-        ctx.deadline_ms.has_value() ? *ctx.deadline_ms : -1;
 
-    const auto too_late = [this, deadline]() {
-      return deadline >= 0 && monotonic_ms() >= deadline;
-    };
-    const auto wait_until = [this, &lock, deadline](std::int64_t target) {
-      if (deadline >= 0 && deadline < target) {
-        return false;
-      }
-      return cv_.wait_until(
-          lock,
-          std::chrono::steady_clock::time_point(
-              std::chrono::milliseconds(target)),
-          [this, deadline, target]() {
-            // 名额空出来或间隔到点都可能提前醒；deadline 先到就直接放弃。
-            if (deadline >= 0 && monotonic_ms() >= deadline) {
-              return true;
-            }
-            const bool slot_free =
-                max_concurrency_ == 0 || in_flight_ < max_concurrency_;
-            const bool time_reached = monotonic_ms() >= target;
-            return slot_free && time_reached;
-          });
-    };
+    // 令牌没有回调，只能小步醒来检查；50ms 足够及时释放 worker。
+    constexpr std::int64_t kPollMs = 50;
 
     while (max_concurrency_ > 0 && in_flight_ >= max_concurrency_) {
-      if (too_late()) {
+      if (ctx.stopped()) {
         return false;
       }
-      // 名额释放时会 notify_all，这里不需要额外的时间上界：
-      // 上面的谓词在 deadline 到点后自己会返回 true。
-      cv_.wait(lock, [this, &too_late]() {
-        if (too_late()) {
-          return true;
-        }
-        return max_concurrency_ == 0 || in_flight_ < max_concurrency_;
-      });
-      if (too_late()) {
-        return false;
-      }
+      cv_.wait_for(lock, std::chrono::milliseconds(kPollMs));
+    }
+    if (ctx.stopped()) {
+      return false;
     }
 
+    while (min_interval_ms_ > 0 && monotonic_ms() < next_allowed_ms_) {
+      if (ctx.stopped()) {
+        return false;
+      }
+      const std::int64_t left = next_allowed_ms_ - monotonic_ms();
+      cv_.wait_for(lock,
+                   std::chrono::milliseconds(std::min(left, kPollMs)));
+    }
+    if (ctx.stopped()) {
+      return false;
+    }
     if (min_interval_ms_ > 0) {
-      const std::int64_t target = next_allowed_ms_;
-      if (!wait_until(target)) {
-        return false;
-      }
-      if (too_late()) {
-        return false;
-      }
       // 现在允许发起：把时间线推到「本次发起时刻 + 间隔」。
       next_allowed_ms_ = monotonic_ms() + min_interval_ms_;
     }

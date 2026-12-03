@@ -177,6 +177,9 @@ PlaylistDirectory::list_playlists(const PageRequest &page,
     if (entry.done) {
       continue;
     }
+    if (ctx.stopped()) {
+      return Result<RoutedPage<Playlist>>::failure(ctx.stop_error());
+    }
 
     SourceStatus status;
     status.library_id = entry.library_id;
@@ -186,8 +189,7 @@ PlaylistDirectory::list_playlists(const PageRequest &page,
     // has_more 永远为真，客户端会在同一页上无限翻下去。
     // 下一次从头（游标为空）的请求会重新尝试它。
     auto lease = registry_->acquire(entry.library_id,
-                                    CapabilityId::PlaylistRead, current_ms(),
-                                    ctx.deadline_ms);
+                                    CapabilityId::PlaylistRead, current_ms(), ctx);
     if (!lease.ok()) {
       entry.done = true;
       status.state = source_state_from(lease.error().code);
@@ -218,6 +220,10 @@ PlaylistDirectory::list_playlists(const PageRequest &page,
     Result<Page<Playlist>> result = reader->get().list_playlists(slice, ctx);
     status.elapsed_ms = current_ms() - started;
 
+    if (ctx.stopped()) {
+      lease.value().finish(ctx.stop_error());
+      return Result<RoutedPage<Playlist>>::failure(ctx.stop_error());
+    }
     if (!result.ok()) {
       lease.value().finish(result.error());
       entry.done = true;
@@ -287,7 +293,7 @@ PlaylistDirectory::get_playlist(const PlaylistRef &ref,
   }
 
   auto lease = registry_->acquire(ref.library_id, CapabilityId::PlaylistRead,
-                                  current_ms(), ctx.deadline_ms);
+                                  current_ms(), ctx);
   if (!lease.ok()) {
     return Result<Sourced<Playlist>>::failure(lease.error());
   }
@@ -302,6 +308,10 @@ PlaylistDirectory::get_playlist(const PlaylistRef &ref,
   }
 
   Result<Playlist> result = reader->get().get_playlist(ref, ctx);
+  if (ctx.stopped()) {
+    lease.value().finish(ctx.stop_error());
+    return Result<Sourced<Playlist>>::failure(ctx.stop_error());
+  }
   if (!result.ok()) {
     lease.value().finish(result.error());
     return Result<Sourced<Playlist>>::failure(result.error());

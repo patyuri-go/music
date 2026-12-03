@@ -72,6 +72,7 @@ add_executable(musicd
   ./src/http_stream_buffer.cpp
   ./src/http_util.cpp
   ./src/http_server.cpp
+  ./src/http_api_pool.cpp
   ./src/storage_client.cpp
   ./src/musicd.cpp
   ./src/media_library/source_ref.cpp

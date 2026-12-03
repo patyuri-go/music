@@ -336,6 +336,22 @@ const Config &load(const std::string &file) {
       }
     }
 
+    if (json.isMember("http_api_pool")) {
+      const auto &pool = json["http_api_pool"];
+      if (pool.isMember("request_timeout_ms")) {
+        loaded.http_api_pool.request_timeout_ms =
+            static_cast<int>(pool["request_timeout_ms"].asInt64());
+      }
+      if (pool.isMember("request_workers")) {
+        loaded.http_api_pool.request_workers =
+            static_cast<int>(pool["request_workers"].asInt64());
+      }
+      if (pool.isMember("request_queue")) {
+        loaded.http_api_pool.request_queue =
+            static_cast<int>(pool["request_queue"].asInt64());
+      }
+    }
+
     // 媒体库：本地库只允许一个；网易云库最多一个；出现未知 type 直接报错。
     if (json.isMember("libraries")) {
       const auto &libs = json["libraries"];
@@ -655,6 +671,24 @@ const Config &load(const std::string &file) {
     throw std::runtime_error(
         "http_stream.upstream_buffer_bytes 超出范围 (65536-268435456): " +
         std::to_string(loaded.http_stream.upstream_buffer_bytes));
+  }
+  if (loaded.http_api_pool.request_timeout_ms < 0 ||
+      loaded.http_api_pool.request_timeout_ms > 600000) {
+    throw std::runtime_error(
+        "http_api_pool.request_timeout_ms 超出范围 (0-600000): " +
+        std::to_string(loaded.http_api_pool.request_timeout_ms));
+  }
+  if (loaded.http_api_pool.request_workers < 1 ||
+      loaded.http_api_pool.request_workers > 64) {
+    throw std::runtime_error(
+        "http_api_pool.request_workers 超出范围 (1-64): " +
+        std::to_string(loaded.http_api_pool.request_workers));
+  }
+  if (loaded.http_api_pool.request_queue < 1 ||
+      loaded.http_api_pool.request_queue > 10000) {
+    throw std::runtime_error(
+        "http_api_pool.request_queue 超出范围 (1-10000): " +
+        std::to_string(loaded.http_api_pool.request_queue));
   }
   if (loaded.netease.id != kNeteaseLibraryId) {
     throw std::runtime_error(

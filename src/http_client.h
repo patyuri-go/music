@@ -43,6 +43,9 @@ struct Response {
   std::string header(const std::string &key) const;
 };
 
+// 返回 true 表示调用方已放弃（断连或请求预算耗尽），传输应立即中止。
+using CancelHook = std::function<bool()>;
+
 // 同步 HTTP/1.1 客户端。
 class Client {
 public:
@@ -50,9 +53,13 @@ public:
 
   const Url &base() const { return base_; }
 
+  // `timeout_ms > 0` 限制整个请求（连接 + 传输）的时长；0 用默认值。
+  // `cancelled` 在传输期间被 libcurl 周期性调用，返回 true 即中止。
   Response request(const std::string &method, const std::string &path,
                    const std::vector<std::string> &extra_headers,
-                   const std::string &body);
+                   const std::string &body,
+                   const CancelHook &cancelled = {},
+                   std::int64_t timeout_ms = 0);
 
 private:
   Url base_;

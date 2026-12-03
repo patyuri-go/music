@@ -348,7 +348,7 @@ public:
   Result<LibraryLease> acquire(std::string_view library_id,
                                CapabilityId capability,
                                std::int64_t now_ms,
-                               std::optional<std::int64_t> deadline_ms) override {
+                               const CallContext &ctx) override {
     if (library_id.empty()) {
       return Result<LibraryLease>::failure(
           Error::make(ErrorCode::InvalidRequest, "library id is required"));
@@ -382,8 +382,8 @@ public:
     }
 
     // 5.2.6：并发上限、熔断、限流在这里统一拦截。
-    // 并发上限会排队等待名额，因此这一行可能阻塞；deadline 到了就放弃。
-    const Status admitted = admit(id, now_ms, deadline_ms);
+    // 并发上限会排队等待名额，因此这一行可能阻塞；ctx 停止就放弃。
+    const Status admitted = admit(id, now_ms, ctx);
     if (!admitted.ok()) {
       return Result<LibraryLease>::failure(admitted.error());
     }
@@ -392,7 +392,7 @@ public:
   }
 
   Status admit(std::string_view library_id, std::int64_t now_ms,
-               std::optional<std::int64_t> deadline_ms) override {
+               const CallContext &ctx) override {
     std::unique_lock lock(mutex_);
     note_now_locked(now_ms);
 
@@ -434,6 +434,7 @@ public:
     // 只等「名额」：release() / remove() / shutdown() 都会 notify_all。
     // 每轮都重新查表，避免等待期间条目被移除导致悬空引用。
     const std::string id(library_id);
+    const std::optional<std::int64_t> deadline_ms = ctx.deadline_ms();
     while (true) {
       const auto current = entries_.find(id);
       if (current == entries_.end()) {
@@ -445,20 +446,27 @@ public:
           now_entry.registration.limits.max_concurrency) {
         break;
       }
+      if (ctx.stopped()) {
+        return Status::failure(ctx.stop_error());
+      }
       const auto wake = [this, &id]() { return slot_or_gone_locked(id); };
+      // 取消令牌没有回调，只能周期醒来检查；50ms 对释放 worker 足够，
+      // 也避免把整个请求拖到 30s 的请求预算上限。
+      auto slice = std::chrono::milliseconds(50);
       if (deadline_ms.has_value()) {
         const std::int64_t left = *deadline_ms - lease_now_ms();
-        if (left <= 0 ||
-            !cv_.wait_for(lock, std::chrono::milliseconds(left), wake)) {
+        if (left <= 0) {
           Error error =
               Error::make(ErrorCode::Timeout, "waiting for concurrency slot");
           error.retryable = true;
           error.library_id = id;
           return Status::failure(std::move(error));
         }
-      } else {
-        cv_.wait(lock, wake);
+        if (left < slice.count()) {
+          slice = std::chrono::milliseconds(left);
+        }
       }
+      cv_.wait_for(lock, slice, wake);
       // 醒来后重跑全部「等也没用」的检查，并刷新 now_ms（可能等很久）。
       now_ms = lease_now_ms();
       note_now_locked(now_ms);

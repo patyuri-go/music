@@ -198,6 +198,13 @@ int progress_cb(void *user, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
   return shared->cancelled.load() ? 1 : 0;
 }
 
+// 一次性请求用：user 指向 std::function<bool()>，返回 true 即中止。
+int request_progress_cb(void *user, curl_off_t, curl_off_t, curl_off_t,
+                        curl_off_t) {
+  auto *hook = static_cast<std::function<bool()> *>(user);
+  return (*hook)() ? 1 : 0;
+}
+
 } // namespace
 
 bool isHttpUrl(const std::string &url) {
@@ -290,7 +297,9 @@ std::string Response::header(const std::string &key) const {
 
 Response Client::request(const std::string &method, const std::string &path,
                          const std::vector<std::string> &extra_headers,
-                         const std::string &body) {
+                         const std::string &body,
+                         const CancelHook &cancelled,
+                         std::int64_t timeout_ms) {
   static std::once_flag curl_once;
   std::call_once(curl_once, [] { curl_global_init(CURL_GLOBAL_DEFAULT); });
   Response out;
@@ -326,6 +335,17 @@ Response Client::request(const std::string &method, const std::string &path,
   curl_easy_setopt(handle, CURLOPT_WRITEFUNCTION, append_cb);
   curl_easy_setopt(handle, CURLOPT_WRITEDATA, &out.body);
   setCommonOptions(handle, base_);
+  if (timeout_ms > 0) {
+    curl_easy_setopt(handle, CURLOPT_TIMEOUT_MS,
+                     static_cast<long>(timeout_ms));
+  }
+  // 取消钩子按值拷进局部变量：调用方可能在 request() 返回前就析构原对象。
+  std::function<bool()> cancel = cancelled;
+  if (cancel) {
+    curl_easy_setopt(handle, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(handle, CURLOPT_XFERINFOFUNCTION, request_progress_cb);
+    curl_easy_setopt(handle, CURLOPT_XFERINFODATA, &cancel);
+  }
 
   const CURLcode code = curl_easy_perform(handle);
   if (code == CURLE_OK) {
