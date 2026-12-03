@@ -22,6 +22,7 @@ add_executable(unit_tests
   ./cache_library_test.cpp
   ./artwork_cache_test.cpp
   ./netease_artwork_cache_test.cpp
+  ./netease_live_test.cpp
   ${PROJECT_SOURCE_DIR}/src/api/api-enhanced/client.cpp
   ${PROJECT_SOURCE_DIR}/src/api/api-enhanced/ids.cpp
   ${PROJECT_SOURCE_DIR}/src/api/api-enhanced/transport.cpp
