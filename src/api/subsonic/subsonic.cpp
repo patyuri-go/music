@@ -633,14 +633,12 @@ http_server::ResponsePtr handle_search(const http_server::RequestPtr &req, bool 
     return std::move(*error);
   }
 
-  const char *kind_album = id3 ? "albumID3" : "album";
-  const char *kind_artist = id3 ? "artistID3" : "artist";
-
-  // 集合键名随 search2/search3 变化，obj 名同理。
+  // 集合键名 search2/search3 相同，只有元素形状随 id3 变化：
+  // artist -> ArtistID3、album -> AlbumID3。ID3 是类型名，不是字段名。
   Json::Value result_node;
   result_node["song"] = std::move(songs);
-  result_node[kind_album] = std::move(albums);
-  result_node[kind_artist] = std::move(artists);
+  result_node["album"] = std::move(albums);
+  result_node["artist"] = std::move(artists);
 
   Json::Value payload;
   payload[id3 ? "searchResult3" : "searchResult2"] = std::move(result_node);
