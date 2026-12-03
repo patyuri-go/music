@@ -310,6 +310,11 @@ Response Client::request(const std::string &method, const std::string &path,
   }
   curl_easy_setopt(handle, CURLOPT_URL, url.c_str());
   curl_easy_setopt(handle, CURLOPT_CUSTOMREQUEST, method.c_str());
+  // HEAD 必须显式设 NOBODY：只改 CUSTOMREQUEST 时 libcurl 仍按 GET 等待
+  // 响应体，带 Content-Length 的图片响应会一直等到低速超时才失败。
+  if (method == "HEAD") {
+    curl_easy_setopt(handle, CURLOPT_NOBODY, 1L);
+  }
   if (!body.empty() || method == "POST" || method == "PUT") {
     curl_easy_setopt(handle, CURLOPT_POSTFIELDS, body.data());
     curl_easy_setopt(handle, CURLOPT_POSTFIELDSIZE,
