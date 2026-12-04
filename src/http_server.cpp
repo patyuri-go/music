@@ -340,6 +340,22 @@ requestCancel(const RequestPtr &req) {
       ->get<std::shared_ptr<media_library::RequestCancel>>(kCancelAttribute);
 }
 
+std::shared_ptr<media_library::RequestCancel>
+ensureRequestCancel(const RequestPtr &req,
+                    std::optional<std::int64_t> deadline_ms) {
+  if (!req || !req->attributes()) {
+    return nullptr;
+  }
+  auto existing = requestCancel(req);
+  if (existing != nullptr) {
+    return existing;
+  }
+  auto created =
+      std::make_shared<media_library::RequestCancel>(deadline_ms);
+  req->attributes()->insert(kCancelAttribute, created);
+  return created;
+}
+
 void startRequestPool(int workers, int queue, int request_timeout_ms) {
   auto fresh = std::make_shared<http_api_pool::Pool>(workers, queue);
   std::shared_ptr<http_api_pool::Pool> old;

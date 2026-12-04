@@ -44,6 +44,8 @@ enum class Protocol { Native, Subsonic, Jellyfin };
 // HTTP 层只需要超时。
 struct StreamHttpOptions {
   int send_timeout_ms = 30000;
+  // 开流阶段预算；0 关闭。响应提交后即清除，不影响长音频。
+  int setup_timeout_ms = 30000;
 };
 void configure(const StreamHttpOptions &options);
 

@@ -330,6 +330,10 @@ const Config &load(const std::string &file) {
         loaded.http_stream.send_timeout_ms =
             static_cast<int>(stream["send_timeout_ms"].asInt64());
       }
+      if (stream.isMember("setup_timeout_ms")) {
+        loaded.http_stream.setup_timeout_ms =
+            static_cast<int>(stream["setup_timeout_ms"].asInt64());
+      }
       if (stream.isMember("upstream_buffer_bytes")) {
         loaded.http_stream.upstream_buffer_bytes =
             static_cast<int>(stream["upstream_buffer_bytes"].asInt64());
@@ -665,6 +669,12 @@ const Config &load(const std::string &file) {
     throw std::runtime_error(
         "http_stream.send_timeout_ms 超出范围 (1-600000): " +
         std::to_string(loaded.http_stream.send_timeout_ms));
+  }
+  if (loaded.http_stream.setup_timeout_ms < 0 ||
+      loaded.http_stream.setup_timeout_ms > 600000) {
+    throw std::runtime_error(
+        "http_stream.setup_timeout_ms 超出范围 (0-600000): " +
+        std::to_string(loaded.http_stream.setup_timeout_ms));
   }
   if (loaded.http_stream.upstream_buffer_bytes < 64 * 1024 ||
       loaded.http_stream.upstream_buffer_bytes > 256 * 1024 * 1024) {

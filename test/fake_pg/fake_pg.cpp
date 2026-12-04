@@ -705,6 +705,22 @@ Result resolve(const std::string &sql, const Params &params) {
     return single(columns, {row->cover_path, row->entity_id.value_or("")},
                   "SELECT 1");
   }
+  if (startsWith(norm, "SELECT AL.COVER_PATH, AL.ENTITY_ID FROM TRACK T JOIN "
+                       "ALBUM AL ON AL.ID = T.ALBUM_ID WHERE T.ID")) {
+    // 曲目封面：沿 track.album_id 找到它所属的专辑。
+    const std::vector<Column> columns = {{"cover_path", kText},
+                                         {"entity_id", kText}};
+    const fx::TrackRow *track = fx::track(param_int(params, 0));
+    if (track == nullptr) {
+      return Result{columns, {}, "SELECT 0"};
+    }
+    const fx::AlbumRow *row = fx::album(track->album_id);
+    if (row == nullptr) {
+      return Result{columns, {}, "SELECT 0"};
+    }
+    return single(columns, {row->cover_path, row->entity_id.value_or("")},
+                  "SELECT 1");
+  }
   if (startsWith(norm, "SELECT AL.COVER_PATH, AL.ENTITY_ID FROM ALBUM AL JOIN "
                        "ALBUM_ARTIST AA")) {
     const std::vector<Column> columns = {{"cover_path", kText},

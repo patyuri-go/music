@@ -222,6 +222,19 @@ target_include_directories(third_party_test PRIVATE
 )
 musicd_test_target(third_party_test)
 
+# 流式取消：客户端读到一半断开后，worker 与上游要及时释放。
+# 由 run_integration.sh 驱动，**不**注册进 CTest。
+add_executable(stream_cancel_test
+  ./test/stream_cancel_test.cpp
+  ./src/json_util.cpp
+)
+target_link_libraries(stream_cancel_test PRIVATE Drogon::Drogon)
+target_include_directories(stream_cancel_test PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${CMAKE_CURRENT_SOURCE_DIR}/test
+)
+musicd_test_target(stream_cancel_test)
+
 # 假存储服务：按实体 id 返回确定字节，并带控制端点。
 add_executable(fake_storage
   ./test/fake_storage.cpp

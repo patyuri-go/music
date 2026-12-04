@@ -475,7 +475,8 @@ int main(int argc, char *argv[]) {
 
   // 字节出口的运行时参数：音频/封面两个阻塞池 + 超时 + 上游水位。
   // 池必须在 app().run() 之前启动，否则入站请求找不到 worker。
-  stream_http::configure({cfg.http_stream.send_timeout_ms});
+  stream_http::configure({cfg.http_stream.send_timeout_ms,
+                          cfg.http_stream.setup_timeout_ms});
   media_library::set_upstream_buffer_bytes(
       static_cast<std::size_t>(cfg.http_stream.upstream_buffer_bytes));
   {

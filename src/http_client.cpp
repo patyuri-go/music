@@ -103,6 +103,9 @@ struct SharedStream {
   std::condition_variable cv;
   std::shared_ptr<StreamBuffer> buffer;
   std::atomic<bool> cancelled{false};
+  // 调用方提供的放弃判据（断连/请求预算）。libcurl 的 progress 回调在
+  // 生产者线程上调用它，因此它必须自己线程安全。
+  CancelHook abandon;
   bool headers_ready = false;
   long status = 0;
   long long length = -1;
@@ -195,7 +198,15 @@ std::size_t stream_header_cb(char *buffer, std::size_t size,
 
 int progress_cb(void *user, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
   auto *shared = static_cast<SharedStream *>(user);
-  return shared->cancelled.load() ? 1 : 0;
+  if (shared->cancelled.load()) {
+    return 1;
+  }
+  if (shared->abandon && shared->abandon()) {
+    // 上游还没写出响应头时也能在这里收手，不必等 header 超时。
+    shared->cancel();
+    return 1;
+  }
+  return 0;
 }
 
 // 一次性请求用：user 指向 std::function<bool()>，返回 true 即中止。
@@ -363,11 +374,12 @@ Response Client::request(const std::string &method, const std::string &path,
 Stream openStream(const Url &base, const std::string &path,
                   const std::vector<std::string> &extra_headers,
                   std::int64_t header_timeout_ms, int max_redirects,
-                  std::size_t buffer_bytes) {
+                  std::size_t buffer_bytes, CancelHook abandon) {
   static std::once_flag curl_once;
   std::call_once(curl_once, [] { curl_global_init(CURL_GLOBAL_DEFAULT); });
   auto shared = std::make_shared<SharedStream>();
   shared->follow_redirects = max_redirects > 0;
+  shared->abandon = std::move(abandon);
   // 0 表示用默认水位（1 MiB）。水位是「不缓存整段」的唯一保障。
   constexpr std::size_t kDefaultBufferBytes = 1024 * 1024;
   shared->buffer = std::make_shared<StreamBuffer>(
@@ -450,8 +462,30 @@ Stream openStream(const Url &base, const std::string &path,
     std::unique_lock<std::mutex> lock(shared->mutex);
     const auto ready = [&shared] { return shared->headers_ready; };
     if (header_timeout_ms > 0) {
-      if (!shared->cv.wait_for(
-              lock, std::chrono::milliseconds(header_timeout_ms), ready)) {
+      // 切成短片段轮询放弃判据：客户端在等响应头期间断开时，不必等满
+      // open_timeout_ms 才收手。只有最后一小段才等到真正的截止时间。
+      constexpr auto kSlice = std::chrono::milliseconds(50);
+      const auto deadline =
+          std::chrono::steady_clock::now() +
+          std::chrono::milliseconds(header_timeout_ms);
+      bool timed_out = false;
+      while (!ready()) {
+        if (shared->abandon && shared->abandon()) {
+          lock.unlock();
+          shared->cancel();
+          lock.lock();
+          break;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+          timed_out = true;
+          break;
+        }
+        shared->cv.wait_for(lock, std::min<std::chrono::steady_clock::duration>(
+                                      deadline - now, kSlice),
+                            ready);
+      }
+      if (timed_out) {
         // 响应头迟迟不来：让生产者尽快收手，并把这次失败标成超时。
         shared->timed_out = true;
         lock.unlock();
@@ -459,7 +493,20 @@ Stream openStream(const Url &base, const std::string &path,
         lock.lock();
       }
     } else {
-      shared->cv.wait(lock, ready);
+      // 无 header 超时：仍然定期醒来检查放弃判据，否则断连只能等上游
+      // 自己失败。
+      while (!ready()) {
+        shared->cv.wait_for(lock, std::chrono::milliseconds(50), ready);
+        if (ready()) {
+          break;
+        }
+        if (shared->abandon && shared->abandon()) {
+          lock.unlock();
+          shared->cancel();
+          lock.lock();
+          break;
+        }
+      }
     }
   }
 

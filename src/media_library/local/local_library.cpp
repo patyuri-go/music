@@ -88,7 +88,23 @@ std::int64_t open_timeout_for(const CallContext &ctx,
       duration_cast<milliseconds>(steady_clock::now().time_since_epoch())
           .count();
   const std::int64_t left = *ctx.deadline_ms() - now;
-  return left > 0 ? left : 1;
+  if (left <= 0) {
+    return 1;
+  }
+  // 请求预算与库自身的传输上限取小：流式请求的 30s setup 预算不该把
+  // 存储原本的 1.2s 超时放松掉。
+  return std::min(left, fallback_ms);
+}
+
+// 探针阶段的放弃判据：库把流交给 HTTP 层之前，客户端断开或预算耗尽
+// 也要能立刻停掉上游。lambda 捕获令牌（而不是 ctx 引用），因为调用
+// 可能发生在发起请求的栈帧之外。
+http_client::CancelHook abandon_hook(const CallContext &ctx) {
+  std::shared_ptr<media_library::RequestCancel> cancel = ctx.cancel;
+  if (cancel == nullptr) {
+    return {};
+  }
+  return [cancel]() { return cancel->should_stop(); };
 }
 
 bool contains_name(const std::vector<ArtistLink> &links,
@@ -855,7 +871,7 @@ LocalLibrary::resolve_playback(const TrackRef &ref, StreamIntent intent,
       metadata.size_bytes > 0
           ? std::optional<std::int64_t>(metadata.size_bytes)
           : std::nullopt,
-      metadata.seekable, timeout, 5);
+      metadata.seekable, timeout, 5, 0, abandon_hook(ctx));
   if (!probe.ok()) {
     return R::failure(probe.error());
   }
@@ -1045,12 +1061,14 @@ LocalLibrary::artwork_location(const ArtworkRef &ref, StreamIntent intent,
       open_timeout_for(ctx, storage_client::timeout_ms());
   const std::string locator =
       local_file ? std::string{} : storage_client::content_url(cover.entity_id);
-  auto source_factory = [local_file, resolved_path, locator, mime, timeout]()
+  auto source_factory = [local_file, resolved_path, locator, mime, timeout,
+                         abandon = abandon_hook(ctx)]()
       -> Result<std::unique_ptr<ByteStream>> {
     if (local_file) {
       return make_file_stream(resolved_path, mime);
     }
-    return make_http_stream(locator, mime, std::nullopt, true, timeout, 5);
+    return make_http_stream(locator, mime, std::nullopt, true, timeout, 5, 0,
+                            abandon);
   };
 
   std::unique_ptr<ByteStream> stream;

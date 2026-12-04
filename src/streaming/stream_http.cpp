@@ -3,7 +3,9 @@
 #include "api/subsonic/envelope.h"
 #include "http_util.h"
 #include "json_util.h"
+#include "media_library/request_cancel.h"
 #include "runtime/media_runtime.h"
+#include "streaming/stream_cancel.h"
 #include "streaming/stream_plan.h"
 #include "streaming/stream_scheduler.h"
 
@@ -25,6 +27,14 @@ namespace stream_http {
 namespace {
 
 using media_library::ByteStream;
+using stream_detail::abort_stream;
+using stream_detail::finish_setup;
+using stream_detail::Prepared;
+using stream_detail::StreamHandoff;
+using stream_detail::StreamRequestState;
+using stream_detail::setup_stop_response;
+using stream_detail::setup_timeout_response;
+using stream_detail::stop_watch;
 using media_library::Error;
 using media_library::ErrorCode;
 using media_library::Result;
@@ -36,6 +46,11 @@ constexpr std::size_t kPushChunk = 64 * 1024;
 constexpr int kDefaultSendTimeoutMs = 30000;
 // 由 musicd 用配置覆盖；保持 trivially copyable，非 atomic 也不需要。
 std::atomic<int> g_send_timeout_ms{kDefaultSendTimeoutMs};
+// 开流阶段（排队 + 打开上游 + prepare）的预算；0 表示不设预算。
+constexpr int kDefaultSetupTimeoutMs = 30000;
+std::atomic<int> g_setup_timeout_ms{kDefaultSetupTimeoutMs};
+// 断连/超时轮询间隔，与阻塞 API 池保持一致。
+constexpr double kWatchIntervalSec = 0.05;
 
 // 唯一一份 ErrorCode -> HTTP 状态码映射；门面不要再各自抄一遍。
 int status_for(ErrorCode code) noexcept {
@@ -136,49 +151,6 @@ ResponsePtr rangeNotSatisfiable(std::int64_t size) {
 //
 // 所以内层回调只做一件事：把指针放进这里并唤醒 worker。
 // ---------------------------------------------------------------------------
-struct StreamHandoff {
-  std::mutex mutex;
-  std::condition_variable cv;
-  drogon::ResponseStreamPtr stream; // 由 IO 线程写入，worker 取走
-  bool ready = false;
-  // 下游背压：连接发送缓冲超过高水位时置真，worker 暂停读取。
-  //
-  // trantor 没有「发送缓冲已排空」的回报（writeCompleteCallback 在 1.5.29
-  // 里根本没有被调用），所以高水位回调只能把标志置真、置不了假。worker
-  // 用 bytesSent() 的增长作为「socket 还在写」的代理：只要它涨了就说明
-  // 客户端在收，解除阻塞；一直不涨、超过 send_timeout_ms 就放弃这条连接。
-  std::atomic<bool> client_blocked{false};
-  // 由连接 IO 线程写入的 bytesSent() 采样（跨线程读 trantor 成员是数据竞争，
-  // 所以只在 IO 线程上读、写进这个 atomic）。
-  std::atomic<std::size_t> sent_bytes{0};
-  // 触发高水位那一刻的 bytesSent()。worker 只有看到发送字节数超过这个
-  // 快照才算「客户端确实在收」，否则一直等或超时放弃。
-  std::atomic<std::size_t> blocked_at{0};
-  std::condition_variable space_cv;
-  // 采样定时器与连接：都只在 IO 线程上写；worker 只读 timer 用于注销。
-  std::weak_ptr<trantor::TcpConnection> conn;
-  std::atomic<trantor::TimerId> sampler{0};
-
-  void deliver(drogon::ResponseStreamPtr value) {
-    {
-      std::lock_guard<std::mutex> lock(mutex);
-      stream = std::move(value);
-      ready = true;
-    }
-    cv.notify_all();
-  }
-
-  // 等 ResponseStream 到位。超时返回空。
-  drogon::ResponseStreamPtr take(int timeout_ms) {
-    std::unique_lock<std::mutex> lock(mutex);
-    if (!cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
-                     [this] { return ready; })) {
-      return nullptr;
-    }
-    return std::move(stream);
-  }
-};
-
 // 高水位标记：让 worker 在发送缓冲堆起来时停手。
 //
 // 只有「超过水位」的回调，没有「降回水位以下」的回调，所以再补一个 50ms
@@ -251,39 +223,88 @@ void remove_downstream_backpressure(const std::shared_ptr<StreamHandoff> &handof
   });
 }
 
-// 等下游腾出空间。返回 false 表示超时（调用方应 cancel + close）。
+// 一个「已准备好、但还没交给 Drogon」的响应，以及交给之后要做的推送。
+using stream_detail::Prepared;
+
+// 断连/超时轮询，挂在连接 IO loop 上，和阻塞 API 池同款。
 //
-// 判据：触发高水位之后 bytesSent() 又涨了 —— 说明 socket 确实在往客户端
-// 写，缓冲在变短。只看「超过水位」那一刻的快照，不会因为水位标志一直为真
-// 而永久卡住。
-bool await_downstream_space(const std::shared_ptr<StreamHandoff> &handoff,
-                            int timeout_ms) {
-  const auto deadline = std::chrono::steady_clock::now() +
-                        std::chrono::milliseconds(timeout_ms);
-  std::unique_lock<std::mutex> lock(handoff->mutex);
-  while (handoff->client_blocked.load()) {
-    const std::size_t sent = handoff->sent_bytes.load();
-    if (sent > handoff->blocked_at.load()) {
-      handoff->client_blocked.store(false);
-      return true;
-    }
-    if (handoff->space_cv.wait_until(lock, deadline) ==
-        std::cv_status::timeout) {
-      return false;
-    }
+// setup 阶段（未提交）：断连不回响应，超时回 504 最小 JSON。
+// 推流阶段（已提交且 keep_watch）：只检测断连，命中也只硬 abort。
+void arm_stream_watch(const std::shared_ptr<StreamRequestState> &state) {
+  const auto conn = state->conn.lock();
+  if (!conn) {
+    return;
   }
-  return true;
+  trantor::EventLoop *loop = conn->getLoop();
+  if (loop == nullptr) {
+    return;
+  }
+
+  std::weak_ptr<StreamRequestState> weak = state;
+  const trantor::TimerId id = loop->runEvery(kWatchIntervalSec, [weak]() {
+    const auto current = weak.lock();
+    if (!current) {
+      return;
+    }
+    if (current->watch_done.load()) {
+      return;
+    }
+    bool committed = false;
+    {
+      std::lock_guard<std::mutex> lock(current->mutex);
+      if (current->settled && !current->keep_watch) {
+        return;
+      }
+      committed = current->committed;
+    }
+
+    // connected() 只能在本连接的 IO 线程读；timer 就挂在同一个 loop 上。
+    const auto conn = current->conn.lock();
+    if (!conn || !conn->connected()) {
+      if (current->cancel->cancel(media_library::StopReason::ClientGone)) {
+        LOG_DEBUG << "client disconnected during stream";
+      }
+    } else if (!committed && current->cancel->expired()) {
+      // 先显式置位再取原因，保证 warn 只在首次到期时记一次。
+      if (current->cancel->cancel(media_library::StopReason::Deadline)) {
+        LOG_WARN << "stream setup deadline exceeded";
+      }
+    } else {
+      return;
+    }
+
+    // 先判断是不是还在 setup；收尾动作交给 finish_setup 抢一次，
+    // 保证 worker 与监视器只会有一方真正 callback。
+    bool was_settled = false;
+    {
+      std::lock_guard<std::mutex> lock(current->mutex);
+      was_settled = current->settled;
+      current->keep_watch = false;
+    }
+    // 硬 abort：取消上游、唤醒泵里所有等待。幂等。提交后断连也走这里。
+    abort_stream(current);
+    if (!was_settled) {
+      // setup 阶段被抢断：按原因回 504 或不回。若 worker 抢先收尾，
+      // finish_setup 返回 false，什么都不做。
+      finish_setup(current, setup_stop_response(current), /*keep_watch=*/false);
+    }
+  });
+
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (state->settled && !state->keep_watch) {
+      loop->invalidateTimer(id);
+      return;
+    }
+    state->loop = loop;
+    state->timer = id;
+  }
 }
 
-// 一个「已准备好、但还没交给 Drogon」的响应，以及交给之后要做的推送。
-struct Prepared {
-  ResponsePtr response;
-  // 非空表示：callback(response) 之后，worker 还要继续泵字节。
-  std::function<void()> pump;
-};
-
 // 把流按 Range 语义输出。返回要立即交给 Drogon 的响应 + 后续推送动作。
-Prepared prepare(const RequestPtr &req, std::shared_ptr<ByteStream> stream,
+Prepared prepare(const RequestPtr &req,
+                 const std::shared_ptr<StreamRequestState> &state,
+                 std::shared_ptr<ByteStream> stream,
                  const std::string &library_id, bool head_only, Protocol protocol,
                  int send_timeout_ms) {
   if (stream == nullptr) {
@@ -292,6 +313,14 @@ Prepared prepare(const RequestPtr &req, std::shared_ptr<ByteStream> stream,
                 Error::make(ErrorCode::Internal, "audio stream is null")),
             {}};
   }
+  // 上游句柄一旦拿到就登记，监视器才能在 worker 阻塞时取消它。
+  state->set_upstream(stream);
+
+  const media_library::CallContext ctx{state->cancel, {}};
+  if (ctx.stopped()) {
+    stream->cancel();
+    return {error_response_for(protocol, ctx.stop_error()), {}};
+  }
 
   StreamInfo info = stream->info();
   // 远端流惰性连接：长度未知时先探测。这一步会阻塞，所以必须已经在
@@ -299,9 +328,17 @@ Prepared prepare(const RequestPtr &req, std::shared_ptr<ByteStream> stream,
   if (info.size_bytes < 0) {
     const media_library::Status prepared = stream->prepare();
     if (!prepared.ok()) {
+      if (ctx.stopped()) {
+        stream->cancel();
+        return {error_response_for(protocol, ctx.stop_error()), {}};
+      }
       return {error_response_for(protocol, prepared.error()), {}};
     }
     info = stream->info();
+  }
+  if (ctx.stopped()) {
+    stream->cancel();
+    return {error_response_for(protocol, ctx.stop_error()), {}};
   }
 
   const std::string range = req ? req->getHeader("Range") : std::string();
@@ -340,6 +377,10 @@ Prepared prepare(const RequestPtr &req, std::shared_ptr<ByteStream> stream,
   if (plan.start > 0) {
     const media_library::Status seeked = stream->seek(plan.start);
     if (!seeked.ok()) {
+      if (ctx.stopped()) {
+        stream->cancel();
+        return {error_response_for(protocol, ctx.stop_error()), {}};
+      }
       return {error_response_for(protocol, seeked.error()), {}};
     }
   }
@@ -365,6 +406,8 @@ Prepared prepare(const RequestPtr &req, std::shared_ptr<ByteStream> stream,
   // 远程流：chunked 推送。绝不能再设 Content-Length —— ResponseStream::send
   // 自己会做 chunk 分帧，同时声明长度会让头与正文矛盾。
   auto handoff = std::make_shared<StreamHandoff>();
+  // 登记给监视器：setup 被抢断时它能唤醒泵里的所有等待。
+  state->set_handoff(handoff);
   ResponsePtr res = drogon::HttpResponse::newAsyncStreamResponse(
       [handoff](drogon::ResponseStreamPtr value) {
         handoff->deliver(std::move(value));
@@ -390,17 +433,28 @@ Prepared prepare(const RequestPtr &req, std::shared_ptr<ByteStream> stream,
   install_downstream_backpressure(handoff, req);
 
   std::shared_ptr<ByteStream> owned = std::move(stream);
-  std::function<void()> pump = [owned, plan, handoff, send_timeout_ms]() {
-    // 无论从哪个分支退出，都要把采样定时器摘掉。
+  std::function<void()> pump = [owned, plan, handoff, send_timeout_ms, state]() {
+    // 无论从哪个分支退出，都要把采样定时器与断连监视器摘掉。
     struct SamplerGuard {
       std::shared_ptr<StreamHandoff> handoff;
-      ~SamplerGuard() { remove_downstream_backpressure(handoff); }
-    } guard{handoff};
+      std::shared_ptr<StreamRequestState> state;
+      ~SamplerGuard() {
+        remove_downstream_backpressure(handoff);
+        stop_watch(state);
+      }
+    } guard{handoff, state};
+
+    // 取消判据：handoff 已放弃，或令牌已停止（断连/超时）。
+    const auto cancelled = [&state, &handoff]() {
+      return handoff->aborted.load() ||
+             (state->cancel != nullptr && state->cancel->should_stop());
+    };
 
     drogon::ResponseStreamPtr out = handoff->take(send_timeout_ms);
     if (out == nullptr) {
       // 等不到 ResponseStream：响应头已发出，只能中止上游并断连。
       owned->cancel();
+      handoff->abort();
       return;
     }
 
@@ -409,8 +463,13 @@ Prepared prepare(const RequestPtr &req, std::shared_ptr<ByteStream> stream,
       if (remaining == 0) {
         break;
       }
+      if (cancelled()) {
+        owned->cancel();
+        out->close();
+        return;
+      }
       // 慢客户端：发送缓冲到高水位时暂停读，避免把整个文件堆进内存。
-      // 超时就直接放弃这条连接，别让 worker 永久挂着。
+      // 超时或已放弃就直接退出，别让 worker 永久挂着。
       if (!await_downstream_space(handoff, send_timeout_ms)) {
         owned->cancel();
         out->close();
@@ -432,11 +491,17 @@ Prepared prepare(const RequestPtr &req, std::shared_ptr<ByteStream> stream,
       if (chunk.value().empty()) {
         break; // 正常 EOF
       }
+      if (cancelled()) {
+        owned->cancel();
+        out->close();
+        return;
+      }
       std::string data(reinterpret_cast<const char *>(chunk.value().data()),
                        chunk.value().size());
       if (!out->send(data)) {
         // 客户端断开：立刻停止拉上游，别白白下载。
         owned->cancel();
+        handoff->abort();
         return;
       }
       if (remaining > 0) {
@@ -449,14 +514,62 @@ Prepared prepare(const RequestPtr &req, std::shared_ptr<ByteStream> stream,
 }
 
 // 在池上执行「prepare + 回调 + 推送」。这是所有字节出口的唯一落点。
-void serve_on_pool(bool image, RequestPtr req, Protocol protocol,
-                   std::function<Prepared()> work, AsyncCallback callback) {
-  auto task = [req = std::move(req), work = std::move(work),
-               callback = std::move(callback)]() mutable {
-    Prepared prepared = work();
+//
+// setup 预算从这里开始算（含排队）：令牌先挂到请求属性上，断连/超时由
+// 连接 IO loop 上的 50ms 监视器裁决；响应一旦提交就清除 deadline，
+// 只保留断连检测（仅远程流推送需要）。
+void serve_on_pool(
+    bool image, RequestPtr req, Protocol protocol,
+    std::function<Prepared(const std::shared_ptr<StreamRequestState> &)> work,
+    AsyncCallback callback) {
+  auto state = std::make_shared<StreamRequestState>();
+  const int setup_timeout = g_setup_timeout_ms.load();
+  const std::optional<std::int64_t> deadline =
+      setup_timeout > 0
+          ? std::optional<std::int64_t>(media_library::monotonic_ms() +
+                                        setup_timeout)
+          : std::nullopt;
+  // 已有令牌（上层传下来的）就复用；否则带 setup 预算新建。
+  state->cancel = http_server::ensureRequestCancel(req, deadline);
+  if (state->cancel == nullptr) {
+    // 拿不到请求属性：退化成没有取消信号的路径，行为与改动前一致。
+    state->cancel = std::make_shared<media_library::RequestCancel>(deadline);
+  }
+  state->callback = std::move(callback);
+  if (req) {
+    state->conn = req->getConnectionPtr();
+  }
+
+  arm_stream_watch(state);
+
+  auto task = [state, req = std::move(req), work = std::move(work)]() mutable {
+    // 排队期间就可能已经断连/超时：先看一眼，别白打开上游。
+    if (state->cancel->should_stop()) {
+      abort_stream(state);
+      finish_setup(state, setup_stop_response(state), /*keep_watch=*/false);
+      return;
+    }
+    Prepared prepared = work(state);
+
+    // 已放弃：不回调、不推流，只中止上游。
+    if (state->cancel->should_stop()) {
+      if (const auto upstream = state->upstream.lock()) {
+        upstream->cancel();
+      }
+      abort_stream(state);
+      finish_setup(state, setup_stop_response(state), /*keep_watch=*/false);
+      return;
+    }
+
     ResponsePtr response = std::move(prepared.response);
     std::function<void()> pump = std::move(prepared.pump);
-    callback(response);
+    // 响应提交：此后 deadline 作废；只有远程流推送才继续监视断连。
+    const bool keep_watch = pump != nullptr;
+    if (!finish_setup(state, response, keep_watch)) {
+      // 监视器抢先收尾（断连/超时）：不再回调，释放上游。
+      abort_stream(state);
+      return;
+    }
     if (pump) {
       pump();
     }
@@ -470,7 +583,9 @@ void serve_on_pool(bool image, RequestPtr req, Protocol protocol,
                               "stream workers are busy");
     error.retryable = true;
     error.retry_after = 1;
-    callback(error_response_for(protocol, error));
+    abort_stream(state);
+    finish_setup(state, error_response_for(protocol, error),
+                 /*keep_watch=*/false);
   }
 }
 
@@ -487,6 +602,8 @@ void configure(const StreamHttpOptions &options) {
   if (options.send_timeout_ms > 0) {
     g_send_timeout_ms.store(options.send_timeout_ms);
   }
+  // 0 是合法的「关闭 setup 预算」，所以无条件写入。
+  g_setup_timeout_ms.store(options.setup_timeout_ms);
 }
 
 ResponsePtr error_response(const Error &error) {
@@ -529,7 +646,12 @@ void serve_track_async(const RequestPtr &req,
   // document/STORAGE_PROXY_DECISIONS.md）。没有链接则退化为单源。
   serve_on_pool(
       /*image=*/false, req, protocol,
-      [req, track, head_only, protocol]() -> Prepared {
+      [req, track, head_only, protocol](
+          const std::shared_ptr<StreamRequestState> &state) -> Prepared {
+        const media_library::CallContext ctx{state->cancel, {}};
+        if (ctx.stopped()) {
+          return {error_response_for(protocol, ctx.stop_error()), {}};
+        }
         const std::shared_ptr<media_library::MediaRouter> router =
             media_library::media_router_ptr();
         if (router == nullptr) {
@@ -541,8 +663,11 @@ void serve_track_async(const RequestPtr &req,
         }
         Result<media_library::Sourced<media_library::ResolvedStream>> resolved =
             router->resolve_stream(track, media_library::StreamIntent::OpenStream,
-                                   media_library::CallContext{});
+                                   ctx);
         if (!resolved.ok()) {
+          if (ctx.stopped()) {
+            return {error_response_for(protocol, ctx.stop_error()), {}};
+          }
           return {error_response_for(protocol, resolved.error()), {}};
         }
         media_library::Sourced<media_library::ResolvedStream> sourced =
@@ -554,7 +679,12 @@ void serve_track_async(const RequestPtr &req,
                                   "resolved stream is null")),
                   {}};
         }
-        return prepare(req, std::move(sourced.value.stream),
+        // resolve 返回后客户端可能已经走了：先取消再回错误。
+        if (ctx.stopped()) {
+          sourced.value.stream->cancel();
+          return {error_response_for(protocol, ctx.stop_error()), {}};
+        }
+        return prepare(req, state, std::move(sourced.value.stream),
                        std::move(sourced.origin.library_id), head_only,
                        protocol, send_timeout_ms());
       },
@@ -599,7 +729,8 @@ void serve_artwork_async(const RequestPtr &req,
   // 封面走图片池；缓存命中/本地文件在 prepare 里变成零拷贝文件响应。
   serve_on_pool(
       /*image=*/true, req, protocol,
-      [req, artwork = std::move(normalized), head_only, protocol]() -> Prepared {
+      [req, artwork = std::move(normalized), head_only, protocol](
+          const std::shared_ptr<StreamRequestState> &state) -> Prepared {
         const std::shared_ptr<media_library::ArtworkService> service =
             media_library::artwork_service_ptr();
         if (service == nullptr) {
@@ -609,15 +740,28 @@ void serve_artwork_async(const RequestPtr &req,
                                                  "initialized")),
                   {}};
         }
-        const media_library::CallContext ctx;
+        const media_library::CallContext ctx{state->cancel, {}};
+        if (ctx.stopped()) {
+          return {error_response_for(protocol, ctx.stop_error()), {}};
+        }
         // 只解析一次：info 与字节流出自同一次路由，不再各跑一遍（Q12）。
         // HEAD 不需要字节流；其余情况连流一起建（远端流是惰性连接，不花代价）。
         Result<media_library::OpenedArtwork> opened =
             service->open(artwork, ctx, /*want_stream=*/!head_only);
         if (!opened.ok()) {
+          if (ctx.stopped()) {
+            return {error_response_for(protocol, ctx.stop_error()), {}};
+          }
           return {error_response_for(protocol, opened.error()), {}};
         }
         media_library::OpenedArtwork value = std::move(opened).value();
+        // 打开封面后客户端可能已经走了：先取消流再回错误。
+        if (ctx.stopped()) {
+          if (value.resolved.stream != nullptr) {
+            value.resolved.stream->cancel();
+          }
+          return {error_response_for(protocol, ctx.stop_error()), {}};
+        }
         const media_library::ArtworkInfo &info = value.info;
         const media_library::StreamMetadata &meta = value.resolved.metadata;
         const std::string &etag = info.etag;
@@ -655,8 +799,8 @@ void serve_artwork_async(const RequestPtr &req,
 
         std::shared_ptr<ByteStream> stream(std::move(value.resolved.stream));
         Prepared prepared =
-            prepare(req, std::move(stream), info.library_id, head_only, protocol,
-                    send_timeout_ms());
+            prepare(req, state, std::move(stream), info.library_id, head_only,
+                    protocol, send_timeout_ms());
         if (!etag.empty() && prepared.response) {
           prepared.response->addHeader("ETag", etag);
         }
