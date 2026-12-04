@@ -42,6 +42,7 @@
 #include "media/stream_resolve.h"
 #include "net/http_client.h"
 #include "net/http_stream.h"
+#include "net/http_transport.h"
 #include "playlist/playlist.h"
 #include "protocol/error.h"
 #include "protocol/jellyfin/problem.h"

@@ -10,6 +10,11 @@
 #include <utility>
 #include <vector>
 
+// 只前向声明，避免把 net 组件的公共头拉进本接口头。
+namespace http_client {
+class HttpTransport;
+} // namespace http_client
+
 namespace api_enhanced {
 
 // api-enhanced 是一个本地 HTTP 服务，本身不持有会话：cookie 随每次请求透传。
@@ -40,10 +45,15 @@ public:
       const media_library::CallContext &ctx) = 0;
 };
 
-// 真实实现：复用 webdav 的 HTTP 客户端（本地回环，无凭据，不走凭据查找）。
-// api_base 非法时返回 nullptr。
+// 真实实现：默认新建 http_client::Client；传入 transport 时直接复用，
+// 便于测试注入固定响应，不必起本地 HTTP 服务。
+//
+// api_base 只用于解析路径前缀与构造默认 Client。未注入 transport 且
+// api_base 非法时返回 nullptr；已注入时 api_base 可留空（前缀为空）。
 std::shared_ptr<NeteaseTransport>
-make_http_transport(const NeteaseTransportOptions &options);
+make_http_transport(
+    const NeteaseTransportOptions &options,
+    std::shared_ptr<http_client::HttpTransport> transport = nullptr);
 
 // 节流装饰器：给每个库一个独立实例，因此「每库独立」天然成立。
 // 两道闸门，都在这一层按「真实 HTTP 请求」计数：

@@ -15,6 +15,11 @@
 #include <string>
 #include <vector>
 
+// 只前向声明，避免把 net 组件的公共头拉进本接口头。
+namespace http_client {
+class HttpTransport;
+} // namespace http_client
+
 namespace media_library {
 
 // 网易云媒体库对象。
@@ -136,13 +141,17 @@ private:
 // 构造网易云库：建 transport + client，探测登录状态并落入初始健康。
 // 只有 api_base 非法这类「配置错误」才返回 failure；api-enhanced 不可用
 // 不是构造失败，而是把库标成 Unavailable 后照常注册。
+//
+// `http` 可注入一个一次性请求实现（测试用）；为空时按 transport.api_base
+// 新建 http_client::Client。
 Result<std::shared_ptr<NeteaseLibrary>>
 make_netease_library(const std::string &library_id,
                      const std::string &display_name,
                      const api_enhanced::NeteaseTransportOptions &transport,
                      const api_enhanced::NeteaseClientOptions &client,
                      const std::string &uid = {},
-                     std::shared_ptr<CacheLibrary> cache = nullptr);
+                     std::shared_ptr<CacheLibrary> cache = nullptr,
+                     std::shared_ptr<http_client::HttpTransport> http = nullptr);
 
 } // namespace media_library
 

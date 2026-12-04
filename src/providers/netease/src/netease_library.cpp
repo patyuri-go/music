@@ -1480,9 +1480,11 @@ make_netease_library(const std::string &library_id,
                      const api_enhanced::NeteaseTransportOptions &transport,
                      const api_enhanced::NeteaseClientOptions &client_options,
                      const std::string &uid,
-                     std::shared_ptr<CacheLibrary> cache) {
-  auto http = api_enhanced::make_http_transport(transport);
-  if (http == nullptr) {
+                     std::shared_ptr<CacheLibrary> cache,
+                     std::shared_ptr<http_client::HttpTransport> http) {
+  auto http_transport =
+      api_enhanced::make_http_transport(transport, std::move(http));
+  if (http_transport == nullptr) {
     return Result<std::shared_ptr<NeteaseLibrary>>::failure(
         Error::make(ErrorCode::InvalidRequest,
                     "netease api_base is not a valid http(s) url"));
@@ -1490,7 +1492,7 @@ make_netease_library(const std::string &library_id,
 
   // 每库一个节流实例：并发名额与请求间隔都是「该库自己的」。
   auto throttled = api_enhanced::make_throttled_transport(
-      std::move(http), transport.max_concurrency,
+      std::move(http_transport), transport.max_concurrency,
       transport.min_request_interval_ms);
   if (throttled == nullptr) {
     return Result<std::shared_ptr<NeteaseLibrary>>::failure(Error::make(

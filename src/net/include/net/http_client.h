@@ -1,7 +1,7 @@
 #ifndef HTTP_CLIENT_H
 #define HTTP_CLIENT_H
 
-#include "core/request_cancel.h"
+#include "net/http_transport.h"
 
 #include <cstdint>
 #include <functional>
@@ -38,30 +38,18 @@ std::string encodePathSegment(const std::string &segment);
 // 由 base 的 scheme/host/port 与已编码路径拼出完整 URL。
 std::string buildUrl(const Url &base, const std::string &encoded_path);
 
-struct Response {
-  long status = 0;
-  std::string body;
-  std::map<std::string, std::string> headers;
-  std::string header(const std::string &key) const;
-};
-
-// 返回 true 表示调用方已放弃（断连或请求预算耗尽），传输应立即中止。
-using CancelHook = musicd::CancelHook;
-
 // 同步 HTTP/1.1 客户端。
-class Client {
+class Client final : public HttpTransport {
 public:
   explicit Client(Url base) : base_(std::move(base)) {}
 
   const Url &base() const { return base_; }
 
-  // `timeout_ms > 0` 限制整个请求（连接 + 传输）的时长；0 用默认值。
-  // `cancelled` 在传输期间被 libcurl 周期性调用，返回 true 即中止。
   Response request(const std::string &method, const std::string &path,
                    const std::vector<std::string> &extra_headers,
                    const std::string &body,
                    const CancelHook &cancelled = {},
-                   std::int64_t timeout_ms = 0);
+                   std::int64_t timeout_ms = 0) override;
 
 private:
   Url base_;

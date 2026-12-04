@@ -85,10 +85,11 @@ media_library::Error http_error(int status, const std::string &path) {
   return error;
 }
 
-class HttpTransport final : public NeteaseTransport {
+class HttpNeteaseTransport final : public NeteaseTransport {
 public:
-  HttpTransport(http_client::Url base, std::string path_prefix, int timeout_ms)
-      : client_(std::move(base)), path_prefix_(std::move(path_prefix)),
+  HttpNeteaseTransport(std::shared_ptr<http_client::HttpTransport> client,
+                       std::string path_prefix, int timeout_ms)
+      : client_(std::move(client)), path_prefix_(std::move(path_prefix)),
         timeout_ms_(timeout_ms) {}
 
   media_library::Result<std::string> get(
@@ -120,7 +121,7 @@ public:
 
     const http_client::CancelHook cancelled = [&ctx] { return ctx.stopped(); };
     const http_client::Response response =
-        client_.request("GET", target, {}, std::string(), cancelled, timeout_ms);
+        client_->request("GET", target, {}, std::string(), cancelled, timeout_ms);
     if (response.status == 0 && ctx.stopped()) {
       return media_library::Result<std::string>::failure(ctx.stop_error());
     }
@@ -132,7 +133,7 @@ public:
   }
 
 private:
-  http_client::Client client_;
+  std::shared_ptr<http_client::HttpTransport> client_;
   std::string path_prefix_;
   int timeout_ms_;
 };
@@ -228,21 +229,32 @@ private:
 } // namespace
 
 std::shared_ptr<NeteaseTransport>
-make_http_transport(const NeteaseTransportOptions &options) {
+make_http_transport(const NeteaseTransportOptions &options,
+                    std::shared_ptr<http_client::HttpTransport> transport) {
+  // api_base 仍决定路径前缀；注入 transport 时它只用于拼 target，不再建连接。
   http_client::Url base;
-  if (options.api_base.empty() || !http_client::parseUrl(options.api_base, base)) {
+  const bool parsed =
+      !options.api_base.empty() && http_client::parseUrl(options.api_base, base);
+  if (!parsed && transport == nullptr) {
     return nullptr;
   }
   // api_base 允许带路径前缀（反代到 /netease 之类）；根路径视为空前缀。
-  std::string prefix = base.path;
-  if (prefix == "/") {
-    prefix.clear();
+  std::string prefix;
+  if (parsed) {
+    prefix = base.path;
+    if (prefix == "/") {
+      prefix.clear();
+    }
+    while (!prefix.empty() && prefix.back() == '/') {
+      prefix.pop_back();
+    }
   }
-  while (!prefix.empty() && prefix.back() == '/') {
-    prefix.pop_back();
+  if (transport == nullptr) {
+    transport = std::make_shared<http_client::Client>(std::move(base));
   }
-  return std::make_shared<HttpTransport>(std::move(base), std::move(prefix),
-                                         options.timeout_ms);
+  return std::make_shared<HttpNeteaseTransport>(std::move(transport),
+                                                std::move(prefix),
+                                                options.timeout_ms);
 }
 
 std::shared_ptr<NeteaseTransport>
