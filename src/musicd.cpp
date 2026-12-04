@@ -20,7 +20,7 @@
 #include "providers/netease/api/ids.h"
 #include "media/metadata.h"
 #include "db/schema.h"
-#include "api/playlist/playlist.h"
+#include "playlist/playlist.h"
 
 
 #include <algorithm>

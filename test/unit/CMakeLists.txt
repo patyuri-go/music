@@ -27,33 +27,7 @@ add_executable(unit_tests
   ./artwork_cache_test.cpp
   ./netease_artwork_cache_test.cpp
   ./netease_live_test.cpp
-  ${PROJECT_SOURCE_DIR}/src/providers/netease/api/src/client.cpp
-  ${PROJECT_SOURCE_DIR}/src/providers/netease/api/src/ids.cpp
-  ${PROJECT_SOURCE_DIR}/src/providers/netease/api/src/transport.cpp
-  ${PROJECT_SOURCE_DIR}/src/core/src/json_util.cpp
-  ${PROJECT_SOURCE_DIR}/src/db/src/db.cpp
-  ${PROJECT_SOURCE_DIR}/src/db/src/session.cpp
-  ${PROJECT_SOURCE_DIR}/src/db/src/soci_session.cpp
-  ${PROJECT_SOURCE_DIR}/src/http/src/api_pool.cpp
-  ${PROJECT_SOURCE_DIR}/src/http/src/server.cpp
-  ${PROJECT_SOURCE_DIR}/src/media/src/source_ref.cpp
-  ${PROJECT_SOURCE_DIR}/src/routing/src/aspect.cpp
-  ${PROJECT_SOURCE_DIR}/src/runtime/src/registry.cpp
-  ${PROJECT_SOURCE_DIR}/src/routing/src/router.cpp
-  ${PROJECT_SOURCE_DIR}/src/routing/src/media_router.cpp
-  ${PROJECT_SOURCE_DIR}/src/io/src/file_stream.cpp
-  ${PROJECT_SOURCE_DIR}/src/net/src/http_stream.cpp
-  ${PROJECT_SOURCE_DIR}/src/cache/src/artwork_cache.cpp
-  ${PROJECT_SOURCE_DIR}/src/cache/src/cache_descriptor.cpp
-  ${PROJECT_SOURCE_DIR}/src/cache/src/cache_library.cpp
-  ${PROJECT_SOURCE_DIR}/src/providers/netease/src/lyric_parser.cpp
-  ${PROJECT_SOURCE_DIR}/src/providers/netease/src/netease_library.cpp
-  ${PROJECT_SOURCE_DIR}/src/cache/src/sha256.cpp
-  ${PROJECT_SOURCE_DIR}/src/net/src/http_client.cpp
-  ${PROJECT_SOURCE_DIR}/src/net/src/stream_buffer.cpp
-  ${PROJECT_SOURCE_DIR}/src/streaming/src/stream_plan.cpp
-  ${PROJECT_SOURCE_DIR}/src/streaming/src/stream_scheduler.cpp
-  ${PROJECT_SOURCE_DIR}/src/media/src/amll_ttml.cpp
+  ./component_headers_test.cpp
 )
 
 target_include_directories(unit_tests PRIVATE
@@ -63,6 +37,23 @@ target_include_directories(unit_tests PRIVATE
 )
 
 target_link_libraries(unit_tests PRIVATE
+  musicd::api
+  musicd::runtime
+  musicd::streaming
+  musicd::providers_local
+  musicd::providers_netease
+  musicd::providers_netease_api
+  musicd::playlist
+  musicd::cache
+  musicd::routing
+  musicd::db
+  musicd::content
+  musicd::net
+  musicd::http
+  musicd::protocol
+  musicd::media
+  musicd::io
+  musicd::core
   GTest::gtest_main
   Drogon::Drogon
   JsonCpp::JsonCpp
@@ -70,7 +61,11 @@ target_link_libraries(unit_tests PRIVATE
   CURL::libcurl
   SOCI::SOCI
   unofficial::sqlite3::sqlite3
+  PostgreSQL::PostgreSQL
+  OpenSSL::SSL
   OpenSSL::Crypto
+  TagLib::tag
+  Threads::Threads
 )
 
 set_target_properties(unit_tests PROPERTIES

@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-namespace media_library {
+namespace musicd {
 
 // ---------------------------------------------------------------------------
 // 字节流
@@ -66,6 +66,12 @@ public:
 // 音频只是「可 seek 的字节流」；保留别名让既有调用点零改动。
 using AudioStream = ByteStream;
 
+} // namespace musicd
+
+namespace media_library {
+using musicd::AudioStream;
+using musicd::ByteStream;
+using musicd::StreamInfo;
 } // namespace media_library
 
 #endif // IO_BYTE_STREAM_H

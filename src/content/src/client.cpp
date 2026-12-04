@@ -1,6 +1,5 @@
 #include "content/client.h"
 
-#include "http/util.h"
 
 #include <curl/curl.h>
 #include <taglib/aifffile.h>
@@ -21,6 +20,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <functional>

@@ -1,6 +1,8 @@
 #ifndef HTTP_CLIENT_H
 #define HTTP_CLIENT_H
 
+#include "core/request_cancel.h"
+
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -44,7 +46,7 @@ struct Response {
 };
 
 // 返回 true 表示调用方已放弃（断连或请求预算耗尽），传输应立即中止。
-using CancelHook = std::function<bool()>;
+using CancelHook = musicd::CancelHook;
 
 // 同步 HTTP/1.1 客户端。
 class Client {

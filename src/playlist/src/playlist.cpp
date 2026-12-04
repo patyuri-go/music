@@ -1,4 +1,4 @@
-#include "api/playlist/playlist.h"
+#include "playlist/playlist.h"
 
 #include <algorithm>
 #include <cstdint>

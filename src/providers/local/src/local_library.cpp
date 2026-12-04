@@ -2,12 +2,12 @@
 
 #include "core/config.h"
 #include "db/db.h"
-#include "http/util.h"
+#include "core/mime.h"
 #include "content/client.h"
 #include "db/schema.h"
 #include "db/storage.h"
 
-#include "api/playlist/playlist.h"
+#include "playlist/playlist.h"
 #include "core/json_util.h"
 #include "cache/artwork_cache.h"
 #include "io/byte_stream.h"
@@ -1027,7 +1027,7 @@ LocalLibrary::artwork_location(const ArtworkRef &ref, StreamIntent intent,
   std::optional<std::string> etag;
   if (local_file) {
     const std::string detected =
-        http_util::mimeType(std::filesystem::path(resolved_path));
+        musicd::mimeType(std::filesystem::path(resolved_path));
     if (!detected.empty()) {
       mime = detected;
     }

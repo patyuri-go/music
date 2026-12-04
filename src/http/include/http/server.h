@@ -7,6 +7,8 @@
 #include <drogon/drogon.h>
 #include <drogon/utils/HttpConstraint.h>
 
+#include "core/request_cancel.h"
+
 #include <functional>
 #include <memory>
 #include <optional>
@@ -15,10 +17,6 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
-
-namespace media_library {
-class RequestCancel;
-}
 
 // HTTP 服务端底座：Drogon 之上的极薄一层。
 //

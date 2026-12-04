@@ -1,5 +1,5 @@
-#ifndef MEDIA_LIBRARY_ERROR_H
-#define MEDIA_LIBRARY_ERROR_H
+#ifndef CORE_ERROR_H
+#define CORE_ERROR_H
 
 #include <cstdint>
 #include <optional>
@@ -8,7 +8,7 @@
 #include <utility>
 #include <variant>
 
-namespace media_library {
+namespace musicd {
 
 enum class ErrorCode {
   InvalidRequest,
@@ -152,6 +152,17 @@ private:
 
 using Status = Result<void, Error>;
 
+} // namespace musicd
+
+// 长期兼容层：既有代码仍写 media_library::Error/Result/Status。
+namespace media_library {
+using musicd::Error;
+using musicd::ErrorCode;
+using musicd::RestrictionCode;
+using musicd::Result;
+using musicd::Status;
+using musicd::error_code_name;
+using musicd::restriction_code_name;
 } // namespace media_library
 
-#endif // MEDIA_LIBRARY_ERROR_H
+#endif // CORE_ERROR_H

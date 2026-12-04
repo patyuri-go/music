@@ -1,12 +1,16 @@
-#ifndef MEDIA_LIBRARY_REQUEST_CANCEL_H
-#define MEDIA_LIBRARY_REQUEST_CANCEL_H
+#ifndef CORE_REQUEST_CANCEL_H
+#define CORE_REQUEST_CANCEL_H
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <optional>
 
-namespace media_library {
+namespace musicd {
+
+// 返回 true 表示调用方已放弃（断连或请求预算耗尽），传输应立即中止。
+using CancelHook = std::function<bool()>;
 
 // 请求为什么停止。None 表示仍在进行。
 //
@@ -94,6 +98,13 @@ inline std::int64_t monotonic_ms() {
       .count();
 }
 
+} // namespace musicd
+
+namespace media_library {
+using musicd::CancelHook;
+using musicd::RequestCancel;
+using musicd::StopReason;
+using musicd::monotonic_ms;
 } // namespace media_library
 
-#endif // MEDIA_LIBRARY_REQUEST_CANCEL_H
+#endif // CORE_REQUEST_CANCEL_H

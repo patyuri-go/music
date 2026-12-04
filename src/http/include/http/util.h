@@ -3,17 +3,13 @@
 
 #include "http/server.h"
 
-#include <filesystem>
 #include <string>
 #include <utility>
 
 namespace http_util {
-namespace fs = std::filesystem;
-
 using http_server::RequestPtr;
 using http_server::ResponsePtr;
 
-std::string mimeType(const fs::path &p);
 std::string urlDecode(const std::string &in);
 ResponsePtr jsonResponse(int code, std::string body);
 
