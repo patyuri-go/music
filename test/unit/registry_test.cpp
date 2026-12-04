@@ -3,9 +3,9 @@
 // 只覆盖注册表的对外契约：注册校验、所有权、按 id 查询与借用（acquire）。
 // 不读 config.json、不连数据库、不访问网络；库实例全部用下方的 FakeLibrary。
 
-#include "media_library/error.h"
-#include "media_library/library.h"
-#include "runtime/registry.h"
+#include "core/error.h"
+#include "media/library.h"
+#include "media/registry.h"
 
 #include <gtest/gtest.h>
 

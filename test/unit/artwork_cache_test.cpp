@@ -2,8 +2,8 @@
 // 不读 config、不连数据库、不访问网络。
 
 #include "cache/artwork_cache.h"
-#include "media_library/domain.h"
-#include "media_library/source_ref.h"
+#include "media/domain.h"
+#include "media/source_ref.h"
 
 #include <gtest/gtest.h>
 

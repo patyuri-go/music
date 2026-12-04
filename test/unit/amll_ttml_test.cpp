@@ -8,7 +8,7 @@
 // 正向：TTML -> Document，按域逐字段断言。
 // 反向：Document -> TTML，再 parse，serialize 结果必须幂等且字段不丢。
 
-#include "tools/amll_ttml.h"
+#include "media/amll_ttml.h"
 
 #include <gtest/gtest.h>
 

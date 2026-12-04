@@ -1,6 +1,6 @@
 // 请求取消令牌的纯单元测试：只覆盖单向、首个原因获胜与惰性 deadline。
 
-#include "media_library/request_cancel.h"
+#include "core/request_cancel.h"
 
 #include <gtest/gtest.h>
 

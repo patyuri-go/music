@@ -3,7 +3,7 @@
 // 覆盖：五种实体类型的名称往返、简单格式、全类型往返、entity_id 转义、
 // 小写十六进制解码、非法输入，以及曲目/专辑艺术家引用的显式转换。
 
-#include "media_library/source_ref.h"
+#include "media/source_ref.h"
 
 #include <gtest/gtest.h>
 

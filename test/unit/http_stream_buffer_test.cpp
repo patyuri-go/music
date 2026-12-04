@@ -3,7 +3,7 @@
 // 只压「有界缓冲」的语义：水位阻塞、取消唤醒、EOF 与传输错误的区分。
 // 不碰网络、不起 curl。
 
-#include "http_stream_buffer.h"
+#include "stream_buffer.h"
 
 #include <gtest/gtest.h>
 

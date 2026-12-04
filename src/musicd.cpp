@@ -1,24 +1,25 @@
-#include "config.h"
+#include "core/config.h"
 #include <json/json.h>
 
-#include "json_util.h"
+#include "core/json_util.h"
 
-#include "database.h"
-#include "db.h"
-#include "http_server.h"
-#include "http_util.h"
-#include "jellyfin.h"
+#include "db/database.h"
+#include "db/db.h"
+#include "http/server.h"
+#include "http/util.h"
+#include "api/jellyfin/jellyfin.h"
 #include "api/subsonic/subsonic.h"
-#include "media_library/error.h"
-#include "tools/lyrics_ttml.h"
+#include "core/error.h"
+#include "media/lyrics_ttml.h"
 #include "runtime/media_runtime.h"
-#include "storage_client.h"
+#include "content/client.h"
+#include "net/http_stream.h"
 #include "streaming/stream_http.h"
 #include "streaming/stream_scheduler.h"
 #include "api/v1/v1.h"
-#include "api/api-enhanced/ids.h"
-#include "metadata.h"
-#include "schema.h"
+#include "providers/netease/api/ids.h"
+#include "media/metadata.h"
+#include "db/schema.h"
 #include "api/playlist/playlist.h"
 
 
@@ -503,7 +504,7 @@ int main(int argc, char *argv[]) {
 
   // 本地库的字节来源：外部存储服务。其余库（网易云等）不走这条链路。
   {
-    storage_client::Options storage;
+    content::Options storage;
     storage.host = cfg.local.storage_host;
     storage.port = cfg.local.storage_port;
     storage.scheme = cfg.local.storage_scheme;
@@ -511,7 +512,7 @@ int main(int argc, char *argv[]) {
     storage.timeout_ms = cfg.local.storage_timeout_ms;
     storage.max_concurrent = cfg.local.storage_max_concurrent;
     storage.workers = cfg.local.storage_workers;
-    storage_client::initialize(storage);
+    content::initialize(storage);
     std::cout << "[boot] storage=" << storage.scheme << "://" << storage.host
               << ":" << storage.port << " workers=" << storage.workers
               << std::endl;
@@ -1284,7 +1285,7 @@ int main(int argc, char *argv[]) {
   // 否则 worker 会在存储/媒体库已经拆掉之后继续写响应。
   http_server::stopRequestPool();
   stream_http::Scheduler::instance().stop();
-  storage_client::shutdown();
+  content::shutdown();
   // MediaRuntime 析构会按注册逆序关闭全部库，再关闭共享缓存。
   media_runtime.reset();
   return 0;

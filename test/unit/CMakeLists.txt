@@ -27,36 +27,39 @@ add_executable(unit_tests
   ./artwork_cache_test.cpp
   ./netease_artwork_cache_test.cpp
   ./netease_live_test.cpp
-  ${PROJECT_SOURCE_DIR}/src/api/api-enhanced/client.cpp
-  ${PROJECT_SOURCE_DIR}/src/api/api-enhanced/ids.cpp
-  ${PROJECT_SOURCE_DIR}/src/api/api-enhanced/transport.cpp
-  ${PROJECT_SOURCE_DIR}/src/json_util.cpp
-  ${PROJECT_SOURCE_DIR}/src/db.cpp
-  ${PROJECT_SOURCE_DIR}/src/db/session.cpp
-  ${PROJECT_SOURCE_DIR}/src/db/soci_session.cpp
-  ${PROJECT_SOURCE_DIR}/src/http_api_pool.cpp
-  ${PROJECT_SOURCE_DIR}/src/http_server.cpp
-  ${PROJECT_SOURCE_DIR}/src/media_library/source_ref.cpp
-  ${PROJECT_SOURCE_DIR}/src/routing/aspect.cpp
-  ${PROJECT_SOURCE_DIR}/src/runtime/registry.cpp
-  ${PROJECT_SOURCE_DIR}/src/routing/router.cpp
-  ${PROJECT_SOURCE_DIR}/src/routing/media_router.cpp
-  ${PROJECT_SOURCE_DIR}/src/streaming/byte_stream.cpp
-  ${PROJECT_SOURCE_DIR}/src/cache/artwork_cache.cpp
-  ${PROJECT_SOURCE_DIR}/src/cache/cache_descriptor.cpp
-  ${PROJECT_SOURCE_DIR}/src/cache/cache_library.cpp
-  ${PROJECT_SOURCE_DIR}/src/media_library/netease/lyric_parser.cpp
-  ${PROJECT_SOURCE_DIR}/src/media_library/netease/netease_library.cpp
-  ${PROJECT_SOURCE_DIR}/src/cache/sha256.cpp
-  ${PROJECT_SOURCE_DIR}/src/http_client.cpp
-  ${PROJECT_SOURCE_DIR}/src/http_stream_buffer.cpp
-  ${PROJECT_SOURCE_DIR}/src/streaming/stream_plan.cpp
-  ${PROJECT_SOURCE_DIR}/src/streaming/stream_scheduler.cpp
-  ${PROJECT_SOURCE_DIR}/src/tools/amll_ttml.cpp
+  ${PROJECT_SOURCE_DIR}/src/providers/netease/api/src/client.cpp
+  ${PROJECT_SOURCE_DIR}/src/providers/netease/api/src/ids.cpp
+  ${PROJECT_SOURCE_DIR}/src/providers/netease/api/src/transport.cpp
+  ${PROJECT_SOURCE_DIR}/src/core/src/json_util.cpp
+  ${PROJECT_SOURCE_DIR}/src/db/src/db.cpp
+  ${PROJECT_SOURCE_DIR}/src/db/src/session.cpp
+  ${PROJECT_SOURCE_DIR}/src/db/src/soci_session.cpp
+  ${PROJECT_SOURCE_DIR}/src/http/src/api_pool.cpp
+  ${PROJECT_SOURCE_DIR}/src/http/src/server.cpp
+  ${PROJECT_SOURCE_DIR}/src/media/src/source_ref.cpp
+  ${PROJECT_SOURCE_DIR}/src/routing/src/aspect.cpp
+  ${PROJECT_SOURCE_DIR}/src/runtime/src/registry.cpp
+  ${PROJECT_SOURCE_DIR}/src/routing/src/router.cpp
+  ${PROJECT_SOURCE_DIR}/src/routing/src/media_router.cpp
+  ${PROJECT_SOURCE_DIR}/src/io/src/file_stream.cpp
+  ${PROJECT_SOURCE_DIR}/src/net/src/http_stream.cpp
+  ${PROJECT_SOURCE_DIR}/src/cache/src/artwork_cache.cpp
+  ${PROJECT_SOURCE_DIR}/src/cache/src/cache_descriptor.cpp
+  ${PROJECT_SOURCE_DIR}/src/cache/src/cache_library.cpp
+  ${PROJECT_SOURCE_DIR}/src/providers/netease/src/lyric_parser.cpp
+  ${PROJECT_SOURCE_DIR}/src/providers/netease/src/netease_library.cpp
+  ${PROJECT_SOURCE_DIR}/src/cache/src/sha256.cpp
+  ${PROJECT_SOURCE_DIR}/src/net/src/http_client.cpp
+  ${PROJECT_SOURCE_DIR}/src/net/src/stream_buffer.cpp
+  ${PROJECT_SOURCE_DIR}/src/streaming/src/stream_plan.cpp
+  ${PROJECT_SOURCE_DIR}/src/streaming/src/stream_scheduler.cpp
+  ${PROJECT_SOURCE_DIR}/src/media/src/amll_ttml.cpp
 )
 
 target_include_directories(unit_tests PRIVATE
-  ${PROJECT_SOURCE_DIR}/src
+  ${MUSICD_COMPONENT_INCLUDES}
+  ${PROJECT_SOURCE_DIR}/src/net/src
+  ${PROJECT_SOURCE_DIR}/src/http/src
 )
 
 target_link_libraries(unit_tests PRIVATE

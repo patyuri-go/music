@@ -1,6 +1,6 @@
 // http_api_pool::Pool 的纯单元测试：执行、队列上限与停止语义。
 
-#include "http_api_pool.h"
+#include "api_pool.h"
 
 #include <gtest/gtest.h>
 

@@ -4,13 +4,13 @@
 // artwork_location 必须从缓存返回字节，不建立任何 HTTP 连接。歌单封面与
 // 专辑/单曲封面完全同路：命中阅读缓存，未命中才问平台并写回缓存。
 
-#include "api/api-enhanced/client.h"
-#include "api/api-enhanced/transport.h"
-#include "db.h"
+#include "providers/netease/api/client.h"
+#include "providers/netease/api/transport.h"
+#include "db/db.h"
 #include "cache/artwork_cache.h"
 #include "cache/cache_library.h"
-#include "media_library/domain.h"
-#include "media_library/netease/netease_library.h"
+#include "media/domain.h"
+#include "providers/netease/netease_library.h"
 
 #include <gtest/gtest.h>
 

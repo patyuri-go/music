@@ -14,13 +14,13 @@
 //   MUSICD_NETEASE_ALBUM_ID      默认 32311
 //   MUSICD_NETEASE_PLAYLIST_ID   默认 3778678
 
-#include "api/api-enhanced/client.h"
-#include "api/api-enhanced/transport.h"
+#include "providers/netease/api/client.h"
+#include "providers/netease/api/transport.h"
 #include "cache/cache_library.h"
-#include "media_library/domain.h"
-#include "media_library/library.h"
-#include "media_library/netease/netease_library.h"
-#include "media_library/stream_resolve.h"
+#include "media/domain.h"
+#include "media/library.h"
+#include "providers/netease/netease_library.h"
+#include "media/stream_resolve.h"
 
 #include <gtest/gtest.h>
 #include <json/json.h>

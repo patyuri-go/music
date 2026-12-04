@@ -6,9 +6,9 @@
 // seed 成功后向 stdout 输出 shell 可 eval 的 KEY='VALUE' 行；
 // 测试脚本据此拿到真实行 id。所有数据都带 __fixture__ 前缀，可重复执行。
 
-#include "config.h"
-#include "db.h"
-#include "schema.h"
+#include "core/config.h"
+#include "db/db.h"
+#include "db/schema.h"
 
 #include "fixture_ids.h"
 

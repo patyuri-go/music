@@ -3,7 +3,8 @@
 // 只压本地文件流：远端流的「EOF vs 传输错误」区分需要真连一次上游，
 // 那部分由 test/storage_test.cpp 的集成用例覆盖（这里不碰网络）。
 
-#include "streaming/byte_stream.h"
+#include "io/byte_stream.h"
+#include "io/file_stream.h"
 
 #include <gtest/gtest.h>
 

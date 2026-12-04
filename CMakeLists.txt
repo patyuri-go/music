@@ -57,60 +57,82 @@ if(MUSICD_BASELINE_CHECK)
     "更新 ${MUSICD_VCPKG_ROOT}，或同步调整 vcpkg.json 的 builtin-baseline")
 endif()
 
+set(MUSICD_COMPONENT_INCLUDES
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/core/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/io/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/net/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/http/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/db/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/content/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/media/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/protocol/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/providers/local/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/providers/netease/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/providers/netease/api/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/routing/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/cache/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/streaming/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/api/include
+)
+
 add_executable(musicd
-  ./src/config.cpp
-  ./src/json_util.cpp
-  ./src/db.cpp
-  ./src/db/session.cpp
-  ./src/db/soci_session.cpp
-  ./src/schema.cpp
-  ./src/schema_pg.cpp
-  ./src/storage.cpp
-  ./src/database.cpp
-  ./src/metadata.cpp
-  ./src/http_client.cpp
-  ./src/http_stream_buffer.cpp
-  ./src/http_util.cpp
-  ./src/http_server.cpp
-  ./src/http_api_pool.cpp
-  ./src/storage_client.cpp
+  ./src/core/src/config.cpp
+  ./src/core/src/json_util.cpp
+  ./src/db/src/db.cpp
+  ./src/db/src/session.cpp
+  ./src/db/src/soci_session.cpp
+  ./src/db/src/schema.cpp
+  ./src/db/src/schema_pg.cpp
+  ./src/db/src/storage.cpp
+  ./src/db/src/database.cpp
+  ./src/media/src/metadata.cpp
+  ./src/media/src/source_ref.cpp
+  ./src/media/src/lyrics_ttml.cpp
+  ./src/media/src/amll_ttml.cpp
+  ./src/net/src/http_client.cpp
+  ./src/net/src/stream_buffer.cpp
+  ./src/net/src/http_stream.cpp
+  ./src/io/src/file_stream.cpp
+  ./src/http/src/util.cpp
+  ./src/http/src/server.cpp
+  ./src/http/src/api_pool.cpp
+  ./src/protocol/src/error.cpp
+  ./src/protocol/src/subsonic/envelope.cpp
+  ./src/protocol/src/jellyfin/problem.cpp
+  ./src/content/src/client.cpp
   ./src/musicd.cpp
-  ./src/media_library/source_ref.cpp
-  ./src/media_library/local/local_library.cpp
-  ./src/runtime/registry.cpp
-  ./src/routing/aspect.cpp
-  ./src/routing/entity_link.cpp
-  ./src/routing/router.cpp
-  ./src/routing/media_router.cpp
-  ./src/runtime/media_runtime.cpp
-  ./src/runtime/library_directory.cpp
-  ./src/streaming/byte_stream.cpp
-  ./src/routing/artwork.cpp
-  ./src/cache/artwork_cache.cpp
-  ./src/cache/cache_descriptor.cpp
-  ./src/cache/cache_library.cpp
-  ./src/cache/sha256.cpp
-  ./src/media_library/netease/netease_library.cpp
-  ./src/media_library/netease/lyric_parser.cpp
-  ./src/tools/lyrics_ttml.cpp
-  ./src/routing/playlist_directory.cpp
-  ./src/tools/amll_ttml.cpp
-  ./src/streaming/stream_http.cpp
-  ./src/streaming/stream_plan.cpp
-  ./src/streaming/stream_scheduler.cpp
-  ./src/api/subsonic/subsonic.cpp
-  ./src/api/subsonic/access_log.cpp
-  ./src/api/subsonic/envelope.cpp
-  ./src/api/subsonic/dto.cpp
-  ./src/api/subsonic/params.cpp
-  ./src/api/v1/v1.cpp
-  ./src/api/api-enhanced/transport.cpp
-  ./src/api/api-enhanced/ids.cpp
-  ./src/api/api-enhanced/client.cpp
-  ./src/api/jellyfin/ids.cpp
-  ./src/api/jellyfin/dto.cpp
-  ./src/api/jellyfin/jellyfin.cpp
-  ./src/api/playlist/playlist.cpp
+  ./src/providers/local/src/local_library.cpp
+  ./src/runtime/src/registry.cpp
+  ./src/runtime/src/media_runtime.cpp
+  ./src/runtime/src/library_directory.cpp
+  ./src/routing/src/aspect.cpp
+  ./src/routing/src/entity_link.cpp
+  ./src/routing/src/router.cpp
+  ./src/routing/src/media_router.cpp
+  ./src/routing/src/artwork.cpp
+  ./src/routing/src/playlist_directory.cpp
+  ./src/cache/src/artwork_cache.cpp
+  ./src/cache/src/cache_descriptor.cpp
+  ./src/cache/src/cache_library.cpp
+  ./src/cache/src/sha256.cpp
+  ./src/providers/netease/src/netease_library.cpp
+  ./src/providers/netease/src/lyric_parser.cpp
+  ./src/providers/netease/api/src/transport.cpp
+  ./src/providers/netease/api/src/ids.cpp
+  ./src/providers/netease/api/src/client.cpp
+  ./src/streaming/src/stream_http.cpp
+  ./src/streaming/src/stream_plan.cpp
+  ./src/streaming/src/stream_scheduler.cpp
+  ./src/api/src/subsonic/subsonic.cpp
+  ./src/api/src/subsonic/access_log.cpp
+  ./src/api/src/subsonic/dto.cpp
+  ./src/api/src/subsonic/params.cpp
+  ./src/api/src/v1/v1.cpp
+  ./src/api/src/jellyfin/ids.cpp
+  ./src/api/src/jellyfin/dto.cpp
+  ./src/api/src/jellyfin/jellyfin.cpp
+  ./src/api/src/playlist/playlist.cpp
 )
 
 # 全部依赖来自 vcpkg manifest（见 vcpkg.json）。
@@ -143,10 +165,7 @@ target_link_libraries(musicd PRIVATE
 )
 
 target_include_directories(musicd PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/src
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/api/jellyfin
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/api/playlist
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/api/api-enhanced
+  ${MUSICD_COMPONENT_INCLUDES}
 )
 
 # 测试程序（C++）：test/ 目录。均为独立可执行文件，手工运行。
@@ -154,44 +173,44 @@ target_include_directories(musicd PRIVATE
 
 add_executable(playlist_test
   ./test/playlist_test.cpp
-  ./src/json_util.cpp
+  ./src/core/src/json_util.cpp
 )
 target_link_libraries(playlist_test PRIVATE Drogon::Drogon)
 target_include_directories(playlist_test PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${MUSICD_COMPONENT_INCLUDES}
   ${CMAKE_CURRENT_SOURCE_DIR}/test
 )
 musicd_test_target(playlist_test)
 
 add_executable(lyrics_test
   ./test/lyrics_test.cpp
-  ./src/json_util.cpp
+  ./src/core/src/json_util.cpp
 )
 target_link_libraries(lyrics_test PRIVATE Drogon::Drogon)
 target_include_directories(lyrics_test PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${MUSICD_COMPONENT_INCLUDES}
   ${CMAKE_CURRENT_SOURCE_DIR}/test
 )
 musicd_test_target(lyrics_test)
 
 add_executable(artists_test
   ./test/artists_test.cpp
-  ./src/json_util.cpp
+  ./src/core/src/json_util.cpp
 )
 target_link_libraries(artists_test PRIVATE Drogon::Drogon)
 target_include_directories(artists_test PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${MUSICD_COMPONENT_INCLUDES}
   ${CMAKE_CURRENT_SOURCE_DIR}/test
 )
 musicd_test_target(artists_test)
 
 add_executable(storage_test
   ./test/storage_test.cpp
-  ./src/json_util.cpp
+  ./src/core/src/json_util.cpp
 )
 target_link_libraries(storage_test PRIVATE Drogon::Drogon)
 target_include_directories(storage_test PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${MUSICD_COMPONENT_INCLUDES}
   ${CMAKE_CURRENT_SOURCE_DIR}/test
 )
 musicd_test_target(storage_test)
@@ -200,11 +219,11 @@ musicd_test_target(storage_test)
 # 由 run_integration.sh 驱动，**不**注册进 CTest。
 add_executable(cross_library_test
   ./test/cross_library_test.cpp
-  ./src/json_util.cpp
+  ./src/core/src/json_util.cpp
 )
 target_link_libraries(cross_library_test PRIVATE Drogon::Drogon)
 target_include_directories(cross_library_test PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${MUSICD_COMPONENT_INCLUDES}
   ${CMAKE_CURRENT_SOURCE_DIR}/test
 )
 musicd_test_target(cross_library_test)
@@ -213,11 +232,11 @@ musicd_test_target(cross_library_test)
 # 由 run_integration.sh 驱动，**不**注册进 CTest。
 add_executable(third_party_test
   ./test/third_party_test.cpp
-  ./src/json_util.cpp
+  ./src/core/src/json_util.cpp
 )
 target_link_libraries(third_party_test PRIVATE Drogon::Drogon JsonCpp::JsonCpp)
 target_include_directories(third_party_test PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${MUSICD_COMPONENT_INCLUDES}
   ${CMAKE_CURRENT_SOURCE_DIR}/test
 )
 musicd_test_target(third_party_test)
@@ -226,11 +245,11 @@ musicd_test_target(third_party_test)
 # 由 run_integration.sh 驱动，**不**注册进 CTest。
 add_executable(stream_cancel_test
   ./test/stream_cancel_test.cpp
-  ./src/json_util.cpp
+  ./src/core/src/json_util.cpp
 )
 target_link_libraries(stream_cancel_test PRIVATE Drogon::Drogon)
 target_include_directories(stream_cancel_test PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${MUSICD_COMPONENT_INCLUDES}
   ${CMAKE_CURRENT_SOURCE_DIR}/test
 )
 musicd_test_target(stream_cancel_test)
@@ -241,7 +260,7 @@ add_executable(fake_storage
 )
 target_link_libraries(fake_storage PRIVATE Drogon::Drogon)
 target_include_directories(fake_storage PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${MUSICD_COMPONENT_INCLUDES}
   ${CMAKE_CURRENT_SOURCE_DIR}/test
 )
 musicd_test_target(fake_storage)
@@ -259,7 +278,7 @@ add_executable(fake_netease
 )
 target_link_libraries(fake_netease PRIVATE Drogon::Drogon)
 target_include_directories(fake_netease PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${MUSICD_COMPONENT_INCLUDES}
   ${CMAKE_CURRENT_SOURCE_DIR}/test
 )
 musicd_test_target(fake_netease)
@@ -267,15 +286,15 @@ musicd_test_target(fake_netease)
 # 夹具写入/清理：直接连中央库，复用 config/db/schema/storage。
 add_executable(test_fixture
   ./test/test_fixture.cpp
-  ./src/config.cpp
-  ./src/json_util.cpp
-  ./src/db.cpp
-  ./src/db/session.cpp
-  ./src/db/soci_session.cpp
-  ./src/schema.cpp
-  ./src/schema_pg.cpp
-  ./src/database.cpp
-  ./src/storage.cpp
+  ./src/core/src/config.cpp
+  ./src/core/src/json_util.cpp
+  ./src/db/src/db.cpp
+  ./src/db/src/session.cpp
+  ./src/db/src/soci_session.cpp
+  ./src/db/src/schema.cpp
+  ./src/db/src/schema_pg.cpp
+  ./src/db/src/database.cpp
+  ./src/db/src/storage.cpp
 )
 target_link_libraries(test_fixture PRIVATE
   Drogon::Drogon
@@ -284,7 +303,7 @@ target_link_libraries(test_fixture PRIVATE
   PostgreSQL::PostgreSQL
 )
 target_include_directories(test_fixture PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${MUSICD_COMPONENT_INCLUDES}
   ${CMAKE_CURRENT_SOURCE_DIR}/test
 )
 musicd_test_target(test_fixture)

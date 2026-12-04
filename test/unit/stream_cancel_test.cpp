@@ -5,7 +5,7 @@
 
 #include "streaming/stream_cancel.h"
 
-#include "media_library/request_cancel.h"
+#include "core/request_cancel.h"
 
 #include <drogon/HttpResponse.h>
 #include <trantor/net/AsyncStream.h>

@@ -6,9 +6,9 @@
 // 不读 config.json、不连数据库、不访问网络：registry 用内存实现，
 // EntityLinkResolver 与 AspectPriority 用下面的假实现。
 
-#include "media_library/error.h"
-#include "media_library/library.h"
-#include "runtime/registry.h"
+#include "core/error.h"
+#include "media/library.h"
+#include "media/registry.h"
 #include "routing/media_router.h"
 #include "routing/router.h"
 

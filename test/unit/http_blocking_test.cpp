@@ -3,7 +3,7 @@
 // 这里不启动 Drogon：run_blocking 的断连检测依赖真实连接，由集成测试覆盖；
 // 本文件只压「不执行 handler」与最小 JSON 响应这两条契约。
 
-#include "http_server.h"
+#include "http/server.h"
 
 #include <gtest/gtest.h>
 

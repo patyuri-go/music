@@ -13,8 +13,8 @@
 
 #include <cstdint>
 
-#include "api/api-enhanced/client.h"
-#include "api/api-enhanced/transport.h"
+#include "providers/netease/api/client.h"
+#include "providers/netease/api/transport.h"
 
 namespace {
 

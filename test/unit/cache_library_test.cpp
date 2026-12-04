@@ -4,7 +4,7 @@
 // 只使用每个用例自己的临时目录与临时 SQLite 文件；不读 config、不连主库、
 // 不访问网络。
 
-#include "db.h"
+#include "db/db.h"
 #include "cache/cache_descriptor.h"
 #include "cache/cache_library.h"
 #include "cache/sha256.h"
