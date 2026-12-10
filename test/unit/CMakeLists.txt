@@ -19,6 +19,7 @@ add_executable(unit_tests
   ./http_api_pool_test.cpp
   ./http_blocking_test.cpp
   ./byte_stream_test.cpp
+  ./byte_io_test.cpp
   ./http_stream_buffer_test.cpp
   ./stream_plan_test.cpp
   ./stream_scheduler_test.cpp

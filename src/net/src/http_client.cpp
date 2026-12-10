@@ -94,7 +94,7 @@ std::size_t append_cb(char *buffer, std::size_t size, std::size_t count,
   return size * count;
 }
 
-// 一次流式连接的共享状态。生产者是 libcurl，消费者是 ByteStream。
+// 一次流式连接的共享状态。生产者是 libcurl，消费者是 IByteReader。
 //
 // 正文不在这里排队，而是进 StreamBuffer：它有字节水位，写满就挡住生产者，
 // 从而把背压一路传回上游 socket。这里只保留「响应头 + 终态」这点小状态。

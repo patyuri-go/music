@@ -4,7 +4,7 @@
 #include "http/server.h"
 
 #include "core/error.h"
-#include "io/byte_stream.h"
+#include "io/byte_io.h"
 #include "media/domain.h"
 #include "protocol/error.h"
 #include "protocol/protocol.h"
@@ -13,7 +13,7 @@
 #include <memory>
 #include <string>
 
-// HTTP 侧的字节出口：把 ByteStream 按 Range 语义写成响应。
+// HTTP 侧的字节出口：把 IByteReader 按 Range 语义写成响应。
 //
 // 这是全进程唯一允许「把 locator 变成字节」的地方；locator 只经 MediaRouter
 // （音频）或 ArtworkService（封面）流进来，不会出现在响应头或响应体里。

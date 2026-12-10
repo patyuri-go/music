@@ -4,7 +4,7 @@
 #include "cache/artwork_cache.h"
 #include "net/http_client.h"
 #include "net/http_stream.h"
-#include "io/byte_stream.h"
+#include "io/byte_io.h"
 #include "providers/netease/lyric_parser.h"
 
 #include <algorithm>
@@ -1005,7 +1005,7 @@ NeteaseLibrary::resolve_playback(const TrackRef &ref, StreamIntent intent,
     return R::success(ResolvedStream{std::move(metadata), nullptr});
   }
 
-  auto probe = make_http_stream(
+  auto probe = musicd::io::make_http_stream(
       url.value().url, metadata.mime_type,
       metadata.size_bytes > 0
           ? std::optional<std::int64_t>(metadata.size_bytes)
@@ -1014,11 +1014,17 @@ NeteaseLibrary::resolve_playback(const TrackRef &ref, StreamIntent intent,
   if (!probe.ok()) {
     return R::failure(probe.error());
   }
-  const Status ready = probe.value()->prepare();
+  auto *meta = musicd::io::as_stream_metadata(probe.value().get());
+  if (meta == nullptr) {
+    std::cerr << "netease stream lacks metadata capability" << std::endl;
+    return R::failure(Error::make(ErrorCode::Internal,
+                                  "stream lacks metadata capability"));
+  }
+  const auto ready = meta->prepare();
   if (!ready.ok()) {
     return R::failure(ready.error());
   }
-  const StreamInfo info = probe.value()->info();
+  const musicd::io::StreamInfo info = meta->info();
   if (info.size_bytes > 0) {
     metadata.size_bytes = info.size_bytes;
   }
@@ -1236,17 +1242,18 @@ NeteaseLibrary::artwork_location(const ArtworkRef &ref, StreamIntent intent,
   auto source_factory = [this, owner = ref.owner, width = ref.width,
                          height = ref.height, ctx, mime, timeout,
                          abandon = abandon_hook(ctx)]()
-      -> Result<std::unique_ptr<ByteStream>> {
+      -> Result<std::unique_ptr<musicd::io::IByteReader>> {
     const auto picture = picture_url(owner, ctx);
     if (!picture.ok()) {
-      return Result<std::unique_ptr<ByteStream>>::failure(picture.error());
+      return Result<std::unique_ptr<musicd::io::IByteReader>>::failure(
+          picture.error());
     }
     // 尺寸只在上游 URL 上体现；本地不解码、不缩放。
-    return make_http_stream(with_artwork_param(picture.value(), width, height), mime,
+    return musicd::io::make_http_stream(with_artwork_param(picture.value(), width, height), mime,
                             std::nullopt, true, timeout, 0, 0, abandon);
   };
 
-  std::unique_ptr<ByteStream> stream;
+  std::unique_ptr<musicd::io::IByteReader> stream;
   if (cache != nullptr && cache->enabled()) {
     auto opened = cache->open(descriptor, source_factory, mime, validator);
     if (opened.ok()) {
@@ -1271,11 +1278,17 @@ NeteaseLibrary::artwork_location(const ArtworkRef &ref, StreamIntent intent,
     return R::failure(
         Error::make(ErrorCode::Internal, "artwork stream is not available"));
   }
-  const Status ready = stream->prepare();
+  auto *meta = musicd::io::as_stream_metadata(stream.get());
+  if (meta == nullptr) {
+    std::cerr << "netease artwork stream lacks metadata capability" << std::endl;
+    return R::failure(Error::make(ErrorCode::Internal,
+                                  "stream lacks metadata capability"));
+  }
+  const auto ready = meta->prepare();
   if (!ready.ok()) {
     return R::failure(ready.error());
   }
-  const StreamInfo info = stream->info();
+  const musicd::io::StreamInfo info = meta->info();
   if (info.size_bytes >= 0) {
     metadata.size_bytes = info.size_bytes;
   }

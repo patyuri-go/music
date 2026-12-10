@@ -1,7 +1,7 @@
 #ifndef MEDIA_LIBRARY_STREAM_RESOLVE_H
 #define MEDIA_LIBRARY_STREAM_RESOLVE_H
 
-#include "io/byte_stream.h"
+#include "io/byte_io.h"
 #include "media/domain.h"
 #include "media/source_ref.h"
 
@@ -23,7 +23,7 @@ enum class StreamIntent { MetadataOnly, OpenStream };
 // 流对外的元数据。只保留 HTTP 层/门面真正需要的字段；
 // 长度、可 seek、etag 等共性字段继承自 StreamInfo。
 // locator、kind、重定向策略、超时等实现细节留在媒体库内部。
-struct StreamMetadata : StreamInfo {
+struct StreamMetadata : musicd::io::StreamInfo {
   SourceRef owner;
   int bitrate_kbps = 0;
   std::string quality;
@@ -33,7 +33,7 @@ struct StreamMetadata : StreamInfo {
 // 一次流解析的结果。MetadataOnly 时 stream 为空。
 struct ResolvedStream {
   StreamMetadata metadata;
-  std::unique_ptr<ByteStream> stream;
+  std::unique_ptr<musicd::io::IByteReader> stream;
 };
 
 } // namespace media_library

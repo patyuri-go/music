@@ -58,10 +58,8 @@ using media_library::PlaylistRef;
 using media_library::Result;
 using media_library::Router;
 using media_library::SourceRef;
-using media_library::ByteStream;
 using media_library::ResolvedStream;
 using media_library::Status;
-using media_library::StreamInfo;
 using media_library::StreamIntent;
 using media_library::StreamResolver;
 using media_library::TrackRef;
@@ -69,19 +67,28 @@ using media_library::TrackRef;
 // ---- 假实现 ---------------------------------------------------------------
 
 // 只用于验证“OpenStream 的库必须自己 prepare()”这条契约。
-class FakeByteStream final : public ByteStream {
+class FakeByteStream final : public musicd::io::IByteReader,
+                             public musicd::io::IStreamMetadata,
+                             public musicd::io::ISeekableReader {
 public:
-  StreamInfo info() const override {
-    return StreamInfo{"audio/wav", 1234, true};
+  musicd::io::StreamInfo info() const override {
+    musicd::io::StreamInfo info;
+    info.mime_type = "audio/wav";
+    info.size_bytes = 1234;
+    info.seekable = true;
+    return info;
   }
-  Status prepare() override {
+  musicd::Status prepare() override {
     ++prepare_calls;
-    return Status::success();
+    return musicd::Status::success();
   }
-  Result<std::vector<std::byte>> read(std::size_t) override {
-    return Result<std::vector<std::byte>>::success({});
+  Result<std::size_t, musicd::io::ByteIoError>
+  read(musicd::io::ByteSpan) override {
+    return Result<std::size_t, musicd::io::ByteIoError>::success(0);
   }
-  Status seek(std::int64_t) override { return Status::success(); }
+  Result<void, musicd::io::ByteIoError> seek(std::int64_t) override {
+    return Result<void, musicd::io::ByteIoError>::success();
+  }
 
   int prepare_calls = 0;
 };

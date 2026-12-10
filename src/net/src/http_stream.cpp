@@ -10,13 +10,29 @@
 #include <mutex>
 #include <utility>
 
-namespace media_library {
+namespace musicd::io {
 namespace {
 
 constexpr std::size_t kReadChunk = 65536;
 
 Error internal_error(std::string message) {
   return Error::make(ErrorCode::Internal, std::move(message));
+}
+
+// 把打开阶段的 Error 收敛成字节层错误。打开失败只可能是这几类；
+// 其余按 Io 处理。
+ByteIoError byte_error_from(const Error &error) {
+  switch (error.code) {
+  case ErrorCode::Cancelled:
+    return ByteIoError::Aborted;
+  case ErrorCode::Timeout:
+  case ErrorCode::ProviderUnavailable:
+    return ByteIoError::Disconnected;
+  case ErrorCode::InvalidRequest:
+    return ByteIoError::InvalidArgument;
+  default:
+    return ByteIoError::Io;
+  }
 }
 
 // 只接受绝对 http(s) 地址：相对 Location 需要按响应 URL 解析，这里不做，
@@ -36,25 +52,28 @@ std::atomic<std::size_t> g_upstream_buffer_bytes{0};
 // 因此这里维护「当前连接对应的起始偏移」，seek 先关后置。
 // ---------------------------------------------------------------------------
 
-class HttpByteStream final : public ByteStream {
+class HttpByteStream final : public IByteReader,
+                             public IStreamMetadata,
+                             public ISeekableReader,
+                             public ILocalPath {
 public:
-  static Result<std::unique_ptr<ByteStream>>
+  static Result<std::unique_ptr<IByteReader>>
   open(std::string locator, std::string mime_type,
        std::optional<std::int64_t> size, bool seekable,
        std::int64_t open_timeout_ms, int max_redirects,
        std::size_t buffer_bytes, http_client::CancelHook abandon) {
     if (locator.empty()) {
-      return Result<std::unique_ptr<ByteStream>>::failure(
+      return Result<std::unique_ptr<IByteReader>>::failure(
           internal_error("byte stream has no locator"));
     }
     StreamInfo info;
     info.mime_type = std::move(mime_type);
     info.size_bytes = size.value_or(-1);
     info.seekable = seekable;
-    std::unique_ptr<ByteStream> stream(new HttpByteStream(
+    std::unique_ptr<IByteReader> stream(new HttpByteStream(
         std::move(locator), std::move(info), open_timeout_ms, max_redirects,
         buffer_bytes, std::move(abandon)));
-    return Result<std::unique_ptr<ByteStream>>::success(std::move(stream));
+    return Result<std::unique_ptr<IByteReader>>::success(std::move(stream));
   }
 
   ~HttpByteStream() override { close_handle(); }
@@ -80,34 +99,35 @@ public:
     return Status::success();
   }
 
-  Result<std::vector<std::byte>> read(std::size_t max_bytes) override {
-    if (max_bytes == 0) {
-      return Result<std::vector<std::byte>>::success({});
+  Result<std::size_t, ByteIoError> read(ByteSpan buffer) override {
+    if (buffer.empty()) {
+      return Result<std::size_t, ByteIoError>::success(0);
     }
     if (!ensure_open()) {
-      return Result<std::vector<std::byte>>::failure(open_error_);
+      return Result<std::size_t, ByteIoError>::failure(
+          byte_error_from(open_error_));
     }
     if (abandoned()) {
-      return Result<std::vector<std::byte>>::failure(
-          Error::make(ErrorCode::Cancelled, "remote stream cancelled"));
+      close_handle();
+      return Result<std::size_t, ByteIoError>::failure(ByteIoError::Aborted);
     }
-    std::size_t want = std::min<std::size_t>(max_bytes, kReadChunk);
+    std::size_t want = std::min<std::size_t>(buffer.size(), kReadChunk);
     if (info_.size_bytes >= 0) {
       const std::int64_t remaining = info_.size_bytes - offset_;
       if (remaining <= 0) {
         close_handle();
-        return Result<std::vector<std::byte>>::success({});
+        return Result<std::size_t, ByteIoError>::success(0);
       }
       if (static_cast<std::int64_t>(want) > remaining) {
         want = static_cast<std::size_t>(remaining);
       }
     }
-    std::vector<std::byte> out(want);
-    const long long got = handle_.read(reinterpret_cast<char *>(out.data()), want);
+    const long long got =
+        handle_.read(reinterpret_cast<char *>(buffer.data()), want);
     if (got == 0) {
       // 正常 EOF：上游读完了。
       close_handle();
-      return Result<std::vector<std::byte>>::success({});
+      return Result<std::size_t, ByteIoError>::success(0);
     }
     if (got < 0) {
       // 传输错误或已取消。绝不能当成 EOF —— 否则客户端会把截断的音频
@@ -115,37 +135,33 @@ public:
       const bool was_cancelled = abandoned();
       close_handle();
       if (was_cancelled) {
-        return Result<std::vector<std::byte>>::failure(
-            Error::make(ErrorCode::Cancelled, "remote stream cancelled"));
+        return Result<std::size_t, ByteIoError>::failure(
+            ByteIoError::Aborted);
       }
-      return Result<std::vector<std::byte>>::failure(
-          Error::make(ErrorCode::ProviderUnavailable,
-                      "remote stream interrupted"));
+      return Result<std::size_t, ByteIoError>::failure(
+          ByteIoError::Disconnected);
     }
-    out.resize(static_cast<std::size_t>(got));
     offset_ += got;
-    return Result<std::vector<std::byte>>::success(std::move(out));
+    return Result<std::size_t, ByteIoError>::success(
+        static_cast<std::size_t>(got));
   }
 
-  Status seek(std::int64_t offset) override {
+  Result<void, ByteIoError> seek(std::int64_t offset) override {
     if (offset < 0) {
-      return Status::failure(
-          Error::make(ErrorCode::InvalidRequest, "negative seek offset"));
+      return Result<void, ByteIoError>::failure(ByteIoError::InvalidArgument);
     }
     if (!info_.seekable) {
-      return Status::failure(
-          Error::make(ErrorCode::Unsupported, "stream is not seekable"));
+      return Result<void, ByteIoError>::failure(ByteIoError::InvalidArgument);
     }
-    if (info_.size_bytes >= 0 && offset > info_.size_bytes) {
-      return Status::failure(
-          Error::make(ErrorCode::InvalidRequest, "seek beyond end of stream"));
-    }
+    // 允许 seek 越过末尾：随后的 read 会立即返回 EOF。
     close_handle();
     offset_ = offset;
-    return Status::success();
+    return Result<void, ByteIoError>::success();
   }
 
-  void cancel() override {
+  std::optional<std::string> local_path() const override { return std::nullopt; }
+
+  void abort() noexcept override {
     // 幂等 + 可从任意线程调用。这里只碰「取消闭包」和标志，不碰 open_ /
     // handle_：它们归读线程所有，跨线程修改会造成数据竞争。
     std::function<void()> fn;
@@ -283,7 +299,7 @@ private:
     }
     handle_ = std::move(stream);
     {
-      // 抓一份取消闭包，供 cancel() 从别的线程安全调用。
+      // 抓一份取消闭包，供 abort() 从别的线程安全调用。
       std::lock_guard<std::mutex> lock(cancel_mutex_);
       cancel_fn_ = handle_.close;
     }
@@ -320,7 +336,7 @@ private:
   http_client::Stream handle_;
   bool open_ = false;
   Error open_error_;
-  // cancel() 可跨线程调用，所以取消闭包与标志各自有锁；open_ / handle_
+  // abort() 可跨线程调用，所以取消闭包与标志各自有锁；open_ / handle_
   // 仍只归读线程所有，避免竞争。
   mutable std::mutex cancel_mutex_;
   std::function<void()> cancel_fn_;
@@ -330,7 +346,7 @@ private:
 };
 } // namespace
 
-Result<std::unique_ptr<ByteStream>>
+Result<std::unique_ptr<IByteReader>>
 make_http_stream(std::string locator, std::string mime_type,
                  std::optional<std::int64_t> size, bool seekable,
                  std::int64_t open_timeout_ms, int max_redirects,
@@ -344,4 +360,4 @@ void set_upstream_buffer_bytes(std::size_t bytes) {
   g_upstream_buffer_bytes.store(bytes);
 }
 
-} // namespace media_library
+} // namespace musicd::io

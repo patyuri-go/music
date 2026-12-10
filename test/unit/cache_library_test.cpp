@@ -32,7 +32,12 @@ namespace {
 
 namespace fs = std::filesystem;
 
-using media_library::ByteStream;
+using musicd::io::ByteIoError;
+using musicd::io::ByteSpan;
+using musicd::io::IByteReader;
+using musicd::io::ISeekableReader;
+using musicd::io::IStreamMetadata;
+using musicd::io::StreamInfo;
 using media_library::CacheLibrary;
 using media_library::CacheLibraryOptions;
 using media_library::CacheObject;
@@ -42,7 +47,6 @@ using media_library::Overwrite;
 using media_library::Result;
 using media_library::SourceFactory;
 using media_library::Status;
-using media_library::StreamInfo;
 
 class TempCacheDir {
 public:
@@ -77,7 +81,9 @@ struct SourceProbe {
 };
 
 // 可控的内存字节流：用来模拟已知/未知长度、seek、读错误与取消。
-class MemoryStream final : public ByteStream {
+class MemoryStream final : public IByteReader,
+                           public IStreamMetadata,
+                           public ISeekableReader {
 public:
   MemoryStream(std::string data, std::string mime_type, bool seekable,
                bool report_size, std::int64_t fail_after,
@@ -95,52 +101,49 @@ public:
     return info;
   }
 
-  Status prepare() override { return Status::success(); }
+  musicd::Status prepare() override {
+    return musicd::Status::success();
+  }
 
-  Result<std::vector<std::byte>> read(std::size_t max_bytes) override {
+  Result<std::size_t, ByteIoError> read(ByteSpan buffer) override {
+    if (aborted_) {
+      return Result<std::size_t, ByteIoError>::failure(ByteIoError::Aborted);
+    }
     if (fail_after_ >= 0 &&
         offset_ >= static_cast<std::size_t>(fail_after_)) {
-      return Result<std::vector<std::byte>>::failure(
-          media_library::Error::make(ErrorCode::Internal,
-                                     "source read failed"));
+      return Result<std::size_t, ByteIoError>::failure(ByteIoError::Io);
     }
-    if (offset_ >= data_.size()) {
-      return Result<std::vector<std::byte>>::success({});
+    if (buffer.empty() || offset_ >= data_.size()) {
+      return Result<std::size_t, ByteIoError>::success(0);
     }
     std::size_t count =
-        std::min(max_bytes, data_.size() - static_cast<std::size_t>(offset_));
+        std::min(buffer.size(), data_.size() - static_cast<std::size_t>(offset_));
     if (fail_after_ >= 0) {
       const std::size_t remaining =
           static_cast<std::size_t>(fail_after_) - offset_;
       count = std::min(count, remaining);
     }
-    std::vector<std::byte> out(count);
-    std::memcpy(out.data(), data_.data() + offset_, count);
+    std::memcpy(buffer.data(), data_.data() + offset_, count);
     offset_ += count;
-    return Result<std::vector<std::byte>>::success(std::move(out));
+    return Result<std::size_t, ByteIoError>::success(count);
   }
 
-  Status seek(std::int64_t offset) override {
+  Result<void, ByteIoError> seek(std::int64_t offset) override {
     if (offset < 0 || static_cast<std::size_t>(offset) > data_.size()) {
-      return Status::failure(media_library::Error::make(
-          ErrorCode::InvalidRequest, "invalid seek"));
+      return Result<void, ByteIoError>::failure(ByteIoError::InvalidArgument);
     }
     if (!seekable_ && offset != 0) {
-      return Status::failure(media_library::Error::make(
-          ErrorCode::Unsupported, "source is not seekable"));
+      return Result<void, ByteIoError>::failure(ByteIoError::InvalidArgument);
     }
     offset_ = static_cast<std::size_t>(offset);
-    return Status::success();
+    return Result<void, ByteIoError>::success();
   }
 
-  void cancel() override {
+  void abort() noexcept override {
+    aborted_ = true;
     if (probe_) {
       probe_->cancelled = true;
     }
-  }
-
-  std::optional<std::string> local_path() const override {
-    return std::nullopt;
   }
 
 private:
@@ -150,6 +153,7 @@ private:
   bool report_size_ = true;
   std::int64_t fail_after_ = -1;
   std::size_t offset_ = 0;
+  bool aborted_ = false;
   std::shared_ptr<SourceProbe> probe_;
 };
 
@@ -160,12 +164,12 @@ SourceFactory sourceFactory(std::string data,
                             std::shared_ptr<SourceProbe> probe = nullptr) {
   return [data = std::move(data), mime_type = std::move(mime_type), seekable,
           report_size, fail_after, probe]()
-             -> Result<std::unique_ptr<ByteStream>> {
+             -> Result<std::unique_ptr<IByteReader>> {
     if (probe) {
       probe->factory_called = true;
       ++probe->factory_calls;
     }
-    return Result<std::unique_ptr<ByteStream>>::success(
+    return Result<std::unique_ptr<IByteReader>>::success(
         std::make_unique<MemoryStream>(data, mime_type, seekable, report_size,
                                        fail_after, probe));
   };
@@ -189,19 +193,27 @@ bool writeString(CacheObject &object, const std::string &content) {
       .ok();
 }
 
-bool readAll(ByteStream &stream, std::string &out) {
+bool readAll(IByteReader &stream, std::string &out) {
   out.clear();
+  std::vector<std::byte> buffer(4096);
   while (true) {
-    auto chunk = stream.read(4096);
+    auto chunk = stream.read(ByteSpan(buffer.data(), buffer.size()));
     if (!chunk.ok()) {
       return false;
     }
-    if (chunk.value().empty()) {
+    if (chunk.value() == 0) {
       return true;
     }
-    out.append(reinterpret_cast<const char *>(chunk.value().data()),
-               chunk.value().size());
+    out.append(reinterpret_cast<const char *>(buffer.data()), chunk.value());
   }
+}
+
+Result<void, ByteIoError> seekTo(IByteReader &stream, std::int64_t offset) {
+  ISeekableReader *seekable = musicd::io::as_seekable(&stream);
+  if (seekable == nullptr) {
+    return Result<void, ByteIoError>::failure(ByteIoError::InvalidArgument);
+  }
+  return seekable->seek(offset);
 }
 
 std::size_t countRegularFiles(const fs::path &dir) {
@@ -536,7 +548,7 @@ TEST(CacheLibraryDbTest, DisabledLibraryBypassesCacheWithoutCreatingDb) {
   auto opened = library.open(desc, sourceFactory("raw-bytes"),
                              "image/png");
   ASSERT_TRUE(opened.ok()) << opened.error().message;
-  EXPECT_EQ(opened.value()->local_path(), std::nullopt);
+  EXPECT_EQ(musicd::io::as_local_path(opened.value().get()), nullptr);
   std::string content;
   ASSERT_TRUE(readAll(*opened.value(), content));
   EXPECT_EQ(content, "raw-bytes");
@@ -586,7 +598,7 @@ TEST(CacheObjectTest, CommitPublishesVersionedFileAndCleansTemp) {
   std::string content;
   ASSERT_TRUE(readAll(*read.value(), content));
   EXPECT_EQ(content, "hello");
-  EXPECT_EQ(read.value()->local_path(), std::nullopt);
+  EXPECT_EQ(musicd::io::as_local_path(read.value().get()), nullptr);
 
   const auto entry = loadEntry(library.database_path(), desc);
   ASSERT_TRUE(entry.has_value());
@@ -725,7 +737,7 @@ TEST(CacheObjectTest, CommitConflictWithLiveReaderThenRetry) {
 
   reader = Result<std::shared_ptr<const CacheObject>>::failure(
       media_library::Error::make(ErrorCode::NotFound, "released"));
-  old_stream = Result<std::unique_ptr<ByteStream>>::failure(
+  old_stream = Result<std::unique_ptr<IByteReader>>::failure(
       media_library::Error::make(ErrorCode::NotFound, "released"));
 
   ASSERT_TRUE(writer->commit("image/png", "").ok());
@@ -826,8 +838,8 @@ TEST(CacheTeeTest, OpenHitReturnsReadStreamWithoutCallingFactory) {
       "image/png");
   ASSERT_TRUE(opened.ok()) << opened.error().message;
   EXPECT_FALSE(probe->factory_called);
-  EXPECT_EQ(opened.value()->local_path(), std::nullopt);
-  EXPECT_EQ(opened.value()->info().mime_type, "image/png");
+  EXPECT_EQ(musicd::io::as_local_path(opened.value().get()), nullptr);
+  EXPECT_EQ(musicd::io::as_stream_metadata(opened.value().get())->info().mime_type, "image/png");
 
   std::string content;
   ASSERT_TRUE(readAll(*opened.value(), content));
@@ -851,7 +863,7 @@ TEST(CacheTeeTest, OpenMissTeesAndCommitsOnEof) {
                              "image/webp");
   ASSERT_TRUE(opened.ok()) << opened.error().message;
   EXPECT_FALSE(probe->factory_called);
-  EXPECT_EQ(opened.value()->local_path(), std::nullopt);
+  EXPECT_EQ(musicd::io::as_local_path(opened.value().get()), nullptr);
 
   std::string content;
   ASSERT_TRUE(readAll(*opened.value(), content));
@@ -881,17 +893,17 @@ TEST(CacheTeeTest, OpenMissCommitsAtExactContentLength) {
                                            true, true),
                              "image/png");
   ASSERT_TRUE(opened.ok()) << opened.error().message;
-  ByteStream &stream = *opened.value();
+  std::vector<std::byte> buffer(10);
 
-  auto first = stream.read(10);
+  auto first = opened.value()->read(ByteSpan(buffer.data(), buffer.size()));
   ASSERT_TRUE(first.ok());
-  EXPECT_EQ(first.value().size(), 10u);
+  EXPECT_EQ(first.value(), 10u);
   // 已读满 content_length，没有等到下一次 EOF 就应该 commit。
   EXPECT_TRUE(loadEntry(library.database_path(), desc).has_value());
 
-  auto second = stream.read(10);
+  auto second = opened.value()->read(ByteSpan(buffer.data(), buffer.size()));
   ASSERT_TRUE(second.ok());
-  EXPECT_TRUE(second.value().empty());
+  EXPECT_EQ(second.value(), 0u);
 }
 
 TEST(CacheTeeTest, CancelDoesNotCommitAndCancelsSource) {
@@ -910,18 +922,19 @@ TEST(CacheTeeTest, CancelDoesNotCommitAndCancelsSource) {
                                            true, true, -1, probe),
                              "image/png");
   ASSERT_TRUE(opened.ok()) << opened.error().message;
-  auto first = opened.value()->read(8);
+  std::vector<std::byte> buffer(8);
+  auto first = opened.value()->read(ByteSpan(buffer.data(), buffer.size()));
   ASSERT_TRUE(first.ok());
-  EXPECT_EQ(first.value().size(), 8u);
+  EXPECT_EQ(first.value(), 8u);
 
-  opened.value()->cancel();
+  opened.value()->abort();
   EXPECT_TRUE(probe->cancelled);
   EXPECT_EQ(rowCount(library.database_path()), 0);
   EXPECT_EQ(countRegularFiles(dir.path() / "tmp"), 0u);
 
-  auto after = opened.value()->read(8);
+  auto after = opened.value()->read(ByteSpan(buffer.data(), buffer.size()));
   ASSERT_FALSE(after.ok());
-  EXPECT_EQ(after.error().code, ErrorCode::Cancelled);
+  EXPECT_EQ(after.error(), ByteIoError::Aborted);
 }
 
 TEST(CacheTeeTest, PartialReadThenDestroyDoesNotCommit) {
@@ -940,9 +953,10 @@ TEST(CacheTeeTest, PartialReadThenDestroyDoesNotCommit) {
                                              "image/png", true, true),
                                "image/png");
     ASSERT_TRUE(opened.ok()) << opened.error().message;
-    auto first = opened.value()->read(8);
+    std::vector<std::byte> buffer(8);
+    auto first = opened.value()->read(ByteSpan(buffer.data(), buffer.size()));
     ASSERT_TRUE(first.ok());
-    EXPECT_EQ(first.value().size(), 8u);
+    EXPECT_EQ(first.value(), 8u);
     EXPECT_EQ(countRegularFiles(dir.path() / "tmp"), 1u);
   }
   EXPECT_EQ(rowCount(library.database_path()), 0);
@@ -962,7 +976,7 @@ TEST(CacheTeeTest, SeekZeroBeforeReadIsAllowedAndStillCommits) {
   auto opened = library.open(desc, sourceFactory("seekable"),
                              "image/png");
   ASSERT_TRUE(opened.ok()) << opened.error().message;
-  ASSERT_TRUE(opened.value()->seek(0).ok());
+  ASSERT_TRUE(seekTo(*opened.value(), 0).ok());
 
   std::string content;
   ASSERT_TRUE(readAll(*opened.value(), content));
@@ -983,7 +997,7 @@ TEST(CacheTeeTest, NonZeroSeekBypassesCache) {
   auto opened = library.open(desc, sourceFactory("abcdef"),
                              "image/png");
   ASSERT_TRUE(opened.ok()) << opened.error().message;
-  ASSERT_TRUE(opened.value()->seek(2).ok());
+  ASSERT_TRUE(seekTo(*opened.value(), 2).ok());
 
   std::string content;
   ASSERT_TRUE(readAll(*opened.value(), content));
@@ -1005,13 +1019,14 @@ TEST(CacheTeeTest, SeekAfterReadBypassesCache) {
   auto opened = library.open(desc, sourceFactory("abcdef"),
                              "image/png");
   ASSERT_TRUE(opened.ok()) << opened.error().message;
-  auto first = opened.value()->read(2);
+  std::vector<std::byte> buffer(2);
+  auto first = opened.value()->read(ByteSpan(buffer.data(), buffer.size()));
   ASSERT_TRUE(first.ok());
-  EXPECT_EQ(std::string(reinterpret_cast<const char *>(first.value().data()),
-                        first.value().size()),
+  EXPECT_EQ(std::string(reinterpret_cast<const char *>(buffer.data()),
+                        first.value()),
             "ab");
 
-  ASSERT_TRUE(opened.value()->seek(0).ok());
+  ASSERT_TRUE(seekTo(*opened.value(), 0).ok());
   std::string content;
   ASSERT_TRUE(readAll(*opened.value(), content));
   EXPECT_EQ(content, "abcdef");
@@ -1034,13 +1049,14 @@ TEST(CacheTeeTest, SourceErrorAbortsCacheAndReturnsError) {
                                            "image/png", true, true, 4),
                              "image/png");
   ASSERT_TRUE(opened.ok()) << opened.error().message;
-  auto first = opened.value()->read(4);
+  std::vector<std::byte> buffer(4);
+  auto first = opened.value()->read(ByteSpan(buffer.data(), buffer.size()));
   ASSERT_TRUE(first.ok());
-  EXPECT_EQ(first.value().size(), 4u);
+  EXPECT_EQ(first.value(), 4u);
 
-  auto second = opened.value()->read(4);
+  auto second = opened.value()->read(ByteSpan(buffer.data(), buffer.size()));
   ASSERT_FALSE(second.ok());
-  EXPECT_EQ(second.error().code, ErrorCode::Internal);
+  EXPECT_EQ(second.error(), ByteIoError::Io);
   EXPECT_EQ(rowCount(library.database_path()), 0);
   EXPECT_EQ(countRegularFiles(dir.path() / "tmp"), 0u);
 }
@@ -1087,7 +1103,7 @@ TEST(CacheTeeTest, MimeRoundTripsThroughCache) {
   EXPECT_EQ(matched.value()->mime_type(), "image/webp");
   auto read = matched.value()->open_read();
   ASSERT_TRUE(read.ok());
-  EXPECT_EQ(read.value()->info().mime_type, "image/webp");
+  EXPECT_EQ(musicd::io::as_stream_metadata(read.value().get())->info().mime_type, "image/webp");
 }
 
 TEST(CacheTeeTest, ExistingEntryHitDoesNotConsultSource) {
@@ -1109,7 +1125,7 @@ TEST(CacheTeeTest, ExistingEntryHitDoesNotConsultSource) {
                              "image/png");
   ASSERT_TRUE(opened.ok()) << opened.error().message;
   EXPECT_FALSE(probe->factory_called);
-  EXPECT_EQ(opened.value()->local_path(), std::nullopt);
+  EXPECT_EQ(musicd::io::as_local_path(opened.value().get()), nullptr);
 
   std::string content;
   ASSERT_TRUE(readAll(*opened.value(), content));
@@ -1212,7 +1228,7 @@ TEST(CacheLibraryTest, MatchReturnsCommittedEntryAndServesBytes) {
 
   auto stream = object->open_read();
   ASSERT_TRUE(stream.ok()) << stream.error().message;
-  EXPECT_EQ(stream.value()->local_path(), std::nullopt);
+  EXPECT_EQ(musicd::io::as_local_path(stream.value().get()), nullptr);
   std::string content;
   ASSERT_TRUE(readAll(*stream.value(), content));
   EXPECT_EQ(content, "cached-bytes");
@@ -1679,8 +1695,8 @@ TEST(CacheLibraryRevalidationTest, ChangedEtagInvalidatesEntryAndServesOldBytes)
   // 失效条目回源失败时必须回落旧字节，而不是 5xx。
   auto opened = library.open(
       desc,
-      []() -> media_library::Result<std::unique_ptr<ByteStream>> {
-        return media_library::Result<std::unique_ptr<ByteStream>>::failure(
+      []() -> media_library::Result<std::unique_ptr<IByteReader>> {
+        return media_library::Result<std::unique_ptr<IByteReader>>::failure(
             media_library::Error::make(media_library::ErrorCode::ProviderUnavailable,
                                        "upstream down"));
       },

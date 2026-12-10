@@ -29,7 +29,7 @@
 #include "db/storage.h"
 #include "http/server.h"
 #include "http/util.h"
-#include "io/byte_stream.h"
+#include "io/byte_io.h"
 #include "io/file_stream.h"
 #include "media/amll_ttml.h"
 #include "media/domain.h"

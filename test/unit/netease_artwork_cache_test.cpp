@@ -30,14 +30,18 @@ namespace {
 namespace fs = std::filesystem;
 
 using media_library::ArtworkRef;
-using media_library::ByteStream;
 using media_library::CacheLibrary;
 using media_library::CacheLibraryOptions;
 using media_library::EntityType;
 using media_library::Result;
 using media_library::SourceRef;
 using media_library::Status;
-using media_library::StreamInfo;
+using musicd::io::ByteIoError;
+using musicd::io::ByteSpan;
+using musicd::io::IByteReader;
+using musicd::io::ISeekableReader;
+using musicd::io::IStreamMetadata;
+using musicd::io::StreamInfo;
 
 class TempCacheDir {
 public:
@@ -60,33 +64,38 @@ private:
   fs::path path_;
 };
 
-class MemoryStream final : public ByteStream {
+class MemoryStream final : public IByteReader,
+                            public IStreamMetadata,
+                            public ISeekableReader {
 public:
   explicit MemoryStream(std::string data)
       : data_(std::move(data)) {}
 
   StreamInfo info() const override {
-    return StreamInfo{"image/jpeg", static_cast<std::int64_t>(data_.size()),
-                      true};
+    StreamInfo info;
+    info.mime_type = "image/jpeg";
+    info.size_bytes = static_cast<std::int64_t>(data_.size());
+    info.seekable = true;
+    return info;
   }
-  Status prepare() override { return Status::success(); }
-  Result<std::vector<std::byte>> read(std::size_t max_bytes) override {
+  musicd::Status prepare() override {
+    return musicd::Status::success();
+  }
+  Result<std::size_t, ByteIoError> read(ByteSpan buffer) override {
     const std::size_t count =
-        std::min(max_bytes, data_.size() - static_cast<std::size_t>(offset_));
-    std::vector<std::byte> out(count);
+        std::min(buffer.size(), data_.size() - offset_);
     if (count > 0) {
-      std::memcpy(out.data(), data_.data() + offset_, count);
+      std::memcpy(buffer.data(), data_.data() + offset_, count);
       offset_ += count;
     }
-    return Result<std::vector<std::byte>>::success(std::move(out));
+    return Result<std::size_t, ByteIoError>::success(count);
   }
-  Status seek(std::int64_t offset) override {
+  Result<void, ByteIoError> seek(std::int64_t offset) override {
     if (offset < 0 || static_cast<std::size_t>(offset) > data_.size()) {
-      return Status::failure(media_library::Error::make(
-          media_library::ErrorCode::InvalidRequest, "invalid seek"));
+      return Result<void, ByteIoError>::failure(ByteIoError::InvalidArgument);
     }
     offset_ = static_cast<std::size_t>(offset);
-    return Status::success();
+    return Result<void, ByteIoError>::success();
   }
 
 private:
@@ -94,18 +103,18 @@ private:
   std::size_t offset_ = 0;
 };
 
-bool readAll(ByteStream &stream, std::string &out) {
+bool readAll(IByteReader &stream, std::string &out) {
   out.clear();
+  std::vector<std::byte> buffer(4096);
   while (true) {
-    auto chunk = stream.read(4096);
+    auto chunk = stream.read(ByteSpan(buffer.data(), buffer.size()));
     if (!chunk.ok()) {
       return false;
     }
-    if (chunk.value().empty()) {
+    if (chunk.value() == 0) {
       return true;
     }
-    out.append(reinterpret_cast<const char *>(chunk.value().data()),
-               chunk.value().size());
+    out.append(reinterpret_cast<const char *>(buffer.data()), chunk.value());
   }
 }
 
@@ -297,8 +306,8 @@ TEST(NeteaseArtworkCacheTest, PlaylistArtworkHitServesCachedBytesWithoutSource) 
   const std::string payload = "cached-playlist-cover";
   auto filled = cache->open(
       descriptor,
-      [payload]() -> Result<std::unique_ptr<ByteStream>> {
-        return Result<std::unique_ptr<ByteStream>>::success(
+      [payload]() -> Result<std::unique_ptr<IByteReader>> {
+        return Result<std::unique_ptr<IByteReader>>::success(
             std::make_unique<MemoryStream>(payload));
       },
       "image/jpeg");
@@ -311,7 +320,7 @@ TEST(NeteaseArtworkCacheTest, PlaylistArtworkHitServesCachedBytesWithoutSource) 
       ref, media_library::StreamIntent::OpenStream, media_library::CallContext{});
   ASSERT_TRUE(resolved.ok()) << resolved.error().message;
   ASSERT_NE(resolved.value().stream, nullptr);
-  EXPECT_EQ(resolved.value().stream->local_path(), std::nullopt);
+  EXPECT_EQ(musicd::io::as_local_path(resolved.value().stream.get()), nullptr);
   EXPECT_EQ(resolved.value().metadata.mime_type, "image/jpeg");
   EXPECT_EQ(resolved.value().metadata.size_bytes,
             static_cast<std::int64_t>(payload.size()));
@@ -354,8 +363,8 @@ TEST(NeteaseArtworkCacheTest, HitServesCachedBytesWithoutSource) {
   const std::string payload = "cached-cover";
   auto filled = cache->open(
       descriptor,
-      [payload]() -> Result<std::unique_ptr<ByteStream>> {
-        return Result<std::unique_ptr<ByteStream>>::success(
+      [payload]() -> Result<std::unique_ptr<IByteReader>> {
+        return Result<std::unique_ptr<IByteReader>>::success(
             std::make_unique<MemoryStream>(payload));
       },
       "image/jpeg");
@@ -371,7 +380,7 @@ TEST(NeteaseArtworkCacheTest, HitServesCachedBytesWithoutSource) {
                                 media_library::CallContext{});
   ASSERT_TRUE(resolved.ok()) << resolved.error().message;
   ASSERT_NE(resolved.value().stream, nullptr);
-  EXPECT_EQ(resolved.value().stream->local_path(), std::nullopt);
+  EXPECT_EQ(musicd::io::as_local_path(resolved.value().stream.get()), nullptr);
   EXPECT_EQ(resolved.value().metadata.mime_type, "image/jpeg");
   EXPECT_FALSE(resolved.value().metadata.etag.has_value());
 

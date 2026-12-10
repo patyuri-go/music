@@ -1,9 +1,9 @@
-// media_library::ByteStream 契约的单元测试。
+// musicd::io::IByteReader 的文件流实现测试。
 //
 // 只压本地文件流：远端流的「EOF vs 传输错误」区分需要真连一次上游，
 // 那部分由 test/storage_test.cpp 的集成用例覆盖（这里不碰网络）。
 
-#include "io/byte_stream.h"
+#include "io/byte_io.h"
 #include "io/file_stream.h"
 
 #include <gtest/gtest.h>
@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -19,9 +20,18 @@
 namespace {
 
 namespace fs = std::filesystem;
-using media_library::ByteStream;
-using media_library::ErrorCode;
-using media_library::make_file_stream;
+using musicd::io::ByteIoError;
+using musicd::io::ByteSpan;
+using musicd::io::IByteReader;
+using musicd::io::ILocalPath;
+using musicd::io::ISeekableReader;
+using musicd::io::IStreamMetadata;
+using musicd::io::StreamInfo;
+using musicd::io::as_local_path;
+using musicd::io::as_seekable;
+using musicd::io::as_stream_metadata;
+using musicd::io::make_file_stream;
+using musicd::ErrorCode;
 
 // 每个用例一个独立临时文件，析构时删除；避免用例之间互相污染。
 class TempFile {
@@ -47,51 +57,69 @@ private:
   fs::path path_;
 };
 
-std::string to_string(const std::vector<std::byte> &bytes) {
-  return std::string(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+std::string readBytes(IByteReader &reader, std::size_t want) {
+  std::vector<std::byte> buffer(want);
+  auto chunk = reader.read(ByteSpan(buffer.data(), buffer.size()));
+  EXPECT_TRUE(chunk.ok());
+  if (!chunk.ok()) {
+    return {};
+  }
+  return std::string(reinterpret_cast<const char *>(buffer.data()),
+                     chunk.value());
 }
 
 TEST(ByteStreamTest, FileStreamReportsSizeAndReadsAllBytes) {
   const TempFile file("hello world");
   auto opened = make_file_stream(file.string(), "audio/mpeg");
   ASSERT_TRUE(opened.ok()) << opened.error().message;
-  std::unique_ptr<ByteStream> stream = std::move(opened).value();
+  std::unique_ptr<IByteReader> stream = std::move(opened).value();
 
-  EXPECT_EQ(stream->info().size_bytes, 11);
-  EXPECT_EQ(stream->info().mime_type, "audio/mpeg");
-  EXPECT_TRUE(stream->info().seekable);
+  IStreamMetadata *metadata = as_stream_metadata(stream.get());
+  ASSERT_NE(metadata, nullptr);
+  const StreamInfo info = metadata->info();
+  EXPECT_EQ(info.size_bytes, 11);
+  EXPECT_EQ(info.mime_type, "audio/mpeg");
+  EXPECT_TRUE(info.seekable);
 
-  auto chunk = stream->read(5);
-  ASSERT_TRUE(chunk.ok());
-  EXPECT_EQ(to_string(chunk.value()), "hello");
-
-  auto rest = stream->read(1024);
-  ASSERT_TRUE(rest.ok());
-  EXPECT_EQ(to_string(rest.value()), " world");
+  EXPECT_EQ(readBytes(*stream, 5), "hello");
+  EXPECT_EQ(readBytes(*stream, 1024), " world");
 }
 
-TEST(ByteStreamTest, FileStreamReturnsEmptyAtEof) {
+TEST(ByteStreamTest, FileStreamReturnsZeroAtEof) {
   const TempFile file("abc");
   auto opened = make_file_stream(file.string(), "");
   ASSERT_TRUE(opened.ok());
-  std::unique_ptr<ByteStream> stream = std::move(opened).value();
+  std::unique_ptr<IByteReader> stream = std::move(opened).value();
 
-  ASSERT_TRUE(stream->read(16).ok());
-  auto eof = stream->read(16);
-  ASSERT_TRUE(eof.ok()) << "EOF 必须是成功 + 空数组，不是失败";
-  EXPECT_TRUE(eof.value().empty());
+  EXPECT_EQ(readBytes(*stream, 16), "abc");
+  std::byte byte = std::byte{0};
+  auto eof = stream->read(ByteSpan(&byte, 1));
+  ASSERT_TRUE(eof.ok()) << "EOF 必须是成功 + 0 字节，不是失败";
+  EXPECT_EQ(eof.value(), 0u);
 }
 
 TEST(ByteStreamTest, FileStreamSeekThenRead) {
   const TempFile file("0123456789");
   auto opened = make_file_stream(file.string(), "");
   ASSERT_TRUE(opened.ok());
-  std::unique_ptr<ByteStream> stream = std::move(opened).value();
+  std::unique_ptr<IByteReader> stream = std::move(opened).value();
 
-  ASSERT_TRUE(stream->seek(4).ok());
-  auto chunk = stream->read(3);
-  ASSERT_TRUE(chunk.ok());
-  EXPECT_EQ(to_string(chunk.value()), "456");
+  ISeekableReader *seekable = as_seekable(stream.get());
+  ASSERT_NE(seekable, nullptr);
+  ASSERT_TRUE(seekable->seek(4).ok());
+  EXPECT_EQ(readBytes(*stream, 3), "456");
+}
+
+TEST(ByteStreamTest, FileStreamExposesLocalPath) {
+  const TempFile file("abc");
+  auto opened = make_file_stream(file.string(), "");
+  ASSERT_TRUE(opened.ok());
+  std::unique_ptr<IByteReader> stream = std::move(opened).value();
+
+  ILocalPath *local = as_local_path(stream.get());
+  ASSERT_NE(local, nullptr);
+  ASSERT_TRUE(local->local_path().has_value());
+  EXPECT_EQ(*local->local_path(), file.string());
 }
 
 TEST(ByteStreamTest, MissingFileReturnsNotFound) {
@@ -104,31 +132,33 @@ TEST(ByteStreamTest, NegativeSeekIsRejected) {
   const TempFile file("abc");
   auto opened = make_file_stream(file.string(), "");
   ASSERT_TRUE(opened.ok());
-  std::unique_ptr<ByteStream> stream = std::move(opened).value();
+  std::unique_ptr<IByteReader> stream = std::move(opened).value();
 
-  const auto status = stream->seek(-1);
+  ISeekableReader *seekable = as_seekable(stream.get());
+  ASSERT_NE(seekable, nullptr);
+  const auto status = seekable->seek(-1);
   ASSERT_FALSE(status.ok());
-  EXPECT_EQ(status.error().code, ErrorCode::InvalidRequest);
+  EXPECT_EQ(status.error(), ByteIoError::InvalidArgument);
 }
 
-// 默认实现是空操作，必须幂等、可从任意线程调用（worker 会在别的线程
-// 调 cancel()，本地文件分支不该因此崩）。
-TEST(ByteStreamTest, CancelIsIdempotentOnFileStream) {
+// abort 必须幂等、可从任意线程调用；本地文件流被 abort 后，后续 read
+// 返回 Aborted。
+TEST(ByteStreamTest, AbortIsIdempotentAndStopsReads) {
   const TempFile file("abc");
   auto opened = make_file_stream(file.string(), "");
   ASSERT_TRUE(opened.ok());
-  std::unique_ptr<ByteStream> stream = std::move(opened).value();
+  std::unique_ptr<IByteReader> stream = std::move(opened).value();
 
-  std::thread first([&] { stream->cancel(); });
-  std::thread second([&] { stream->cancel(); });
+  std::thread first([&] { stream->abort(); });
+  std::thread second([&] { stream->abort(); });
   first.join();
   second.join();
-  stream->cancel();
+  stream->abort();
 
-  // 取消本地文件流不应让后续读取失败（没有可中止的上游）。
-  auto chunk = stream->read(16);
-  ASSERT_TRUE(chunk.ok());
-  EXPECT_EQ(to_string(chunk.value()), "abc");
+  std::byte byte = std::byte{0};
+  auto chunk = stream->read(ByteSpan(&byte, 1));
+  ASSERT_FALSE(chunk.ok());
+  EXPECT_EQ(chunk.error(), ByteIoError::Aborted);
 }
 
 } // namespace

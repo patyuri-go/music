@@ -1,7 +1,7 @@
 #ifndef MEDIA_LIBRARY_CACHE_OBJECT_H
 #define MEDIA_LIBRARY_CACHE_OBJECT_H
 
-#include "io/byte_stream.h"
+#include "io/byte_io.h"
 #include "core/error.h"
 
 #include <cstddef>
@@ -31,12 +31,12 @@ public:
   // 条目是否已被判定失效：True 时该条目的字节可能已过期。
   virtual bool invalidated() const = 0;
 
-  // 项目使用 C++17，没有 std::span；tee 流直接从 vector<byte> 传指针+长度。
+  // 项目使用 C++17，没有 std::span；tee 流用 io::ByteSpan 传指针+长度。
   virtual Status write(const std::byte *data, std::size_t size) = 0;
   virtual Status commit(std::string mime_type, std::string etag) = 0; // 幂等
   virtual void abort() = 0;
 
-  virtual Result<std::unique_ptr<ByteStream>> open_read() const = 0;
+  virtual Result<std::unique_ptr<musicd::io::IByteReader>> open_read() const = 0;
 
   // 仅诊断；不保证文件在返回后仍然存在。要保护生命周期必须持有对象。
   virtual std::optional<std::string> path() const = 0;

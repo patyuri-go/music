@@ -9,7 +9,7 @@
 
 namespace http_client {
 
-// 生产者（libcurl 写回调）与消费者（ByteStream::read）之间的有界字节缓冲。
+// 生产者（libcurl 写回调）与消费者（IByteReader::read）之间的有界字节缓冲。
 //
 // 这是让「流式传输不缓存整段」真正成立的关键：没有水位时，消费者慢一点，
 // 生产者就会把整个远端文件灌进内存。有了水位，生产者写满就阻塞，libcurl

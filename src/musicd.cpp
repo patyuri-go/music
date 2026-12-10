@@ -478,7 +478,7 @@ int main(int argc, char *argv[]) {
   // 池必须在 app().run() 之前启动，否则入站请求找不到 worker。
   stream_http::configure({cfg.http_stream.send_timeout_ms,
                           cfg.http_stream.setup_timeout_ms});
-  media_library::set_upstream_buffer_bytes(
+  musicd::io::set_upstream_buffer_bytes(
       static_cast<std::size_t>(cfg.http_stream.upstream_buffer_bytes));
   {
     stream_http::SchedulerOptions options;

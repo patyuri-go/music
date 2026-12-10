@@ -26,7 +26,7 @@
 namespace stream_http {
 namespace stream_detail {
 
-using media_library::ByteStream;
+using musicd::io::IByteReader;
 
 // 一个「已准备好、但还没交给 Drogon」的响应，以及交给之后要做的推送。
 struct Prepared {
@@ -153,10 +153,10 @@ struct StreamRequestState {
   std::atomic<bool> watch_done{false};
   // 上游流与移交点由 worker 登记、监视器读取；weak_ptr 的赋值不是
   // 线程安全的，所以统一在 mutex 下读写。
-  std::weak_ptr<ByteStream> upstream;
+  std::weak_ptr<IByteReader> upstream;
   std::weak_ptr<StreamHandoff> handoff;
 
-  void set_upstream(const std::shared_ptr<ByteStream> &stream) {
+  void set_upstream(const std::shared_ptr<IByteReader> &stream) {
     std::lock_guard<std::mutex> lock(mutex);
     upstream = stream;
   }
@@ -176,7 +176,7 @@ inline void detach_setup_deadline(const std::shared_ptr<StreamRequestState> &sta
 
 // 取消上游 + 唤醒泵。幂等，可从任意线程调用。
 inline void abort_stream(const std::shared_ptr<StreamRequestState> &state) {
-  std::shared_ptr<ByteStream> upstream;
+  std::shared_ptr<IByteReader> upstream;
   std::shared_ptr<StreamHandoff> handoff;
   {
     std::lock_guard<std::mutex> lock(state->mutex);
@@ -184,7 +184,7 @@ inline void abort_stream(const std::shared_ptr<StreamRequestState> &state) {
     handoff = state->handoff.lock();
   }
   if (upstream != nullptr) {
-    upstream->cancel();
+    upstream->abort();
   }
   if (handoff != nullptr) {
     handoff->abort();

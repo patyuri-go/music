@@ -18,7 +18,7 @@ namespace media_library {
 enum class Overwrite { No, Yes };
 
 using SourceFactory =
-    std::function<Result<std::unique_ptr<ByteStream>>()>;
+    std::function<Result<std::unique_ptr<musicd::io::IByteReader>>()>;
 
 // 缓存再验证的结果。ok=false 表示这次校验没完成（网络失败等），视同未变化，
 // 也不刷新 validated_at。changed 由缓存库结合已存 etag 判定，回调自己算的
@@ -96,7 +96,7 @@ public:
   // 命中 -> 直接读缓存；未命中 -> source_factory() 懒打开后返回 tee 写流。
   // 命中但条目已失效时先尝试回源覆盖，回源失败才回落旧字节。
   // source_factory 在第一次需要 source 时调用。
-  virtual Result<std::unique_ptr<ByteStream>>
+  virtual Result<std::unique_ptr<musicd::io::IByteReader>>
   open(const ImageCacheDescriptor &desc, SourceFactory source_factory,
        std::string mime_type, CacheValidator validator = {});
 

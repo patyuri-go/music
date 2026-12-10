@@ -1,7 +1,7 @@
 #ifndef MEDIA_LIBRARY_ARTWORK_H
 #define MEDIA_LIBRARY_ARTWORK_H
 
-#include "io/byte_stream.h"
+#include "io/byte_io.h"
 #include "media/domain.h"
 #include "core/error.h"
 #include "media/library.h"

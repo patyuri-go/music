@@ -11,18 +11,21 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstring>
 #include <functional>
+#include <iostream>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace stream_http {
 namespace {
 
-using media_library::ByteStream;
+using musicd::io::IByteReader;
 using stream_detail::abort_stream;
 using stream_detail::finish_setup;
 using stream_detail::Prepared;
@@ -34,9 +37,10 @@ using stream_detail::stop_watch;
 using media_library::Error;
 using media_library::ErrorCode;
 using media_library::Result;
-using media_library::StreamInfo;
+using media_library::Status;
+using musicd::io::StreamInfo;
 
-// 每次推送读一块的上限。与 ByteStream 内部的 kReadChunk 对齐。
+// 每次推送读一块的上限。与 IByteReader 实现的读块上限对齐。
 constexpr std::size_t kPushChunk = 64 * 1024;
 // 等 Drogon 把 ResponseStream 交回来、以及等慢客户端的默认上限。
 constexpr int kDefaultSendTimeoutMs = 30000;
@@ -218,7 +222,7 @@ void arm_stream_watch(const std::shared_ptr<StreamRequestState> &state) {
 // 把流按 Range 语义输出。返回要立即交给 Drogon 的响应 + 后续推送动作。
 Prepared prepare(const RequestPtr &req,
                  const std::shared_ptr<StreamRequestState> &state,
-                 std::shared_ptr<ByteStream> stream,
+                 std::shared_ptr<IByteReader> stream,
                  const std::string &library_id, bool head_only, Protocol protocol,
                  int send_timeout_ms) {
   if (stream == nullptr) {
@@ -232,27 +236,47 @@ Prepared prepare(const RequestPtr &req,
 
   const media_library::CallContext ctx{state->cancel, {}};
   if (ctx.stopped()) {
-    stream->cancel();
+    stream->abort();
     return {error_response_for(protocol, ctx.stop_error()), {}};
   }
 
-  StreamInfo info = stream->info();
+  // 元数据是独立能力：音频/封面出口必须能拿到长度、MIME 与 seekable。
+  // 拿不到说明实现接错了，按内部错误处理，不猜长度、不回退。
+  musicd::io::IStreamMetadata *metadata =
+      musicd::io::as_stream_metadata(stream.get());
+  if (metadata == nullptr) {
+    std::cerr << "stream_http: stream lacks metadata capability\n";
+    return {error_response_for(
+                protocol,
+                Error::make(ErrorCode::Internal,
+                            "stream lacks metadata capability")),
+            {}};
+  }
+
+  StreamInfo info = metadata->info();
   // 远端流惰性连接：长度未知时先探测。这一步会阻塞，所以必须已经在
   // worker 线程上（serve_*_async 保证了这一点）。
   if (info.size_bytes < 0) {
-    const media_library::Status prepared = stream->prepare();
+    const Status prepared = metadata->prepare();
     if (!prepared.ok()) {
       if (ctx.stopped()) {
-        stream->cancel();
+        stream->abort();
         return {error_response_for(protocol, ctx.stop_error()), {}};
       }
       return {error_response_for(protocol, prepared.error()), {}};
     }
-    info = stream->info();
+    info = metadata->info();
   }
   if (ctx.stopped()) {
-    stream->cancel();
+    stream->abort();
     return {error_response_for(protocol, ctx.stop_error()), {}};
+  }
+
+  // 声明 seekable 却没有 seek 能力：按不可 seek 处理，忽略 Range 回整段。
+  if (info.seekable && musicd::io::as_seekable(stream.get()) == nullptr) {
+    std::cerr << "stream_http: stream declares seekable but lacks seek "
+                 "capability; serving whole body\n";
+    info.seekable = false;
   }
 
   const std::string range = req ? req->getHeader("Range") : std::string();
@@ -289,32 +313,48 @@ Prepared prepare(const RequestPtr &req,
 
   // 需要跳转的 Range：在 worker 上 seek（远端会带 Range 重开连接）。
   if (plan.start > 0) {
-    const media_library::Status seeked = stream->seek(plan.start);
+    musicd::io::ISeekableReader *seekable =
+        musicd::io::as_seekable(stream.get());
+    if (seekable == nullptr) {
+      // 理论上上面已把 seekable 清零；这里兜底，按不可 seek 处理。
+      return {error_response_for(
+                  protocol,
+                  Error::make(ErrorCode::Internal,
+                              "stream lacks seek capability")),
+              {}};
+    }
+    const Result<void, musicd::io::ByteIoError> seeked =
+        seekable->seek(plan.start);
     if (!seeked.ok()) {
       if (ctx.stopped()) {
-        stream->cancel();
+        stream->abort();
         return {error_response_for(protocol, ctx.stop_error()), {}};
       }
-      return {error_response_for(protocol, seeked.error()), {}};
+      return {error_response_for(protocol,
+                                 musicd::io::to_error(seeked.error())),
+              {}};
     }
   }
 
   // 本地文件：交给 Drogon 的零拷贝文件响应，Range/206/416 都由框架处理。
-  if (const auto path = stream->local_path(); path.has_value()) {
-    const std::size_t offset = static_cast<std::size_t>(plan.start);
-    const std::size_t length =
-        plan.length >= 0 ? static_cast<std::size_t>(plan.length) : 0;
-    ResponsePtr res = drogon::HttpResponse::newFileResponse(
-        *path, offset, length, /*setContentRange=*/plan.mode ==
-                                   RangePlan::Mode::Partial,
-        content_type);
-    res->setStatusCode(plan.mode == RangePlan::Mode::Partial ? drogon::k206PartialContent
-                                                            : drogon::k200OK);
-    res->addHeader("Accept-Ranges", "bytes");
-    if (!library_id.empty()) {
-      res->addHeader("X-Musicd-Origin", library_id);
+  if (musicd::io::ILocalPath *local = musicd::io::as_local_path(stream.get())) {
+    if (const auto path = local->local_path(); path.has_value()) {
+      const std::size_t offset = static_cast<std::size_t>(plan.start);
+      const std::size_t length =
+          plan.length >= 0 ? static_cast<std::size_t>(plan.length) : 0;
+      ResponsePtr res = drogon::HttpResponse::newFileResponse(
+          *path, offset, length,
+          /*setContentRange=*/plan.mode == RangePlan::Mode::Partial,
+          content_type);
+      res->setStatusCode(plan.mode == RangePlan::Mode::Partial
+                             ? drogon::k206PartialContent
+                             : drogon::k200OK);
+      res->addHeader("Accept-Ranges", "bytes");
+      if (!library_id.empty()) {
+        res->addHeader("X-Musicd-Origin", library_id);
+      }
+      return {res, {}};
     }
-    return {res, {}};
   }
 
   // 远程流：chunked 推送。绝不能再设 Content-Length —— ResponseStream::send
@@ -346,7 +386,7 @@ Prepared prepare(const RequestPtr &req,
   // 阶段没有信号可用。
   install_downstream_backpressure(handoff, req);
 
-  std::shared_ptr<ByteStream> owned = std::move(stream);
+  std::shared_ptr<IByteReader> owned = std::move(stream);
   std::function<void()> pump = [owned, plan, handoff, send_timeout_ms, state]() {
     // 无论从哪个分支退出，都要把采样定时器与断连监视器摘掉。
     struct SamplerGuard {
@@ -367,54 +407,56 @@ Prepared prepare(const RequestPtr &req,
     drogon::ResponseStreamPtr out = handoff->take(send_timeout_ms);
     if (out == nullptr) {
       // 等不到 ResponseStream：响应头已发出，只能中止上游并断连。
-      owned->cancel();
+      owned->abort();
       handoff->abort();
       return;
     }
 
     std::int64_t remaining = plan.length;
+    std::vector<std::byte> buffer(kPushChunk);
     for (;;) {
       if (remaining == 0) {
         break;
       }
       if (cancelled()) {
-        owned->cancel();
+        owned->abort();
         out->close();
         return;
       }
       // 慢客户端：发送缓冲到高水位时暂停读，避免把整个文件堆进内存。
       // 超时或已放弃就直接退出，别让 worker 永久挂着。
       if (!await_downstream_space(handoff, send_timeout_ms)) {
-        owned->cancel();
+        owned->abort();
         out->close();
         return;
       }
 
-      std::size_t want = kPushChunk;
+      std::size_t want = buffer.size();
       if (remaining > 0) {
         want = static_cast<std::size_t>(
             std::min<std::int64_t>(remaining, static_cast<std::int64_t>(want)));
       }
-      Result<std::vector<std::byte>> chunk = owned->read(want);
+      Result<std::size_t, musicd::io::ByteIoError> chunk =
+          owned->read(musicd::io::ByteSpan(buffer.data(), want));
       if (!chunk.ok()) {
         // 首字节之后失败：不发错误体（头已经发出去了），中止上游并断连。
-        owned->cancel();
+        owned->abort();
         out->close();
         return;
       }
-      if (chunk.value().empty()) {
+      if (chunk.value() == 0) {
         break; // 正常 EOF
       }
       if (cancelled()) {
-        owned->cancel();
+        owned->abort();
         out->close();
         return;
       }
-      std::string data(reinterpret_cast<const char *>(chunk.value().data()),
-                       chunk.value().size());
+      std::string data(reinterpret_cast<const char *>(buffer.data()),
+                       chunk.value());
       if (!out->send(data)) {
         // 客户端断开：立刻停止拉上游，别白白下载。
-        owned->cancel();
+        owned->abort();
         handoff->abort();
         return;
       }
@@ -468,7 +510,7 @@ void serve_on_pool(
     // 已放弃：不回调、不推流，只中止上游。
     if (state->cancel->should_stop()) {
       if (const auto upstream = state->upstream.lock()) {
-        upstream->cancel();
+        upstream->abort();
       }
       abort_stream(state);
       finish_setup(state, setup_stop_response(state), /*keep_watch=*/false);
@@ -562,7 +604,7 @@ void serve_track_async(const RequestPtr &req,
         }
         // resolve 返回后客户端可能已经走了：先取消再回错误。
         if (ctx.stopped()) {
-          sourced.value.stream->cancel();
+          sourced.value.stream->abort();
           return {error_response_for(protocol, ctx.stop_error()), {}};
         }
         return prepare(req, state, std::move(sourced.value.stream),
@@ -639,7 +681,7 @@ void serve_artwork_async(const RequestPtr &req,
         // 打开封面后客户端可能已经走了：先取消流再回错误。
         if (ctx.stopped()) {
           if (value.resolved.stream != nullptr) {
-            value.resolved.stream->cancel();
+            value.resolved.stream->abort();
           }
           return {error_response_for(protocol, ctx.stop_error()), {}};
         }
@@ -678,7 +720,7 @@ void serve_artwork_async(const RequestPtr &req,
           return {res, {}};
         }
 
-        std::shared_ptr<ByteStream> stream(std::move(value.resolved.stream));
+        std::shared_ptr<IByteReader> stream(std::move(value.resolved.stream));
         Prepared prepared =
             prepare(req, state, std::move(stream), info.library_id, head_only,
                     protocol, send_timeout_ms());

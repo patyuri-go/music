@@ -190,18 +190,21 @@ private:
   std::map<std::string, int> counts_;
 };
 
-media_library::Result<std::string> read_all(media_library::ByteStream &stream) {
+media_library::Result<std::string>
+read_all(musicd::io::IByteReader &stream) {
   std::string out;
+  std::vector<std::byte> buffer(1 << 16);
   for (;;) {
-    auto chunk = stream.read(1 << 16);
+    auto chunk =
+        stream.read(musicd::io::ByteSpan(buffer.data(), buffer.size()));
     if (!chunk.ok()) {
-      return media_library::Result<std::string>::failure(chunk.error());
+      return media_library::Result<std::string>::failure(
+          musicd::io::to_error(chunk.error()));
     }
-    if (chunk.value().empty()) {
+    if (chunk.value() == 0) {
       return media_library::Result<std::string>::success(std::move(out));
     }
-    out.append(reinterpret_cast<const char *>(chunk.value().data()),
-               chunk.value().size());
+    out.append(reinterpret_cast<const char *>(buffer.data()), chunk.value());
   }
 }
 

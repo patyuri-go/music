@@ -306,46 +306,64 @@ bool sameEntry(const std::shared_ptr<const CacheEntryState> &state,
          state->content_sha256 == other.content_sha256;
 }
 
-class CacheReadStream final : public ByteStream {
+class CacheReadStream final : public musicd::io::IByteReader,
+                              public musicd::io::IStreamMetadata,
+                              public musicd::io::ISeekableReader {
 public:
   CacheReadStream(std::shared_ptr<const CacheEntryState> state,
-                  std::unique_ptr<ByteStream> inner)
+                  std::unique_ptr<musicd::io::IByteReader> inner)
       : state_(std::move(state)), inner_(std::move(inner)) {}
 
-  StreamInfo info() const override {
-    StreamInfo out = inner_->info();
+  musicd::io::StreamInfo info() const override {
+    musicd::io::StreamInfo out;
+    if (auto *metadata = musicd::io::as_stream_metadata(inner_.get())) {
+      out = metadata->info();
+    }
     if (!state_->etag.empty()) {
       out.etag = state_->etag;
     }
     return out;
   }
-  Status prepare() override { return inner_->prepare(); }
-  Result<std::vector<std::byte>> read(std::size_t max_bytes) override {
-    return inner_->read(max_bytes);
+  Status prepare() override {
+    if (auto *metadata = musicd::io::as_stream_metadata(inner_.get())) {
+      return metadata->prepare();
+    }
+    return Status::failure(
+        Error::make(ErrorCode::Internal, "stream lacks metadata capability"));
   }
-  Status seek(std::int64_t offset) override { return inner_->seek(offset); }
-  void cancel() override { inner_->cancel(); }
+  Result<std::size_t, musicd::io::ByteIoError>
+  read(musicd::io::ByteSpan buffer) override {
+    return inner_->read(buffer);
+  }
+  Result<void, musicd::io::ByteIoError> seek(std::int64_t offset) override {
+    if (auto *seekable = musicd::io::as_seekable(inner_.get())) {
+      return seekable->seek(offset);
+    }
+    return Result<void, musicd::io::ByteIoError>::failure(
+        musicd::io::ByteIoError::InvalidArgument);
+  }
+  void abort() noexcept override { inner_->abort(); }
 
   // 缓存读流永远不走 Drogon 的零拷贝文件路径：否则 HTTP 层会绕过
-  // CacheReadStream，引用计数也不再保护文件。
-  std::optional<std::string> local_path() const override {
-    return std::nullopt;
-  }
+  // CacheReadStream，引用计数也不再保护文件。故不实现 ILocalPath。
 
 private:
   std::shared_ptr<const CacheEntryState> state_;
-  std::unique_ptr<ByteStream> inner_;
+  std::unique_ptr<musicd::io::IByteReader> inner_;
 };
 
-Result<std::unique_ptr<ByteStream>>
+Result<std::unique_ptr<musicd::io::IByteReader>>
 makeCacheReadStream(std::shared_ptr<const CacheEntryState> state) {
-  auto opened = make_file_stream(state->cache_file, state->mime_type);
+  auto opened =
+      musicd::io::make_file_stream(state->cache_file, state->mime_type);
   if (!opened.ok()) {
-    return Result<std::unique_ptr<ByteStream>>::failure(opened.error());
+    return Result<std::unique_ptr<musicd::io::IByteReader>>::failure(
+        opened.error());
   }
-  std::unique_ptr<ByteStream> stream(
+  std::unique_ptr<musicd::io::IByteReader> stream(
       new CacheReadStream(std::move(state), std::move(opened).value()));
-  return Result<std::unique_ptr<ByteStream>>::success(std::move(stream));
+  return Result<std::unique_ptr<musicd::io::IByteReader>>::success(
+      std::move(stream));
 }
 
 class StoredCacheObject final : public CacheObject {
@@ -370,7 +388,7 @@ public:
 
   void abort() override {}
 
-  Result<std::unique_ptr<ByteStream>> open_read() const override {
+  Result<std::unique_ptr<musicd::io::IByteReader>> open_read() const override {
     return makeCacheReadStream(state_);
   }
 
@@ -852,9 +870,9 @@ public:
     removeTemp();
   }
 
-  Result<std::unique_ptr<ByteStream>> open_read() const override {
+  Result<std::unique_ptr<musicd::io::IByteReader>> open_read() const override {
     if (!committed_ || !state_) {
-      return Result<std::unique_ptr<ByteStream>>::failure(cacheError(
+      return Result<std::unique_ptr<musicd::io::IByteReader>>::failure(cacheError(
           ErrorCode::NotFound, "cache entry is not committed"));
     }
     return makeCacheReadStream(state_);
@@ -945,8 +963,27 @@ private:
 
 namespace {
 
+// 组件内部错误到字节流错误的映射；只用于把懒打开失败透传给调用方。
+musicd::io::ByteIoError toByteError(const Error &error) {
+  switch (error.code) {
+  case ErrorCode::InvalidRequest:
+    return musicd::io::ByteIoError::InvalidArgument;
+  case ErrorCode::Unsupported:
+    return musicd::io::ByteIoError::TooLarge;
+  case ErrorCode::ProviderUnavailable:
+  case ErrorCode::Timeout:
+    return musicd::io::ByteIoError::Disconnected;
+  case ErrorCode::Cancelled:
+    return musicd::io::ByteIoError::Aborted;
+  default:
+    return musicd::io::ByteIoError::Io;
+  }
+}
+
 // 未命中时的 tee 写流。source 懒打开；任意缓存失败都不影响客户端字节。
-class CacheWriteStream final : public ByteStream {
+class CacheWriteStream final : public musicd::io::IByteReader,
+                               public musicd::io::IStreamMetadata,
+                               public musicd::io::ISeekableReader {
 public:
   CacheWriteStream(std::shared_ptr<CacheObject> cache,
                    SourceFactory source_factory, std::string mime_type,
@@ -961,57 +998,63 @@ public:
     releaseGate();
   }
 
-  StreamInfo info() const override {
-    const Status status = ensureSource();
-    if (!status.ok()) {
-      StreamInfo info;
-      info.mime_type = mime_;
-      info.size_bytes = -1;
-      info.seekable = false;
+  musicd::io::StreamInfo info() const override {
+    musicd::io::StreamInfo info;
+    info.mime_type = mime_;
+    if (!ensureSource().ok()) {
       return info;
     }
-    return source_->info();
+    if (auto *metadata = musicd::io::as_stream_metadata(source_.get())) {
+      return metadata->info();
+    }
+    return info;
   }
 
   Status prepare() override {
-    Status status = ensureSource();
+    const Status status = ensureSource();
     if (!status.ok()) {
       return status;
     }
-    status = source_->prepare();
-    if (status.ok()) {
+    auto *metadata = musicd::io::as_stream_metadata(source_.get());
+    if (!metadata) {
+      return Status::failure(
+          Error::make(ErrorCode::Internal, "stream lacks metadata capability"));
+    }
+    auto prepared = metadata->prepare();
+    if (prepared.ok()) {
       refreshContentLength();
     }
-    return status;
+    return prepared;
   }
 
-  Result<std::vector<std::byte>> read(std::size_t max_bytes) override {
+  Result<std::size_t, musicd::io::ByteIoError>
+  read(musicd::io::ByteSpan buffer) override {
     if (cancelled_) {
-      return Result<std::vector<std::byte>>::failure(
-          cacheError(ErrorCode::Cancelled, "cache write stream was cancelled"));
+      return Result<std::size_t, musicd::io::ByteIoError>::failure(
+          musicd::io::ByteIoError::Aborted);
     }
-    Status status = ensureSource();
+    const Status status = ensureSource();
     if (!status.ok()) {
-      return Result<std::vector<std::byte>>::failure(status.error());
+      return Result<std::size_t, musicd::io::ByteIoError>::failure(
+          toByteError(status.error()));
     }
-    if (max_bytes == 0) {
-      return Result<std::vector<std::byte>>::success({});
+    if (buffer.empty()) {
+      return Result<std::size_t, musicd::io::ByteIoError>::success(0);
     }
 
     started_ = true;
-    auto chunk = source_->read(max_bytes);
+    auto chunk = source_->read(buffer);
     if (!chunk.ok()) {
       abortCache();
       return chunk;
     }
-    if (chunk.value().empty()) {
+    if (chunk.value() == 0) {
       commitCache();
       return chunk;
     }
 
     if (cache_ && !cache_done_ && !bypassed_) {
-      const Status wrote =
-          cache_->write(chunk.value().data(), chunk.value().size());
+      const Status wrote = cache_->write(buffer.data(), chunk.value());
       if (!wrote.ok()) {
         // 磁盘满/IO 错误：缓存放弃，但客户端字节继续流动。
         std::cerr << "[cache] tee write failed: " << wrote.error().message
@@ -1020,7 +1063,7 @@ public:
       }
     }
 
-    bytes_written_ += static_cast<std::int64_t>(chunk.value().size());
+    bytes_written_ += static_cast<std::int64_t>(chunk.value());
     refreshContentLength();
     if (cache_ && !cache_done_ && !bypassed_ && content_length_ >= 0 &&
         bytes_written_ == content_length_) {
@@ -1029,13 +1072,23 @@ public:
     return chunk;
   }
 
-  Status seek(std::int64_t offset) override {
+  Result<void, musicd::io::ByteIoError> seek(std::int64_t offset) override {
+    auto forward = [this](std::int64_t target) {
+      auto *seekable = musicd::io::as_seekable(source_.get());
+      if (!seekable) {
+        return Result<void, musicd::io::ByteIoError>::failure(
+            musicd::io::ByteIoError::InvalidArgument);
+      }
+      return seekable->seek(target);
+    };
+
     if (offset == 0 && !started_) {
       const Status status = ensureSource();
       if (!status.ok()) {
-        return status;
+        return Result<void, musicd::io::ByteIoError>::failure(
+            toByteError(status.error()));
       }
-      return source_->seek(0);
+      return forward(0);
     }
 
     // 非零 seek 或读后 seek：缓存内容不再能代表客户端读到的字节。
@@ -1043,21 +1096,18 @@ public:
     abortCache();
     const Status status = ensureSource();
     if (!status.ok()) {
-      return status;
+      return Result<void, musicd::io::ByteIoError>::failure(
+          toByteError(status.error()));
     }
-    return source_->seek(offset);
+    return forward(offset);
   }
 
-  void cancel() override {
+  void abort() noexcept override {
     cancelled_ = true;
     abortCache();
     if (source_) {
-      source_->cancel();
+      source_->abort();
     }
-  }
-
-  std::optional<std::string> local_path() const override {
-    return std::nullopt;
   }
 
 private:
@@ -1097,7 +1147,11 @@ private:
     if (!source_) {
       return;
     }
-    const StreamInfo info = source_->info();
+    auto *metadata = musicd::io::as_stream_metadata(source_.get());
+    if (!metadata) {
+      return;
+    }
+    const musicd::io::StreamInfo info = metadata->info();
     if (info.size_bytes >= 0) {
       content_length_ = info.size_bytes;
     }
@@ -1108,8 +1162,12 @@ private:
       return;
     }
     cache_done_ = true;
-    const std::string etag =
-        source_ ? source_->info().etag.value_or(std::string{}) : std::string{};
+    std::string etag;
+    if (source_) {
+      if (auto *metadata = musicd::io::as_stream_metadata(source_.get())) {
+        etag = metadata->info().etag.value_or(std::string{});
+      }
+    }
     const Status status = cache_->commit(mime_, etag);
     if (!status.ok()) {
       // EOF/长度命中时 commit 失败只记日志；客户端已经收到全部字节。
@@ -1141,7 +1199,7 @@ private:
   std::shared_ptr<CacheObject> cache_;
   SourceFactory source_factory_;
   std::string mime_;
-  mutable std::unique_ptr<ByteStream> source_;
+  mutable std::unique_ptr<musicd::io::IByteReader> source_;
   mutable Error source_error_ =
       cacheError(ErrorCode::Internal, "no source");
   mutable bool source_failed_ = false;
@@ -1395,24 +1453,24 @@ CacheLibrary::create(const ImageCacheDescriptor &desc, Overwrite overwrite) {
   return create_writer(desc, overwrite);
 }
 
-Result<std::unique_ptr<ByteStream>>
+Result<std::unique_ptr<musicd::io::IByteReader>>
 CacheLibrary::open(const ImageCacheDescriptor &desc,
                    SourceFactory source_factory, std::string mime_type,
                    CacheValidator validator) {
   if (!core_->ready.load()) {
-    return Result<std::unique_ptr<ByteStream>>::failure(
+    return Result<std::unique_ptr<musicd::io::IByteReader>>::failure(
         cacheError(ErrorCode::Internal, "cache library is not initialized"));
   }
   if (!core_->options.enabled) {
     // 缓存关闭时直接回源，调用方行为与未接入缓存一致。
     if (!source_factory) {
-      return Result<std::unique_ptr<ByteStream>>::failure(
+      return Result<std::unique_ptr<musicd::io::IByteReader>>::failure(
           cacheError(ErrorCode::Internal, "no source factory"));
     }
     try {
       return source_factory();
     } catch (const std::exception &ex) {
-      return Result<std::unique_ptr<ByteStream>>::failure(cacheError(
+      return Result<std::unique_ptr<musicd::io::IByteReader>>::failure(cacheError(
           ErrorCode::Internal,
           std::string("source factory failed: ") + ex.what()));
     }
@@ -1431,13 +1489,13 @@ CacheLibrary::open(const ImageCacheDescriptor &desc,
       if (!source_factory || !core_->beginRefresh(key)) {
         return object->open_read();
       }
-      Result<std::unique_ptr<ByteStream>> opened =
-          Result<std::unique_ptr<ByteStream>>::failure(
+      Result<std::unique_ptr<musicd::io::IByteReader>> opened =
+          Result<std::unique_ptr<musicd::io::IByteReader>>::failure(
               cacheError(ErrorCode::Internal, "no source factory"));
       try {
         opened = source_factory();
       } catch (const std::exception &ex) {
-        opened = Result<std::unique_ptr<ByteStream>>::failure(cacheError(
+        opened = Result<std::unique_ptr<musicd::io::IByteReader>>::failure(cacheError(
             ErrorCode::Internal,
             std::string("source factory failed: ") + ex.what()));
       }
@@ -1452,31 +1510,31 @@ CacheLibrary::open(const ImageCacheDescriptor &desc,
       }
       // 放开旧句柄，否则 commit 会因 live reader 冲突而放弃覆盖。
       object.reset();
-      auto pending = std::make_shared<std::unique_ptr<ByteStream>>(
+      auto pending = std::make_shared<std::unique_ptr<musicd::io::IByteReader>>(
           std::move(opened).value());
-      SourceFactory once = [pending]() -> Result<std::unique_ptr<ByteStream>> {
+      SourceFactory once = [pending]() -> Result<std::unique_ptr<musicd::io::IByteReader>> {
         if (!*pending) {
-          return Result<std::unique_ptr<ByteStream>>::failure(cacheError(
+          return Result<std::unique_ptr<musicd::io::IByteReader>>::failure(cacheError(
               ErrorCode::Internal, "source stream already consumed"));
         }
-        return Result<std::unique_ptr<ByteStream>>::success(
+        return Result<std::unique_ptr<musicd::io::IByteReader>>::success(
             std::move(*pending));
       };
       auto release = [core = core_, key] { core->endRefresh(key); };
-      std::unique_ptr<ByteStream> stream(
+      std::unique_ptr<musicd::io::IByteReader> stream(
           new CacheWriteStream(std::move(writer).value(), std::move(once),
                                std::move(mime_type), std::move(release)));
-      return Result<std::unique_ptr<ByteStream>>::success(std::move(stream));
+      return Result<std::unique_ptr<musicd::io::IByteReader>>::success(std::move(stream));
     }
   }
 
   auto writer = create_writer(desc, Overwrite::Yes);
   if (!writer.ok()) {
-    return Result<std::unique_ptr<ByteStream>>::failure(writer.error());
+    return Result<std::unique_ptr<musicd::io::IByteReader>>::failure(writer.error());
   }
-  std::unique_ptr<ByteStream> stream(new CacheWriteStream(
+  std::unique_ptr<musicd::io::IByteReader> stream(new CacheWriteStream(
       std::move(writer).value(), std::move(source_factory), std::move(mime_type)));
-  return Result<std::unique_ptr<ByteStream>>::success(std::move(stream));
+  return Result<std::unique_ptr<musicd::io::IByteReader>>::success(std::move(stream));
 }
 
 void CacheLibrary::gc() {

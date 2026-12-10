@@ -1,7 +1,7 @@
 #ifndef NET_HTTP_STREAM_H
 #define NET_HTTP_STREAM_H
 
-#include "io/byte_stream.h"
+#include "io/byte_io.h"
 #include "net/http_client.h"
 
 #include <cstddef>
@@ -10,12 +10,12 @@
 #include <optional>
 #include <string>
 
-namespace media_library {
+namespace musicd::io {
 
 // 远端（http/https/WebDAV）流。连接惰性建立；seek 靠带 Range 重开连接。
 // `size` 未知时传 nullopt 或 -1，运行时从响应头补齐。
 // `seekable=false` 表示源明确不支持 Range（此时拒绝非零 seek）。
-// `open_timeout_ms > 0` 时限制等待响应头的时间；超时按 ErrorCode::Timeout 上报。
+// `open_timeout_ms > 0` 时限制等待响应头的时间。
 // `max_redirects > 0` 时跟随 3xx（只允许 http/https）：存储节点可以把
 // 上游直链以 302 交出来，由本进程跟随后再读字节。
 //
@@ -29,17 +29,17 @@ namespace media_library {
 //
 // `abandon` 是调用方的放弃判据（客户端断开 / 请求预算耗尽）：等待响应头
 // 期间被轮询，curl progress 回调也会调用它，命中后立即中止上游。
-Result<std::unique_ptr<ByteStream>> make_http_stream(
+Result<std::unique_ptr<IByteReader>> make_http_stream(
     std::string locator, std::string mime_type,
     std::optional<std::int64_t> size = std::nullopt, bool seekable = true,
     std::int64_t open_timeout_ms = 0, int max_redirects = 0,
     std::size_t buffer_bytes = 0, http_client::CancelHook abandon = {});
 
 // 由启动代码注入（来自 config 的 http_stream.upstream_buffer_bytes）。
-// 单独放在这里而不是让 media_library 反向依赖 stream_http：字节层只需要
-// 一个数字，不需要知道 HTTP 层的存在。未注入时沿用 http_client 的默认值。
+// 单独放在这里而不是让字节层反向依赖 stream_http：字节层只需要一个数字，
+// 不需要知道 HTTP 层的存在。未注入时沿用 http_client 的默认值。
 void set_upstream_buffer_bytes(std::size_t bytes);
 
-} // namespace media_library
+} // namespace musicd::io
 
 #endif // NET_HTTP_STREAM_H

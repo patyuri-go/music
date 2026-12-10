@@ -10,7 +10,7 @@
 #include "playlist/playlist.h"
 #include "core/json_util.h"
 #include "cache/artwork_cache.h"
-#include "io/byte_stream.h"
+#include "io/byte_io.h"
 #include "io/file_stream.h"
 #include "net/http_stream.h"
 #include "providers/netease/lyric_parser.h"
@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -868,7 +869,7 @@ LocalLibrary::resolve_playback(const TrackRef &ref, StreamIntent intent,
   const std::string locator = content::content_url(row->entity_id);
   const std::int64_t timeout =
       open_timeout_for(ctx, content::timeout_ms());
-  auto probe = make_http_stream(
+  auto probe = musicd::io::make_http_stream(
       locator, metadata.mime_type,
       metadata.size_bytes > 0
           ? std::optional<std::int64_t>(metadata.size_bytes)
@@ -877,11 +878,17 @@ LocalLibrary::resolve_playback(const TrackRef &ref, StreamIntent intent,
   if (!probe.ok()) {
     return R::failure(probe.error());
   }
-  const Status ready = probe.value()->prepare();
+  auto *meta = musicd::io::as_stream_metadata(probe.value().get());
+  if (meta == nullptr) {
+    std::cerr << "local stream lacks metadata capability" << std::endl;
+    return R::failure(Error::make(ErrorCode::Internal,
+                                  "stream lacks metadata capability"));
+  }
+  const auto ready = meta->prepare();
   if (!ready.ok()) {
     return R::failure(ready.error());
   }
-  const StreamInfo info = probe.value()->info();
+  const musicd::io::StreamInfo info = meta->info();
   if (info.size_bytes > 0) {
     metadata.size_bytes = info.size_bytes;
   }
@@ -1065,15 +1072,15 @@ LocalLibrary::artwork_location(const ArtworkRef &ref, StreamIntent intent,
       local_file ? std::string{} : content::content_url(cover.entity_id);
   auto source_factory = [local_file, resolved_path, locator, mime, timeout,
                          abandon = abandon_hook(ctx)]()
-      -> Result<std::unique_ptr<ByteStream>> {
+      -> Result<std::unique_ptr<musicd::io::IByteReader>> {
     if (local_file) {
-      return make_file_stream(resolved_path, mime);
+      return musicd::io::make_file_stream(resolved_path, mime);
     }
-    return make_http_stream(locator, mime, std::nullopt, true, timeout, 5, 0,
+    return musicd::io::make_http_stream(locator, mime, std::nullopt, true, timeout, 5, 0,
                             abandon);
   };
 
-  std::unique_ptr<ByteStream> stream;
+  std::unique_ptr<musicd::io::IByteReader> stream;
   std::shared_ptr<CacheLibrary> cache = cache_library_;
   if (cache != nullptr && cache->enabled()) {
     // 本地库不做缩放：尺寸不改变字节，生成缓存身份前清掉，避免同一张
@@ -1106,11 +1113,17 @@ LocalLibrary::artwork_location(const ArtworkRef &ref, StreamIntent intent,
     return R::failure(
         Error::make(ErrorCode::Internal, "artwork stream is not available"));
   }
-  const Status ready = stream->prepare();
+  auto *meta = musicd::io::as_stream_metadata(stream.get());
+  if (meta == nullptr) {
+    std::cerr << "local artwork stream lacks metadata capability" << std::endl;
+    return R::failure(Error::make(ErrorCode::Internal,
+                                  "stream lacks metadata capability"));
+  }
+  const auto ready = meta->prepare();
   if (!ready.ok()) {
     return R::failure(ready.error());
   }
-  const StreamInfo info = stream->info();
+  const musicd::io::StreamInfo info = meta->info();
   if (!info.mime_type.empty()) {
     metadata.mime_type = info.mime_type;
   }
