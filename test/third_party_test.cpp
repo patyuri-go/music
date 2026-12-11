@@ -351,6 +351,119 @@ void runSubsonic(const Config &cfg) {
                            "/api/playlists/" + local_playlist_id);
   }
 
+  std::cout << "\n== Subsonic：写歌单 ==\n";
+  const std::string write_role_ref = requireEnv(fixture::kEnvTrackRoleRef);
+  const std::string write_plain_ref = requireEnv(fixture::kEnvTrackPlainRef);
+  const std::string create_name =
+      std::string(fixture::kPrefix) + "SubsonicWrite";
+  const std::string create_path =
+      "/rest/createPlaylist?name=" + create_name +
+      "&songId=" + urlEncodeRef(write_role_ref);
+  const Response created_subsonic = test_http::httpRequest(
+      cfg.host, cfg.subsonic_port, "POST", create_path);
+  const Json::Value created_subsonic_env = parse(created_subsonic.body);
+  check(created_subsonic_env["subsonic-response"]["status"].asString() ==
+            "ok",
+        "createPlaylist -> ok（实际 " + created_subsonic.body + "）");
+
+  std::string write_ref;
+  {
+    const Response playlist_list =
+        get(cfg, cfg.subsonic_port, "/rest/getPlaylists");
+    const Json::Value playlist_list_env = parse(playlist_list.body);
+    const Json::Value &items =
+        playlist_list_env["subsonic-response"]["playlists"]["playlist"];
+    if (items.isArray()) {
+      for (const auto &item : items) {
+        if (item["name"].asString() == create_name) {
+          write_ref = item["id"].asString();
+        }
+      }
+    }
+  }
+  check(!write_ref.empty(), "createPlaylist 后能在 getPlaylists 找到新歌单");
+
+  if (!write_ref.empty()) {
+    const Response first =
+        get(cfg, cfg.subsonic_port,
+            "/rest/getPlaylist?id=" + urlEncodeRef(write_ref));
+    const Json::Value first_env = parse(first.body);
+    const Json::Value &first_pl = first_env["subsonic-response"]["playlist"];
+    check(first_pl["entry"].isArray() && first_pl["entry"].size() == 1 &&
+              first_pl["entry"][0]["id"].asString() == write_role_ref,
+          "createPlaylist 写入的曲目顺序正确");
+
+    const std::string renamed =
+        std::string(fixture::kPrefix) + "SubsonicRenamed";
+    const Response updated = test_http::httpRequest(
+        cfg.host, cfg.subsonic_port, "POST",
+        "/rest/updatePlaylist?playlistId=" + urlEncodeRef(write_ref) +
+            "&name=" + renamed + "&comment=hello&songIdToAdd=" +
+            urlEncodeRef(write_plain_ref));
+    check(parse(updated.body)["subsonic-response"]["status"].asString() ==
+              "ok",
+          "updatePlaylist(改名+加曲) -> ok（实际 " + updated.body + "）");
+
+    const Response after_add =
+        get(cfg, cfg.subsonic_port,
+            "/rest/getPlaylist?id=" + urlEncodeRef(write_ref));
+    const Json::Value after_add_env = parse(after_add.body);
+    const Json::Value &after_add_pl =
+        after_add_env["subsonic-response"]["playlist"];
+    check(after_add_pl["name"].asString() == renamed &&
+              after_add_pl["entry"].size() == 2 &&
+              after_add_pl["entry"][1]["id"].asString() == write_plain_ref,
+          "updatePlaylist 后名称与追加顺序正确");
+
+    const Response removed = test_http::httpRequest(
+        cfg.host, cfg.subsonic_port, "POST",
+        "/rest/updatePlaylist?playlistId=" + urlEncodeRef(write_ref) +
+            "&songIndexToRemove=0");
+    check(parse(removed.body)["subsonic-response"]["status"].asString() ==
+              "ok",
+          "updatePlaylist(删索引 0) -> ok（实际 " + removed.body + "）");
+
+    const Response after_remove =
+        get(cfg, cfg.subsonic_port,
+            "/rest/getPlaylist?id=" + urlEncodeRef(write_ref));
+    const Json::Value after_remove_env = parse(after_remove.body);
+    const Json::Value &after_remove_pl =
+        after_remove_env["subsonic-response"]["playlist"];
+    check(after_remove_pl["entry"].size() == 1 &&
+              after_remove_pl["entry"][0]["id"].asString() == write_plain_ref,
+          "updatePlaylist 按 0-based 索引删除正确");
+
+    const Response deleted = test_http::httpRequest(
+        cfg.host, cfg.subsonic_port, "POST",
+        "/rest/deletePlaylist?playlistId=" + urlEncodeRef(write_ref));
+    check(parse(deleted.body)["subsonic-response"]["status"].asString() ==
+              "ok",
+          "deletePlaylist -> ok（实际 " + deleted.body + "）");
+
+    const Response gone =
+        get(cfg, cfg.subsonic_port,
+            "/rest/getPlaylist?id=" + urlEncodeRef(write_ref));
+    check(parse(gone.body)["subsonic-response"]["error"]["code"].asInt() ==
+              70,
+          "deletePlaylist 后 getPlaylist -> code 70");
+  }
+
+  const Response bad_song = test_http::httpRequest(
+      cfg.host, cfg.subsonic_port, "POST",
+      "/rest/createPlaylist?name=" + std::string(fixture::kPrefix) +
+          "BadSong&songId=not-a-ref");
+  check(parse(bad_song.body)["subsonic-response"]["error"]["code"].asInt() ==
+            70,
+        "createPlaylist 未知 songId -> code 70");
+
+  const Response missing_playlist = test_http::httpRequest(
+      cfg.host, cfg.subsonic_port, "POST",
+      "/rest/deletePlaylist?playlistId=:playlist:00000000000000000000000000000000");
+  check(
+      parse(missing_playlist.body)["subsonic-response"]["error"]["code"]
+              .asInt() == 70,
+      "deletePlaylist 未知歌单 -> code 70");
+
   // 非法 id：handler 内直接挡下，仍是 HTTP 200 + error 70 信封。
   const Response bad_cover =
       get(cfg, cfg.subsonic_port, "/rest/getCoverArt?id=not-a-ref");

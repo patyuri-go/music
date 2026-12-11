@@ -13,6 +13,7 @@
 #include "streaming/stream_http.h"
 
 #include <algorithm>
+#include <charconv>
 #include <functional>
 #include <json/json.h>
 #include <memory>
@@ -40,6 +41,7 @@ using media_library::Playlist;
 using media_library::PlaylistRef;
 using media_library::PlaylistSummary;
 using media_library::SourceRef;
+using media_library::Status;
 using media_library::Track;
 using media_library::TrackRef;
 
@@ -720,6 +722,201 @@ http_server::ResponsePtr handle_playlist(const http_server::RequestPtr &req) {
   return ok(std::move(payload));
 }
 
+http_server::ResponsePtr playlist_failure(const Error &error) {
+  return failure_response(code_of(error.code), error_name(error.code));
+}
+
+std::optional<std::vector<TrackRef>>
+parse_track_ids(const http_server::RequestPtr &req, const char *name) {
+  const std::vector<std::string> values = http_server::Query(req).list(name);
+  std::vector<TrackRef> tracks;
+  tracks.reserve(values.size());
+  for (const std::string &value : values) {
+    const std::optional<SourceRef> ref = parse_id(value, EntityType::Track);
+    if (!ref.has_value()) {
+      return std::nullopt;
+    }
+    tracks.push_back(track_ref_of(*ref));
+  }
+  return tracks;
+}
+
+http_server::ResponsePtr
+handle_create_playlist(const http_server::RequestPtr &req) {
+  const std::shared_ptr<media_library::IPlaylistDirectory> directory =
+      media_library::playlist_directory_ptr();
+  if (directory == nullptr) {
+    return failure_response(Code::Ok, "media runtime is not initialized");
+  }
+  const http_server::Query query(req);
+  const std::optional<std::string> raw_playlist = query.get("playlistId");
+  const bool has_name = query.has("name");
+  const std::string name = query.getOr("name", "");
+  if (has_name && name.empty()) {
+    return failure_response(Code::MissingParameter, "name must not be empty");
+  }
+  if (!raw_playlist.has_value() && !has_name) {
+    return failure_response(Code::MissingParameter, "name is required");
+  }
+  std::optional<std::vector<TrackRef>> songs = parse_track_ids(req, "songId");
+  if (!songs.has_value()) {
+    return failure_response(Code::NotFound, "song not found");
+  }
+  const CallContext ctx = context_of(req);
+
+  if (!raw_playlist.has_value()) {
+    auto created = directory->create_playlist("", name, "", ctx);
+    if (!created.ok()) {
+      return playlist_failure(created.error());
+    }
+    if (!songs->empty()) {
+      auto added = directory->add_tracks(created.value().value.ref, *songs,
+                                         std::nullopt, ctx);
+      if (!added.ok()) {
+        // 新建成功但加歌失败：尽力删掉空歌单，避免留下半成品。
+        directory->delete_playlist(created.value().value.ref, ctx);
+        return playlist_failure(added.error());
+      }
+    }
+    return ok(Json::Value(Json::objectValue));
+  }
+
+  const std::optional<SourceRef> ref =
+      parse_id(*raw_playlist, EntityType::Playlist);
+  if (!ref.has_value()) {
+    return failure_response(Code::NotFound,
+                            "playlist not found: " + *raw_playlist);
+  }
+  media_library::PlaylistEdit edit;
+  if (!name.empty()) {
+    edit.name = name;
+  }
+  if (query.has("songId")) {
+    edit.replace_tracks = std::move(*songs);
+  }
+  if (!edit.name.has_value() && !edit.replace_tracks.has_value()) {
+    // 只给了 playlistId：按规范只校验歌单存在。
+    auto current = directory->get_playlist(playlist_ref_of(*ref), ctx);
+    if (!current.ok()) {
+      return playlist_failure(current.error());
+    }
+    return ok(Json::Value(Json::objectValue));
+  }
+  auto updated =
+      directory->update_playlist(playlist_ref_of(*ref), edit, ctx);
+  if (!updated.ok()) {
+    return playlist_failure(updated.error());
+  }
+  return ok(Json::Value(Json::objectValue));
+}
+
+http_server::ResponsePtr
+handle_update_playlist(const http_server::RequestPtr &req) {
+  const std::shared_ptr<media_library::IPlaylistDirectory> directory =
+      media_library::playlist_directory_ptr();
+  if (directory == nullptr) {
+    return failure_response(Code::Ok, "media runtime is not initialized");
+  }
+  const http_server::Query query(req);
+  const std::string raw_playlist = query.getOr("playlistId", "");
+  if (raw_playlist.empty()) {
+    return failure_response(Code::MissingParameter, "playlistId is required");
+  }
+  const std::optional<SourceRef> ref =
+      parse_id(raw_playlist, EntityType::Playlist);
+  if (!ref.has_value()) {
+    return failure_response(Code::NotFound,
+                            "playlist not found: " + raw_playlist);
+  }
+  const CallContext ctx = context_of(req);
+  auto current = directory->get_playlist(playlist_ref_of(*ref), ctx);
+  if (!current.ok()) {
+    return playlist_failure(current.error());
+  }
+
+  media_library::PlaylistEdit edit;
+  if (query.has("name")) {
+    const std::string name = query.getOr("name", "");
+    if (name.empty()) {
+      return failure_response(Code::MissingParameter,
+                              "name must not be empty");
+    }
+    edit.name = name;
+  }
+  if (query.has("comment")) {
+    edit.description = query.getOr("comment", "");
+  }
+  if (query.has("songIdToAdd")) {
+    std::optional<std::vector<TrackRef>> songs =
+        parse_track_ids(req, "songIdToAdd");
+    if (!songs.has_value()) {
+      return failure_response(Code::NotFound, "song not found");
+    }
+    edit.add_tracks = std::move(*songs);
+  }
+  if (query.has("songIndexToRemove")) {
+    for (const std::string &raw : query.list("songIndexToRemove")) {
+      long long index = 0;
+      const char *begin = raw.data();
+      const char *end = begin + raw.size();
+      const auto parsed = std::from_chars(begin, end, index);
+      if (parsed.ec != std::errc() || parsed.ptr != end || index < 0) {
+        return failure_response(Code::NotFound, "invalid song index");
+      }
+      edit.remove_indices.push_back(static_cast<std::size_t>(index));
+    }
+    std::sort(edit.remove_indices.begin(), edit.remove_indices.end());
+    edit.remove_indices.erase(
+        std::unique(edit.remove_indices.begin(), edit.remove_indices.end()),
+        edit.remove_indices.end());
+    const std::size_t count = current.value().value.tracks.size();
+    for (const std::size_t index : edit.remove_indices) {
+      if (index >= count) {
+        return failure_response(Code::NotFound, "song index out of range");
+      }
+    }
+  }
+  if (!edit.name.has_value() && !edit.description.has_value() &&
+      edit.add_tracks.empty() && edit.remove_indices.empty()) {
+    return ok(Json::Value(Json::objectValue));
+  }
+  auto updated =
+      directory->update_playlist(playlist_ref_of(*ref), edit, ctx);
+  if (!updated.ok()) {
+    if (updated.error().code == ErrorCode::InvalidRequest) {
+      return failure_response(Code::NotFound, "song index out of range");
+    }
+    return playlist_failure(updated.error());
+  }
+  return ok(Json::Value(Json::objectValue));
+}
+
+http_server::ResponsePtr
+handle_delete_playlist(const http_server::RequestPtr &req) {
+  const std::shared_ptr<media_library::IPlaylistDirectory> directory =
+      media_library::playlist_directory_ptr();
+  if (directory == nullptr) {
+    return failure_response(Code::Ok, "media runtime is not initialized");
+  }
+  const http_server::Query query(req);
+  const std::string raw_playlist = query.getOr("playlistId", "");
+  if (raw_playlist.empty()) {
+    return failure_response(Code::MissingParameter, "playlistId is required");
+  }
+  const std::optional<SourceRef> ref =
+      parse_id(raw_playlist, EntityType::Playlist);
+  if (!ref.has_value()) {
+    return failure_response(Code::NotFound,
+                            "playlist not found: " + raw_playlist);
+  }
+  const Status status =
+      directory->delete_playlist(playlist_ref_of(*ref), context_of(req));
+  if (!status.ok()) {
+    return playlist_failure(status.error());
+  }
+  return ok(Json::Value(Json::objectValue));
+}
+
 // ---------------------------------------------------------------------------
 // 歌词
 // ---------------------------------------------------------------------------
@@ -1092,6 +1289,9 @@ void register_routes() {
         true);
   route("getPlaylists", handle_playlists, true);
   route("getPlaylist", handle_playlist, true);
+  route("createPlaylist", handle_create_playlist);
+  route("updatePlaylist", handle_update_playlist);
+  route("deletePlaylist", handle_delete_playlist);
   route("getLyricsBySongId", handle_lyrics_by_song_id, true);
 }
 

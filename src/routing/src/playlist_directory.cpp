@@ -301,6 +301,10 @@ public:
   Result<Sourced<Playlist>>
   clear_playlist(const PlaylistRef &ref, const CallContext &ctx) override;
 
+  Result<Sourced<Playlist>>
+  update_playlist(const PlaylistRef &ref, const PlaylistEdit &edit,
+                  const CallContext &ctx) override;
+
   Status refresh_playlists(const std::string &library_id,
                            const CallContext &ctx) override;
 
@@ -368,6 +372,63 @@ Result<Sourced<Playlist>> wrap_written(Result<Playlist> result) {
   Playlist value = std::move(result.value());
   const PlaylistRef ref = value.ref;
   return wrap(value, ref);
+}
+
+// 把 TrackRef 解析成歌单条目快照。任一失败即整体失败，调用方不会写入。
+Result<std::vector<playlist::StoredSong>>
+resolve_tracks(const std::shared_ptr<LibraryRegistry> &registry,
+               const std::vector<TrackRef> &tracks, const CallContext &ctx) {
+  std::vector<playlist::StoredSong> songs;
+  songs.reserve(tracks.size());
+  for (const TrackRef &track_ref : tracks) {
+    if (registry == nullptr) {
+      return Result<std::vector<playlist::StoredSong>>::failure(Error::make(
+          ErrorCode::ProviderUnavailable, "library registry is not set"));
+    }
+    auto lease = registry->acquire(track_ref.library_id,
+                                   CapabilityId::CatalogRead, current_ms(),
+                                   ctx);
+    if (!lease.ok()) {
+      return Result<std::vector<playlist::StoredSong>>::failure(lease.error());
+    }
+    auto catalog = lease.value().library()->capability<CatalogReader>();
+    if (!catalog.has_value()) {
+      Error error = Error::make(ErrorCode::Unsupported, "no catalog reader");
+      error.library_id = track_ref.library_id;
+      lease.value().finish(error);
+      return Result<std::vector<playlist::StoredSong>>::failure(
+          std::move(error));
+    }
+    auto got = catalog->get().get_track(track_ref, ctx);
+    if (!got.ok()) {
+      lease.value().finish(got.error());
+      return Result<std::vector<playlist::StoredSong>>::failure(got.error());
+    }
+    lease.value().finish(std::nullopt);
+
+    const Track &track = got.value();
+    playlist::StoredSong song;
+    song.ref = track.ref;
+    song.title = track.title;
+    song.duration_ms = track.duration_ms;
+    for (const ArtistLink &artist : track.artists) {
+      if (!song.artist.empty()) {
+        song.artist += "; ";
+      }
+      song.artist += artist.name;
+    }
+    for (const AlbumArtistLink &artist : track.album_artists) {
+      if (!song.album_artist.empty()) {
+        song.album_artist += "; ";
+      }
+      song.album_artist += artist.name;
+    }
+    if (track.album.has_value()) {
+      song.album = track.album->title;
+    }
+    songs.push_back(std::move(song));
+  }
+  return Result<std::vector<playlist::StoredSong>>::success(std::move(songs));
 }
 
 } // namespace
@@ -776,56 +837,11 @@ PlaylistDirectoryImpl::add_tracks(const PlaylistRef &ref,
     if (store_ == nullptr) {
       return unsupported_playlist();
     }
-    std::vector<playlist::StoredSong> songs;
-    songs.reserve(tracks.size());
-    for (const TrackRef &track_ref : tracks) {
-      if (registry_ == nullptr) {
-        return Result<Sourced<Playlist>>::failure(Error::make(
-            ErrorCode::ProviderUnavailable, "library registry is not set"));
-      }
-      auto lease = registry_->acquire(track_ref.library_id,
-                                      CapabilityId::CatalogRead, current_ms(),
-                                      ctx);
-      if (!lease.ok()) {
-        return Result<Sourced<Playlist>>::failure(lease.error());
-      }
-      auto catalog = lease.value().library()->capability<CatalogReader>();
-      if (!catalog.has_value()) {
-        Error error = Error::make(ErrorCode::Unsupported, "no catalog reader");
-        error.library_id = track_ref.library_id;
-        lease.value().finish(error);
-        return Result<Sourced<Playlist>>::failure(std::move(error));
-      }
-      auto got = catalog->get().get_track(track_ref, ctx);
-      if (!got.ok()) {
-        lease.value().finish(got.error());
-        return Result<Sourced<Playlist>>::failure(got.error());
-      }
-      lease.value().finish(std::nullopt);
-
-      const Track &track = got.value();
-      playlist::StoredSong song;
-      song.ref = track.ref;
-      song.title = track.title;
-      song.duration_ms = track.duration_ms;
-      for (const ArtistLink &artist : track.artists) {
-        if (!song.artist.empty()) {
-          song.artist += "; ";
-        }
-        song.artist += artist.name;
-      }
-      for (const AlbumArtistLink &artist : track.album_artists) {
-        if (!song.album_artist.empty()) {
-          song.album_artist += "; ";
-        }
-        song.album_artist += artist.name;
-      }
-      if (track.album.has_value()) {
-        song.album = track.album->title;
-      }
-      songs.push_back(std::move(song));
+    auto resolved = resolve_tracks(registry_, tracks, ctx);
+    if (!resolved.ok()) {
+      return Result<Sourced<Playlist>>::failure(resolved.error());
     }
-    auto added = store_->add_songs(ref.entity_id, songs, position);
+    auto added = store_->add_songs(ref.entity_id, resolved.value(), position);
     if (!added.ok()) {
       return Result<Sourced<Playlist>>::failure(added.error());
     }
@@ -919,6 +935,55 @@ PlaylistDirectoryImpl::clear_playlist(const PlaylistRef &ref,
     return writer.clear_playlist(ref, ctx);
   });
   return wrap_written(std::move(written));
+}
+
+Result<Sourced<Playlist>>
+PlaylistDirectoryImpl::update_playlist(const PlaylistRef &ref,
+                                       const PlaylistEdit &edit,
+                                       const CallContext &ctx) {
+  if (ref.entity_type != EntityType::Playlist) {
+    return Result<Sourced<Playlist>>::failure(
+        Error::make(ErrorCode::InvalidRequest, "invalid playlist reference"));
+  }
+  if (!ref.library_id.empty()) {
+    // 库侧 PlaylistWriter 没有批量更新能力；不做 clear+add 的非原子拼凑。
+    Error error =
+        Error::make(ErrorCode::Unsupported, "playlist update is not implemented");
+    error.library_id = ref.library_id;
+    return Result<Sourced<Playlist>>::failure(std::move(error));
+  }
+  if (store_ == nullptr) {
+    return unsupported_playlist();
+  }
+
+  playlist::PlaylistUpdate change;
+  change.name = edit.name;
+  change.description = edit.description;
+  change.remove_indices = edit.remove_indices;
+  if (edit.replace_tracks.has_value()) {
+    auto resolved = resolve_tracks(registry_, *edit.replace_tracks, ctx);
+    if (!resolved.ok()) {
+      return Result<Sourced<Playlist>>::failure(resolved.error());
+    }
+    change.replace_songs = std::move(resolved.value());
+  }
+  if (!edit.add_tracks.empty()) {
+    auto resolved = resolve_tracks(registry_, edit.add_tracks, ctx);
+    if (!resolved.ok()) {
+      return Result<Sourced<Playlist>>::failure(resolved.error());
+    }
+    change.add_songs = std::move(resolved.value());
+  }
+
+  auto updated = store_->update(ref.entity_id, change);
+  if (!updated.ok()) {
+    return Result<Sourced<Playlist>>::failure(updated.error());
+  }
+  auto loaded = load_global(updated.value().id);
+  if (!loaded.ok()) {
+    return Result<Sourced<Playlist>>::failure(loaded.error());
+  }
+  return wrap(loaded.value(), loaded.value().ref);
 }
 
 Status PlaylistDirectoryImpl::refresh_playlists(const std::string &library_id,

@@ -348,6 +348,55 @@ public:
     it->second = std::move(next);
     return Result<StoredPlaylist>::success(it->second);
   }
+
+  Result<StoredPlaylist> update(const std::string &id,
+                                const PlaylistUpdate &change) override {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const auto it = g_playlists.find(id);
+    if (it == g_playlists.end()) {
+      return failure(media_library::ErrorCode::NotFound, "playlist not found");
+    }
+    StoredPlaylist next = it->second;
+    if (change.replace_songs.has_value()) {
+      next.songs = *change.replace_songs;
+      // 曲目整体替换后旧封面已失去意义，按新曲目重算。
+      next.artwork_ref =
+          next.songs.empty() ? std::string()
+                             : media_library::to_string(next.songs.front().ref);
+    }
+    std::size_t previous = next.songs.size();
+    for (std::size_t index : change.remove_indices) {
+      if (index >= next.songs.size() || index >= previous) {
+        return failure(media_library::ErrorCode::InvalidRequest,
+                       "song index out of range");
+      }
+      previous = index;
+    }
+    for (auto pos = change.remove_indices.rbegin();
+         pos != change.remove_indices.rend(); ++pos) {
+      next.songs.erase(next.songs.begin() + static_cast<std::ptrdiff_t>(*pos));
+    }
+    if (!change.add_songs.empty()) {
+      if (next.artwork_ref.empty()) {
+        next.artwork_ref =
+            media_library::to_string(change.add_songs.front().ref);
+      }
+      next.songs.insert(next.songs.end(), change.add_songs.begin(),
+                        change.add_songs.end());
+    }
+    if (change.name.has_value()) {
+      next.name = *change.name;
+    }
+    if (change.description.has_value()) {
+      next.description = *change.description;
+    }
+    if (!saveLocked(next)) {
+      return failure(media_library::ErrorCode::Internal,
+                     "cannot write playlist file");
+    }
+    it->second = std::move(next);
+    return Result<StoredPlaylist>::success(it->second);
+  }
 };
 
 } // namespace

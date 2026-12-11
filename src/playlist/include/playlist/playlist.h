@@ -42,6 +42,16 @@ struct StoredPlaylist {
   std::vector<StoredSong> songs;
 };
 
+// 单次原子修改。所有字段都是可选的；空的可选字段表示不改。
+struct PlaylistUpdate {
+  std::optional<std::string> name;
+  std::optional<std::string> description;
+  // 非空时整体替换曲目列表（用于 createPlaylist 带 playlistId 的覆盖语义）。
+  std::optional<std::vector<StoredSong>> replace_songs;
+  std::vector<StoredSong> add_songs;       // 追加到末尾
+  std::vector<std::size_t> remove_indices; // 升序且不重复
+};
+
 class IPlaylistStore {
 public:
   virtual ~IPlaylistStore() = default;
@@ -74,6 +84,12 @@ public:
                                            std::size_t from,
                                            std::size_t to) = 0;
   virtual Result<StoredPlaylist> clear(const std::string &id) = 0;
+
+  // 一次调用完成多字段修改，成功时整体落盘，失败不留部分修改。
+  // replace_songs 非空时先整体替换曲目，再按 remove_indices 删除，
+  // 最后把 add_songs 追加到末尾。
+  virtual Result<StoredPlaylist> update(const std::string &id,
+                                        const PlaylistUpdate &change) = 0;
 };
 
 // JSON 实现。数据目录来自 config::local.playlist_dir；文件只保存 TrackRef

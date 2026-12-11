@@ -30,6 +30,17 @@ namespace media_library {
 //
 // 列表合并顺序固定：全局歌单在前，其后按注册表顺序排列各库歌单。cursor 是
 // 管理器签发的不透明串，调用方不得解析或跨接口复用。
+// 一次调用完成多字段修改，成功时整体生效、失败不留部分修改。
+// replace_tracks 非空时先整体替换曲目，再按 remove_indices 删除，
+// 最后把 add_tracks 追加到末尾。
+struct PlaylistEdit {
+  std::optional<std::string> name;
+  std::optional<std::string> description;
+  std::optional<std::vector<TrackRef>> replace_tracks;
+  std::vector<TrackRef> add_tracks;
+  std::vector<std::size_t> remove_indices; // 升序且不重复
+};
+
 class IPlaylistDirectory {
 public:
   virtual ~IPlaylistDirectory() = default;
@@ -83,6 +94,12 @@ public:
 
   virtual Result<Sourced<Playlist>>
   clear_playlist(const PlaylistRef &ref, const CallContext &ctx) = 0;
+
+  // 批量修改：命名、描述、替换/删除/追加曲目在一次调用内完成。
+  // 全局歌单原子落盘；库内歌单当前没有原子更新能力，返回 Unsupported。
+  virtual Result<Sourced<Playlist>>
+  update_playlist(const PlaylistRef &ref, const PlaylistEdit &edit,
+                  const CallContext &ctx) = 0;
 
   // 让指定库重读自己的歌单来源。空 library_id（全局）没有可刷新来源，返回
   // Unsupported；刷新不归 PlaylistWriter，也不由本接口承诺跨库刷新。
