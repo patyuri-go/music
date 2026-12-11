@@ -9,8 +9,10 @@
 
 #include "core/json_util.h"
 #include "cache/artwork_cache.h"
+#include "cache/metadata_cache.h"
 #include "io/byte_io.h"
 #include "io/file_stream.h"
+#include "media/source_ref.h"
 #include "net/http_stream.h"
 #include "providers/netease/lyric_parser.h"
 
@@ -170,10 +172,14 @@ std::string text_at(const db::Row &row, std::size_t index) {
 } // namespace
 
 LocalLibrary::LocalLibrary(std::string library_id, std::string display_name,
-                           std::shared_ptr<CacheLibrary> cache)
+                           std::shared_ptr<CacheLibrary> cache,
+                           std::shared_ptr<IMetadataCache> metadata_cache,
+                           std::chrono::milliseconds metadata_ttl)
     : library_id_(std::move(library_id)),
       display_name_(std::move(display_name)),
-      cache_library_(std::move(cache)) {}
+      cache_library_(std::move(cache)),
+      metadata_cache_(std::move(metadata_cache)),
+      metadata_ttl_(metadata_ttl) {}
 
 void LocalLibrary::set_cache_library(std::shared_ptr<CacheLibrary> cache) {
   cache_library_ = std::move(cache);
@@ -601,7 +607,38 @@ LocalLibrary::build_artists(const std::vector<repo::Artist> &rows) {
 }
 
 Result<Track> LocalLibrary::get_track(const TrackRef &ref,
-                                      const CallContext &) {
+                                      const CallContext &ctx) {
+  using R = Result<Track>;
+  // 先校验引用，避免非法请求命中缓存。
+  if (ref.entity_type != EntityType::Track || ref.library_id != library_id_) {
+    return R::failure(
+        Error::make(ErrorCode::InvalidRequest, "invalid track reference"));
+  }
+  if (!internal_id_of(ref)) {
+    return R::failure(Error::make(ErrorCode::NotFound, "track not found"));
+  }
+  const auto cache = metadata_cache_;
+  if (cache == nullptr || metadata_ttl_.count() <= 0) {
+    return fetch_track(ref, ctx);
+  }
+
+  auto self = shared_from_this();
+  auto fetch = [self, ref, ctx] { return self->fetch_track(ref, ctx); };
+  auto revalidate = [self, ref](RequestCancel &) {
+    return self->fetch_track(ref, CallContext{});
+  };
+  auto cached = cache->get_track(
+      MetadataCacheKey{"track", to_string(ref)},
+      MetadataCacheConfig(metadata_ttl_), std::move(fetch),
+      std::move(revalidate));
+  if (!cached.ok()) {
+    return R::failure(cached.error());
+  }
+  return R::success(*cached.value());
+}
+
+Result<Track> LocalLibrary::fetch_track(const TrackRef &ref,
+                                        const CallContext &) {
   if (ref.entity_type != EntityType::Track || ref.library_id != library_id_) {
     return Result<Track>::failure(
         Error::make(ErrorCode::InvalidRequest, "invalid track reference"));
@@ -621,7 +658,37 @@ Result<Track> LocalLibrary::get_track(const TrackRef &ref,
 }
 
 Result<Album> LocalLibrary::get_album(const AlbumRef &ref,
-                                      const CallContext &) {
+                                      const CallContext &ctx) {
+  using R = Result<Album>;
+  if (ref.entity_type != EntityType::Album || ref.library_id != library_id_) {
+    return R::failure(
+        Error::make(ErrorCode::InvalidRequest, "invalid album reference"));
+  }
+  if (!internal_id_of(ref)) {
+    return R::failure(Error::make(ErrorCode::NotFound, "album not found"));
+  }
+  const auto cache = metadata_cache_;
+  if (cache == nullptr || metadata_ttl_.count() <= 0) {
+    return fetch_album(ref, ctx);
+  }
+
+  auto self = shared_from_this();
+  auto fetch = [self, ref, ctx] { return self->fetch_album(ref, ctx); };
+  auto revalidate = [self, ref](RequestCancel &) {
+    return self->fetch_album(ref, CallContext{});
+  };
+  auto cached = cache->get_album(
+      MetadataCacheKey{"album", to_string(ref)},
+      MetadataCacheConfig(metadata_ttl_), std::move(fetch),
+      std::move(revalidate));
+  if (!cached.ok()) {
+    return R::failure(cached.error());
+  }
+  return R::success(*cached.value());
+}
+
+Result<Album> LocalLibrary::fetch_album(const AlbumRef &ref,
+                                        const CallContext &) {
   if (ref.entity_type != EntityType::Album || ref.library_id != library_id_) {
     return Result<Album>::failure(
         Error::make(ErrorCode::InvalidRequest, "invalid album reference"));
@@ -641,7 +708,37 @@ Result<Album> LocalLibrary::get_album(const AlbumRef &ref,
 }
 
 Result<Artist> LocalLibrary::get_artist(const ArtistRef &ref,
-                                        const CallContext &) {
+                                        const CallContext &ctx) {
+  using R = Result<Artist>;
+  if (ref.entity_type != EntityType::Artist || ref.library_id != library_id_) {
+    return R::failure(
+        Error::make(ErrorCode::InvalidRequest, "invalid artist reference"));
+  }
+  if (!internal_id_of(ref)) {
+    return R::failure(Error::make(ErrorCode::NotFound, "artist not found"));
+  }
+  const auto cache = metadata_cache_;
+  if (cache == nullptr || metadata_ttl_.count() <= 0) {
+    return fetch_artist(ref, ctx);
+  }
+
+  auto self = shared_from_this();
+  auto fetch = [self, ref, ctx] { return self->fetch_artist(ref, ctx); };
+  auto revalidate = [self, ref](RequestCancel &) {
+    return self->fetch_artist(ref, CallContext{});
+  };
+  auto cached = cache->get_artist(
+      MetadataCacheKey{"artist", to_string(ref)},
+      MetadataCacheConfig(metadata_ttl_), std::move(fetch),
+      std::move(revalidate));
+  if (!cached.ok()) {
+    return R::failure(cached.error());
+  }
+  return R::success(*cached.value());
+}
+
+Result<Artist> LocalLibrary::fetch_artist(const ArtistRef &ref,
+                                          const CallContext &) {
   if (ref.entity_type != EntityType::Artist || ref.library_id != library_id_) {
     return Result<Artist>::failure(
         Error::make(ErrorCode::InvalidRequest, "invalid artist reference"));

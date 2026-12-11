@@ -9,12 +9,15 @@
 #include "db/database.h"
 #include "db/session.h"
 
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
 namespace media_library {
+
+class IMetadataCache;
 
 // 把现有本地数据库、文件存储和歌词/封面读取封装成一个 Library 对象。
 // 只实现只读能力；不写 HTTP，不返回平台 DTO，不传音频字节。
@@ -29,8 +32,12 @@ class LocalLibrary : public Library,
                      public CacheLibraryAware,
                      public std::enable_shared_from_this<LocalLibrary> {
 public:
-  LocalLibrary(std::string library_id, std::string display_name,
-               std::shared_ptr<CacheLibrary> cache = nullptr);
+  LocalLibrary(
+      std::string library_id, std::string display_name,
+      std::shared_ptr<CacheLibrary> cache = nullptr,
+      std::shared_ptr<IMetadataCache> metadata_cache = nullptr,
+      std::chrono::milliseconds metadata_ttl =
+          std::chrono::milliseconds{600000});
 
   // 必须在 make_shared 之后调用：注册能力接口。
   void initialize();
@@ -119,6 +126,9 @@ private:
   std::vector<Track> build_tracks(const std::vector<repo::Track> &rows);
   std::vector<Album> build_albums(const std::vector<repo::Album> &rows);
   std::vector<Artist> build_artists(const std::vector<repo::Artist> &rows);
+  Result<Track> fetch_track(const TrackRef &ref, const CallContext &ctx);
+  Result<Album> fetch_album(const AlbumRef &ref, const CallContext &ctx);
+  Result<Artist> fetch_artist(const ArtistRef &ref, const CallContext &ctx);
   std::vector<std::string> genres_of(int track_id) const;
   std::optional<repo::Album> album_of(const repo::Track &row) const;
   // 封面的两个来源：本地虚拟路径 + 云端实体 ID，至少一个非空。
@@ -133,6 +143,9 @@ private:
   std::string display_name_;
   // 共享图片缓存；由 MediaRuntime 注入，可为空（不缓存）。
   std::shared_ptr<CacheLibrary> cache_library_;
+  // 共享领域元数据缓存；由 MediaRuntime 注入，可为空（直接读库）。
+  std::shared_ptr<IMetadataCache> metadata_cache_;
+  std::chrono::milliseconds metadata_ttl_{600000};
   // 每次取当前线程的主库会话；不能缓存引用，session 是 thread_local。
   db::Session &db() const;
 };

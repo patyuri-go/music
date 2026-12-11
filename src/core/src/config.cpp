@@ -99,6 +99,7 @@ std::string local_options_json(const LocalLibraryConfig &cfg) {
   json["id"] = cfg.id;
   json["follow_symlinks"] = cfg.follow_symlinks;
   json["playlist_dir"] = cfg.playlist_dir.string();
+  json["metadata_ttl_ms"] = cfg.metadata_ttl_ms;
   json["storage_host"] = cfg.storage_host;
   json["storage_port"] = cfg.storage_port;
   json["storage_scheme"] = cfg.storage_scheme;
@@ -410,6 +411,10 @@ const Config &load(const std::string &file) {
           if (item.isMember("playlist_dir")) {
             loaded.local.playlist_dir = item["playlist_dir"].asString();
           }
+          if (item.isMember("metadata_ttl_ms")) {
+            loaded.local.metadata_ttl_ms =
+                static_cast<int>(item["metadata_ttl_ms"].asInt64());
+          }
         } else if (type == "netease") {
           if (++netease_count > 1) {
             throw std::runtime_error("libraries 最多允许一个 type=netease 的库");
@@ -593,6 +598,9 @@ const Config &load(const std::string &file) {
                              std::to_string(loaded.page_size));
   }
   check_library_id(loaded.local.id, "本地库");
+  if (loaded.local.metadata_ttl_ms < 0) {
+    throw std::runtime_error("本地库 metadata_ttl_ms 不能为负数");
+  }
   if (loaded.local.storage_host.empty() ||
       loaded.local.storage_host.find('/') != std::string::npos ||
       loaded.local.storage_host.find(':') != std::string::npos) {

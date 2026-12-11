@@ -9,6 +9,7 @@
 #include "routing/playlist_directory.h"
 #include "routing/router.h"
 
+#include <chrono>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -51,10 +52,31 @@ std::shared_ptr<RuntimeState> &runtime_state() {
 // 放在 media_runtime.cpp：组合根是唯一需要知道「配置块 → 具体库」映射的地方，
 // 注册表与路由层都不引入具体库头。
 
-Result<std::shared_ptr<Library>> create_local_library(const LibrarySpec &spec) {
+Result<std::shared_ptr<Library>>
+create_local_library(const LibrarySpec &spec,
+                     std::shared_ptr<IMetadataCache> metadata_cache) {
+  // 空 options_json 兼容手工构造的 LibrarySpec；一旦提供就必须是合法对象。
+  int metadata_ttl_ms = 600000;
+  if (!spec.options_json.empty()) {
+    const auto parsed = json_util::parse(spec.options_json);
+    if (!parsed.has_value() || !parsed->isObject()) {
+      return Result<std::shared_ptr<Library>>::failure(Error::make(
+          ErrorCode::InvalidRequest, "local options_json is not a JSON object"));
+    }
+    metadata_ttl_ms = static_cast<int>(
+        json_util::int_or(*parsed, "metadata_ttl_ms", metadata_ttl_ms));
+  }
+  if (metadata_ttl_ms < 0) {
+    return Result<std::shared_ptr<Library>>::failure(Error::make(
+        ErrorCode::InvalidRequest,
+        "local metadata_ttl_ms must be non-negative"));
+  }
+
   try {
-    auto library =
-        std::make_shared<LocalLibrary>(spec.library_id, spec.display_name);
+    auto library = std::make_shared<LocalLibrary>(
+        spec.library_id, spec.display_name, /*cache=*/nullptr,
+        std::move(metadata_cache),
+        std::chrono::milliseconds{metadata_ttl_ms});
     library->initialize();
     return Result<std::shared_ptr<Library>>::success(std::move(library));
   } catch (const std::exception &e) {
@@ -141,7 +163,10 @@ MediaRuntime::MediaRuntime(const MediaRuntimeOptions &options) {
 
   const std::shared_ptr<IMetadataCache> metadata_cache = next->metadata_cache;
   const std::map<PlatformKind, LibraryFactory> factories = {
-      {PlatformKind::Local, &create_local_library},
+      {PlatformKind::Local,
+       [metadata_cache](const LibrarySpec &spec) {
+         return create_local_library(spec, metadata_cache);
+       }},
       {PlatformKind::NetEase,
        [metadata_cache](const LibrarySpec &spec) {
          return create_netease_library(spec, metadata_cache);

@@ -29,6 +29,8 @@ struct LocalLibraryConfig {
   std::string id{"local-main"};
   bool follow_symlinks{true};
   fs::path playlist_dir{"./playlists"};
+  // 领域元数据缓存 TTL（毫秒）；<=0 关闭本地库的元数据缓存。
+  int metadata_ttl_ms{600000};
   // 媒体库工厂使用的有效配置块 JSON（已合并环境变量/命令行覆盖）。
   std::string options_json;
 
