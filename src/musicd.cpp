@@ -20,7 +20,6 @@
 #include "providers/netease/api/ids.h"
 #include "media/metadata.h"
 #include "db/schema.h"
-#include "playlist/playlist.h"
 
 
 #include <algorithm>
@@ -105,7 +104,6 @@ void bootstrap(const std::string &config_file) {
   std::cout << "[boot] schema 版本 " << schema::kVersion << "，就绪"
             << std::endl;
 
-  playlist::loadAll();
 }
 
 // 静态资源路径限定在 static_dir 内（/web/<path>）。
@@ -278,28 +276,84 @@ void setAlbumArtists(db::Session &db, int album_id,
   }
 }
 
-Json::Value playlistSummaryJson(const playlist::Playlist &p) {
+std::string joinArtistNames(const std::vector<media_library::ArtistLink> &v) {
+  std::string out;
+  for (const auto &artist : v) {
+    if (!out.empty()) {
+      out += "; ";
+    }
+    out += artist.name;
+  }
+  return out;
+}
+
+std::string joinAlbumArtistNames(
+    const std::vector<media_library::AlbumArtistLink> &v) {
+  std::string out;
+  for (const auto &artist : v) {
+    if (!out.empty()) {
+      out += "; ";
+    }
+    out += artist.name;
+  }
+  return out;
+}
+
+Json::Value playlistSummaryJson(const media_library::PlaylistSummary &p) {
   Json::Value w;
-  w["id"] = p.id;
+  w["id"] = p.ref.entity_id;
   w["name"] = p.name;
-  w["song_count"] = static_cast<Json::Int64>(playlist::songCount(p));
-  w["total_duration_ms"] =
-      static_cast<Json::Int64>(playlist::totalDurationMs(p));
+  w["song_count"] = static_cast<Json::Int64>(p.song_count);
+  w["total_duration_ms"] = static_cast<Json::Int64>(p.total_duration_ms);
   return w;
 }
 
-Json::Value playlistDetailJson(const playlist::Playlist &p) {
-  Json::Value w = playlistSummaryJson(p);
+std::string playlistTrackPath(const media_library::TrackRef &ref) {
+  // 全局歌单只存引用；原生 API 的 path 字段按本地库曲目 id 回查一次。
+  if (ref.library_id != config::get().local.id ||
+      ref.entity_type != media_library::EntityType::Track) {
+    return {};
+  }
+  std::int64_t id = 0;
+  try {
+    id = std::stoll(ref.entity_id);
+  } catch (...) {
+    return {};
+  }
+  const auto rows =
+      db::mainSession().query("SELECT path FROM track WHERE id = ?", {id});
+  if (rows.rows.empty()) {
+    return {};
+  }
+  return textAt(rows.rows.front(), 0);
+}
+
+Json::Value playlistDetailJson(const media_library::Playlist &p) {
+  media_library::PlaylistSummary summary;
+  summary.ref = p.ref;
+  summary.name = p.name;
+  summary.description = p.description;
+  summary.song_count = static_cast<int>(p.tracks.size());
+  for (const media_library::Track &track : p.tracks) {
+    summary.total_duration_ms += track.duration_ms.value_or(0);
+  }
+  Json::Value w = playlistSummaryJson(summary);
   Json::Value songs(Json::arrayValue);
-  for (const auto &s : p.songs) {
+  for (const media_library::Track &track : p.tracks) {
     Json::Value sw;
-    sw["path"] = s.path;
-    sw["album"] = s.album;
-    sw["album_artist"] = s.album_artist;
-    sw["matched"] = s.matched;
-    sw["track_id"] = s.track_id;
-    sw["title"] = s.title;
-    sw["artist"] = s.artist;
+    sw["path"] = playlistTrackPath(track.ref);
+    sw["album"] = track.album.has_value() ? track.album->title : "";
+    sw["album_artist"] = joinAlbumArtistNames(track.album_artists);
+    sw["matched"] = !track.ref.entity_id.empty();
+    long long track_id = 0;
+    try {
+      track_id = std::stoll(track.ref.entity_id);
+    } catch (...) {
+      track_id = 0;
+    }
+    sw["track_id"] = static_cast<Json::Int64>(track_id);
+    sw["title"] = track.title;
+    sw["artist"] = joinArtistNames(track.artists);
     songs.append(std::move(sw));
   }
   w["songs"] = songs;
@@ -944,31 +998,45 @@ int main(int argc, char *argv[]) {
 
 
   MUSICD_ROUTE(app, "/api/playlists/refresh").methods(drogon::Post)([] {
-    auto r = playlist::refresh();
-    Json::Value out;
-    out["playlists"] = r.playlists;
-    out["songs"] = r.songs;
-    out["matched"] = r.matched;
-    Json::Value unmatched(Json::arrayValue);
-    for (const auto &u : r.unmatched) {
-      Json::Value uw;
-      uw["playlist"] = u.playlist;
-      uw["path"] = u.song.path;
-      uw["album"] = u.song.album;
-      uw["album_artist"] = u.song.album_artist;
-      unmatched.append(std::move(uw));
+    const auto directory = media_library::playlist_directory_ptr();
+    if (directory == nullptr) {
+      return jsonResponse(503, "{\"erro\":true}");
     }
-    out["unmatched"] = unmatched;
+    const auto refreshed = directory->refresh_playlists("", {});
+    if (!refreshed.ok()) {
+      return jsonResponse(500, "{\"erro\":true}");
+    }
+    auto listed = directory->list_playlists(
+        media_library::PageRequest{std::nullopt, 1000}, {});
+    Json::Value out;
+    int playlists = 0;
+    long long songs = 0;
+    if (listed.ok()) {
+      playlists = static_cast<int>(listed.value().items.size());
+      for (const auto &item : listed.value().items) {
+        songs += item.value.song_count;
+      }
+    }
+    out["playlists"] = playlists;
+    out["songs"] = static_cast<Json::Int64>(songs);
+    out["matched"] = static_cast<Json::Int64>(songs);
+    out["unmatched"] = Json::Value(Json::arrayValue);
     return jsonResponse(200, json_util::dump(out));
   });
 
   MUSICD_ROUTE(app, "/api/playlists")([] {
-    auto playlists = playlist::list();
+    const auto directory = media_library::playlist_directory_ptr();
+    if (directory == nullptr) {
+      return jsonResponse(503, "{\"erro\":true}");
+    }
+    auto result = directory->list_playlists(
+        media_library::PageRequest{std::nullopt, 1000}, {});
+    if (!result.ok()) {
+      return jsonResponse(503, "{\"erro\":true}");
+    }
     Json::Value out(Json::arrayValue);
-    int i = 0;
-    for (const auto &p : playlists) {
-      out[i] = playlistSummaryJson(p);
-      ++i;
+    for (const auto &item : result.value().items) {
+      out.append(playlistSummaryJson(item.value));
     }
     return jsonResponse(200, json_util::dump(out));
   });
@@ -979,54 +1047,114 @@ int main(int argc, char *argv[]) {
         if (json.isNull() || !json.isMember("name")) {
           return jsonResponse(400, "{\"erro\":true}");
         }
-        playlist::Playlist p = playlist::create(std::string(json["name"].asString()));
-        return jsonResponse(200, json_util::dump(playlistDetailJson(p)));
+        const auto directory = media_library::playlist_directory_ptr();
+        if (directory == nullptr) {
+          return jsonResponse(503, "{\"erro\":true}");
+        }
+        const std::string name = json["name"].asString();
+        const std::string description =
+            json.isMember("description") ? json["description"].asString() : "";
+        auto created =
+            directory->create_playlist("", name, description, {});
+        if (!created.ok()) {
+          return jsonResponse(400, "{\"erro\":true}");
+        }
+        return jsonResponse(
+            200, json_util::dump(playlistDetailJson(created.value().value)));
       });
 
-  MUSICD_ROUTE(app, "/api/playlists/<string>")([](const http_server::RequestPtr &,
-                                                std::string id) {
-    playlist::Playlist p;
-    if (!playlist::get(id, p)) {
-      return jsonResponse(404, "{\"erro\":true}");
-    }
-    return jsonResponse(200, json_util::dump(playlistDetailJson(p)));
-  });
+  MUSICD_ROUTE(app, "/api/playlists/<string>")(
+      [](const http_server::RequestPtr &, std::string id) {
+        const auto directory = media_library::playlist_directory_ptr();
+        if (directory == nullptr) {
+          return jsonResponse(503, "{\"erro\":true}");
+        }
+        media_library::PlaylistRef ref;
+        ref.entity_type = media_library::EntityType::Playlist;
+        ref.entity_id = id;
+        auto result = directory->get_playlist(ref, {});
+        if (!result.ok()) {
+          return jsonResponse(404, "{\"erro\":true}");
+        }
+        return jsonResponse(
+            200, json_util::dump(playlistDetailJson(result.value().value)));
+      });
 
   MUSICD_ROUTE(app, "/api/playlists/<string>")
-      .methods(drogon::Delete)([](const http_server::RequestPtr &, std::string id) {
-        if (!playlist::remove(id)) {
+      .methods(drogon::Delete)([](const http_server::RequestPtr &,
+                                  std::string id) {
+        const auto directory = media_library::playlist_directory_ptr();
+        if (directory == nullptr) {
+          return jsonResponse(503, "{\"erro\":true}");
+        }
+        media_library::PlaylistRef ref;
+        ref.entity_type = media_library::EntityType::Playlist;
+        ref.entity_id = id;
+        if (!directory->delete_playlist(ref, {}).ok()) {
           return jsonResponse(404, "{\"erro\":true}");
         }
         return jsonResponse(200, "{\"status\":\"ok\"}");
       });
 
   MUSICD_ROUTE(app, "/api/playlists/<string>/songs")
-      .methods(drogon::Post)([](const http_server::RequestPtr &req, std::string id) {
+      .methods(drogon::Post)([](const http_server::RequestPtr &req,
+                                std::string id) {
         const Json::Value json = json_util::parseOrNull(req->body());
         if (json.isNull()) {
           return jsonResponse(400, "{\"erro\":true}");
         }
-        std::string err;
-        bool ok = false;
+        const auto directory = media_library::playlist_directory_ptr();
+        if (directory == nullptr) {
+          return jsonResponse(503, "{\"erro\":true}");
+        }
+        std::vector<media_library::TrackRef> tracks;
+        media_library::TrackRef track;
         if (json.isMember("trackId")) {
-          ok = playlist::addTrack(id, static_cast<int>(json["trackId"].asInt64()), err);
+          track.library_id = config::get().local.id;
+          track.entity_type = media_library::EntityType::Track;
+          track.entity_id =
+              std::to_string(json["trackId"].asInt64());
         } else if (json.isMember("path")) {
-          ok = playlist::addPath(id, std::string(json["path"].asString()), err);
+          const auto rows = db::mainSession().query(
+              "SELECT id FROM track WHERE path = ?",
+              {json["path"].asString()});
+          if (rows.rows.empty()) {
+            return jsonResponse(
+                400, "{\"erro\":true,\"reason\":\"track path not found\"}");
+          }
+          track.library_id = config::get().local.id;
+          track.entity_type = media_library::EntityType::Track;
+          track.entity_id = std::to_string(intAt(rows.rows.front(), 0));
         } else {
-          err = "missing path or trackId";
+          return jsonResponse(
+              400, "{\"erro\":true,\"reason\":\"missing path or trackId\"}");
         }
-        if (!ok) {
-          return jsonResponse(400, "{\"erro\":true,\"reason\":\"" + err + "\"}");
+        tracks.push_back(std::move(track));
+
+        media_library::PlaylistRef ref;
+        ref.entity_type = media_library::EntityType::Playlist;
+        ref.entity_id = id;
+        auto added = directory->add_tracks(ref, tracks, std::nullopt, {});
+        if (!added.ok()) {
+          return jsonResponse(400, "{\"erro\":true}");
         }
-        playlist::Playlist p;
-        playlist::get(id, p);
-        return jsonResponse(200, json_util::dump(playlistDetailJson(p)));
+        return jsonResponse(
+            200, json_util::dump(playlistDetailJson(added.value().value)));
       });
 
   MUSICD_ROUTE(app, "/api/playlists/<string>/songs/<int>")
-      .methods(drogon::Delete)([](const http_server::RequestPtr &, std::string id,
-                                   int index) {
-        if (!playlist::removeAt(id, index)) {
+      .methods(drogon::Delete)([](const http_server::RequestPtr &,
+                                  std::string id, int index) {
+        const auto directory = media_library::playlist_directory_ptr();
+        if (directory == nullptr) {
+          return jsonResponse(503, "{\"erro\":true}");
+        }
+        media_library::PlaylistRef ref;
+        ref.entity_type = media_library::EntityType::Playlist;
+        ref.entity_id = id;
+        const std::vector<std::size_t> indices{
+            static_cast<std::size_t>(index)};
+        if (!directory->remove_tracks(ref, indices, {}).ok()) {
           return jsonResponse(404, "{\"erro\":true}");
         }
         return jsonResponse(200, "{\"status\":\"ok\"}");

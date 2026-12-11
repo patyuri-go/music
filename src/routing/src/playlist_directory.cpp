@@ -1,5 +1,8 @@
 #include "routing/playlist_directory.h"
 
+#include "media/source_ref.h"
+#include "playlist/playlist.h"
+
 #include <chrono>
 #include <optional>
 #include <string>
@@ -9,6 +12,9 @@
 namespace media_library {
 namespace {
 
+constexpr const char *kCursorPrefix = "pl1";
+constexpr const char *kGlobalKey = "@global";
+
 std::int64_t current_ms() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
@@ -16,7 +22,6 @@ std::int64_t current_ms() {
 }
 
 // 5.3.10：全部来源失败时的整体错误码优先级（数字越小越优先）。
-// 与 router.cpp 的同名逻辑保持一致。
 int aggregate_error_rank(ErrorCode code) noexcept {
   switch (code) {
   case ErrorCode::PermissionDenied:
@@ -43,14 +48,20 @@ std::vector<RouteAttempt> single_hop(const std::string &library_id,
   return {std::move(attempt)};
 }
 
-// 汇总里的一条：来源就是歌单自带的库，不做换源，链只有一跳。
-Sourced<Playlist> sourced_playlist(Playlist value,
-                                  const PlaylistRef &ref) {
+Sourced<Playlist> sourced_playlist(Playlist value, const PlaylistRef &ref) {
   Sourced<Playlist> output;
   output.origin.library_id = ref.library_id;
   output.origin.ref = ref;
-  output.origin.aspect = std::nullopt;
-  output.origin.substituted = false;
+  output.origin.chain = single_hop(ref.library_id, 0);
+  output.value = std::move(value);
+  return output;
+}
+
+Sourced<PlaylistSummary> sourced_summary(PlaylistSummary value,
+                                         const PlaylistRef &ref) {
+  Sourced<PlaylistSummary> output;
+  output.origin.library_id = ref.library_id;
+  output.origin.ref = ref;
   output.origin.chain = single_hop(ref.library_id, 0);
   output.value = std::move(value);
   return output;
@@ -63,58 +74,77 @@ PlaylistSummary summarize(const Playlist &playlist) {
   summary.description = playlist.description;
   summary.song_count = static_cast<int>(playlist.tracks.size());
   for (const Track &track : playlist.tracks) {
-    if (track.duration_ms.has_value()) {
-      summary.total_duration_ms += *track.duration_ms;
-    }
+    summary.total_duration_ms += track.duration_ms.value_or(0);
   }
   return summary;
 }
 
-// 列表项只暴露摘要，来源同样是歌单自带的库。
-Sourced<PlaylistSummary> sourced_summary(PlaylistSummary value,
-                                         const PlaylistRef &ref) {
-  Sourced<PlaylistSummary> output;
-  output.origin.library_id = ref.library_id;
-  output.origin.ref = ref;
-  output.origin.aspect = std::nullopt;
-  output.origin.substituted = false;
-  output.origin.chain = single_hop(ref.library_id, 0);
-  output.value = std::move(value);
-  return output;
+PlaylistRef global_ref(const std::string &id) {
+  PlaylistRef ref;
+  ref.entity_type = EntityType::Playlist;
+  ref.entity_id = id;
+  return ref;
+}
+
+PlaylistSummary stored_summary(const playlist::StoredPlaylist &stored) {
+  PlaylistSummary summary;
+  summary.ref = global_ref(stored.id);
+  summary.name = stored.name;
+  summary.description = stored.description;
+  summary.song_count = static_cast<int>(stored.songs.size());
+  for (const playlist::StoredSong &song : stored.songs) {
+    summary.total_duration_ms += song.duration_ms.value_or(0);
+  }
+  return summary;
+}
+
+Track stored_track(const playlist::StoredSong &song) {
+  Track track;
+  track.ref = song.ref;
+  track.title = song.title;
+  track.duration_ms = song.duration_ms;
+  if (!song.artist.empty()) {
+    ArtistLink link;
+    link.name = song.artist;
+    track.artists.push_back(std::move(link));
+  }
+  if (!song.album_artist.empty()) {
+    AlbumArtistLink link;
+    link.name = song.album_artist;
+    track.album_artists.push_back(std::move(link));
+  }
+  if (!song.album.empty()) {
+    AlbumLink link;
+    link.title = song.album;
+    track.album = std::move(link);
+  }
+  return track;
 }
 
 // ---------------------------------------------------------------------------
-// 聚合游标。
-//
-// 各库自己的分页游标互不可比（远端是 offset，另一个库可能是别的语义），
-// 所以总管签发自家的游标：按 candidates() 顺序给每个库记一段进度。
-// 格式：pl1|<library_id>=<offset>|<library_id>=-
-//   <offset>  该库下一段的起点（十进制，库自己要的游标）
-//   -         该库本次遍历已取完，后续页跳过
-// 空串或解析失败一律当作「从头开始」，避免脏游标把分页卡死。
-// library_id 由配置给出（形如 local-main / netease-main），不含 '|' 与 '='。
-constexpr char kCursorPrefix[] = "pl1";
-
-struct LibraryCursor {
-  std::string library_id;
+// 聚合游标：全局歌单在前，其后按注册表顺序是各库。
+// 格式：pl1|@global=<offset>|<library_id>=<offset>|<library_id>=-
+// ---------------------------------------------------------------------------
+struct CursorEntry {
+  std::string key;
   std::int64_t offset = 0;
   bool done = false;
 };
 
-std::string encode_cursor(const std::vector<LibraryCursor> &state) {
-  std::string out(kCursorPrefix);
-  for (const LibraryCursor &entry : state) {
-    out += '|';
-    out += entry.library_id;
-    out += '=';
-    out += entry.done ? std::string("-") : std::to_string(entry.offset);
+std::string encode_cursor(const std::vector<CursorEntry> &state) {
+  std::string out = kCursorPrefix;
+  for (const CursorEntry &entry : state) {
+    out += "|";
+    out += entry.key;
+    out += "=";
+    out += entry.done ? "-" : std::to_string(entry.offset);
   }
   return out;
 }
 
-std::vector<LibraryCursor> decode_cursor(const std::optional<std::string> &text) {
-  std::vector<LibraryCursor> out;
-  if (!text.has_value() || text->empty()) {
+std::vector<CursorEntry> decode_cursor(const std::optional<std::string> &text) {
+  std::vector<CursorEntry> out;
+  if (!text.has_value()) {
     return out;
   }
   const std::string &raw = *text;
@@ -125,14 +155,14 @@ std::vector<LibraryCursor> decode_cursor(const std::optional<std::string> &text)
   std::size_t pos = prefix.size();
   while (pos < raw.size()) {
     const std::size_t bar = raw.find('|', pos);
-    const std::string segment = raw.substr(
-        pos, bar == std::string::npos ? std::string::npos : bar - pos);
+    const std::string segment =
+        raw.substr(pos, bar == std::string::npos ? std::string::npos : bar - pos);
     const std::size_t eq = segment.find('=');
-    if (eq == std::string::npos || eq == 0 || eq + 1 >= segment.size()) {
+    if (eq == std::string::npos || eq + 1 >= segment.size()) {
       return {};
     }
-    LibraryCursor entry;
-    entry.library_id = segment.substr(0, eq);
+    CursorEntry entry;
+    entry.key = segment.substr(0, eq);
     const std::string value = segment.substr(eq + 1);
     if (value == "-") {
       entry.done = true;
@@ -142,10 +172,13 @@ std::vector<LibraryCursor> decode_cursor(const std::optional<std::string> &text)
         if (parsed < 0) {
           return {};
         }
-        entry.offset = static_cast<std::int64_t>(parsed);
+        entry.offset = parsed;
       } catch (const std::exception &) {
         return {};
       }
+    }
+    if (entry.key.empty()) {
+      return {};
     }
     out.push_back(std::move(entry));
     if (bar == std::string::npos) {
@@ -156,13 +189,38 @@ std::vector<LibraryCursor> decode_cursor(const std::optional<std::string> &text)
   return out;
 }
 
+void resume(std::vector<CursorEntry> &state, const std::vector<CursorEntry> &saved,
+            const std::string &key) {
+  for (const CursorEntry &previous : saved) {
+    if (previous.key == key) {
+      state.push_back(previous);
+      return;
+    }
+  }
+  CursorEntry entry;
+  entry.key = key;
+  state.push_back(std::move(entry));
+}
+
+CursorEntry *find_entry(std::vector<CursorEntry> &state, const std::string &key) {
+  for (CursorEntry &entry : state) {
+    if (entry.key == key) {
+      return &entry;
+    }
+  }
+  return nullptr;
+}
+
 } // namespace
 
 // 默认实现只在本文件可见；外部只能通过 IPlaylistDirectory 使用它。
 class PlaylistDirectoryImpl final : public IPlaylistDirectory {
 public:
-  explicit PlaylistDirectoryImpl(std::shared_ptr<LibraryRegistry> registry)
-      : registry_(std::move(registry)) {}
+  PlaylistDirectoryImpl(std::shared_ptr<LibraryRegistry> registry,
+                        std::shared_ptr<playlist::IPlaylistStore> store,
+                        std::shared_ptr<MediaRouter> media_router)
+      : registry_(std::move(registry)), store_(std::move(store)),
+        media_router_(std::move(media_router)) {}
 
   Result<RoutedPage<PlaylistSummary>>
   list_playlists(const PageRequest &page, const CallContext &ctx) override;
@@ -203,7 +261,43 @@ public:
                            const CallContext &ctx) override;
 
 private:
+  // 库侧写转发：先按下发的 ref.library_id 占一个 PlaylistWrite 名额，再把
+  // 请求原样交给该库的 PlaylistWriter，最后按结果记账归还。调用期间 lease
+  // 一直持有，避免库里写歌单时并发名额被提前释放。
+  template <typename Fn>
+  auto with_writer(const std::string &library_id, const CallContext &ctx,
+                   Fn &&fn) -> decltype(fn(std::declval<PlaylistWriter &>())) {
+    using ResultT = decltype(fn(std::declval<PlaylistWriter &>()));
+    if (registry_ == nullptr) {
+      return ResultT::failure(Error::make(
+          ErrorCode::ProviderUnavailable, "library registry is not configured"));
+    }
+    auto lease = registry_->acquire(library_id, CapabilityId::PlaylistWrite,
+                                    current_ms(), ctx);
+    if (!lease.ok()) {
+      return ResultT::failure(lease.error());
+    }
+    auto writer = lease.value().library()->capability<PlaylistWriter>();
+    if (!writer.has_value()) {
+      Error error = Error::make(ErrorCode::Unsupported, "no playlist writer");
+      error.library_id = library_id;
+      lease.value().finish(error);
+      return ResultT::failure(std::move(error));
+    }
+    ResultT result = fn(writer->get());
+    if (result.ok()) {
+      lease.value().finish(std::nullopt);
+    } else {
+      lease.value().finish(result.error());
+    }
+    return result;
+  }
+
+  Result<Playlist> load_global(const std::string &id);
+
   std::shared_ptr<LibraryRegistry> registry_;
+  std::shared_ptr<playlist::IPlaylistStore> store_;
+  std::shared_ptr<MediaRouter> media_router_;
 };
 
 namespace {
@@ -218,129 +312,176 @@ Status unsupported_playlist_status() {
       Error::make(ErrorCode::Unsupported, "playlist writing is not implemented"));
 }
 
+Result<Sourced<Playlist>> wrap(const Playlist &value, const PlaylistRef &ref) {
+  return Result<Sourced<Playlist>>::success(sourced_playlist(value, ref));
+}
+
+// 库侧 PlaylistWriter 返回的完整快照直接补上 origin（引用由能力实现填）。
+Result<Sourced<Playlist>> wrap_written(Result<Playlist> result) {
+  if (!result.ok()) {
+    return Result<Sourced<Playlist>>::failure(result.error());
+  }
+  Playlist value = std::move(result.value());
+  const PlaylistRef ref = value.ref;
+  return wrap(value, ref);
+}
+
 } // namespace
+
+Result<Playlist> PlaylistDirectoryImpl::load_global(const std::string &id) {
+  if (store_ == nullptr) {
+    return Result<Playlist>::failure(Error::make(
+        ErrorCode::ProviderUnavailable, "global playlist storage is not set"));
+  }
+  auto stored = store_->get(id);
+  if (!stored.ok()) {
+    return Result<Playlist>::failure(stored.error());
+  }
+  Playlist out;
+  out.ref = global_ref(stored.value().id);
+  out.name = stored.value().name;
+  out.description = stored.value().description;
+  out.tracks.reserve(stored.value().songs.size());
+  for (const playlist::StoredSong &song : stored.value().songs) {
+    Track track = stored_track(song);
+    // 封面不落盘：按曲目引用尽力解析，失败就留空，不让整个歌单失败。
+    if (media_router_ != nullptr && !track.ref.entity_id.empty() &&
+        !track.ref.library_id.empty()) {
+      auto artwork = media_router_->resolve_artwork(track.ref, {});
+      if (artwork.ok()) {
+        track.artwork = artwork.value().value;
+      }
+    }
+    out.tracks.push_back(std::move(track));
+  }
+  return Result<Playlist>::success(std::move(out));
+}
 
 Result<RoutedPage<PlaylistSummary>>
 PlaylistDirectoryImpl::list_playlists(const PageRequest &page,
-                                 const CallContext &ctx) {
+                                      const CallContext &ctx) {
   RoutedPage<PlaylistSummary> output;
-
-  // 没有注册表或没有库声明 playlist_read 都不是错误：就是一个空目录。
-  if (registry_ == nullptr) {
-    return Result<RoutedPage<PlaylistSummary>>::success(std::move(output));
-  }
-  const std::vector<LibraryRegistration> candidates =
-      registry_->candidates(CapabilityId::PlaylistRead, true);
-  if (candidates.empty()) {
-    return Result<RoutedPage<PlaylistSummary>>::success(std::move(output));
-  }
-
   const int limit = page.limit > 0 ? page.limit : 50;
 
-  // 进度表按候选顺序初始化：游标里有的沿用，没有的从 0 开始。
-  const std::vector<LibraryCursor> resumed = decode_cursor(page.cursor);
-  std::vector<LibraryCursor> state;
-  state.reserve(candidates.size());
+  std::vector<LibraryRegistration> candidates;
+  if (registry_ != nullptr) {
+    candidates = registry_->candidates(CapabilityId::PlaylistRead, true);
+  }
+
+  const std::vector<CursorEntry> saved = decode_cursor(page.cursor);
+  std::vector<CursorEntry> state;
+  resume(state, saved, kGlobalKey);
   for (const LibraryRegistration &registration : candidates) {
-    LibraryCursor entry;
-    entry.library_id = registration.library_id;
-    for (const LibraryCursor &previous : resumed) {
-      if (previous.library_id == entry.library_id) {
-        entry.offset = previous.offset;
-        entry.done = previous.done;
-        break;
-      }
-    }
-    state.push_back(std::move(entry));
+    resume(state, saved, registration.library_id);
   }
 
   std::vector<Error> failures;
+  std::vector<SourceStatus> statuses;
   bool any_success = false;
   int remaining = limit;
 
-  for (std::size_t i = 0; i < state.size() && remaining > 0; ++i) {
-    LibraryCursor &entry = state[i];
-    if (entry.done) {
-      continue;
-    }
-    if (ctx.stopped()) {
-      return Result<RoutedPage<PlaylistSummary>>::failure(ctx.stop_error());
-    }
-
-    SourceStatus status;
-    status.library_id = entry.library_id;
-    const std::int64_t started = current_ms();
-
-    // 本轮内该库一旦失败或被跳过就不再重试：否则「没有任何结果」时
-    // has_more 永远为真，客户端会在同一页上无限翻下去。
-    // 下一次从头（游标为空）的请求会重新尝试它。
-    auto lease = registry_->acquire(entry.library_id,
-                                    CapabilityId::PlaylistRead, current_ms(), ctx);
-    if (!lease.ok()) {
-      entry.done = true;
-      status.state = source_state_from(lease.error().code);
-      status.error = lease.error();
-      status.elapsed_ms = current_ms() - started;
-      output.sources.push_back(std::move(status));
-      failures.push_back(lease.error());
-      continue;
-    }
-
-    auto library = lease.value().library();
-    auto reader = library->capability<PlaylistReader>();
-    if (!reader.has_value()) {
-      Error error = Error::make(ErrorCode::Unsupported, "no playlist reader");
-      error.library_id = entry.library_id;
-      lease.value().finish(error);
-      entry.done = true;
-      status.state = source_state_from(error.code);
-      status.error = error;
-      status.elapsed_ms = current_ms() - started;
-      output.sources.push_back(std::move(status));
-      failures.push_back(std::move(error));
-      continue;
-    }
-
-    // 只向该库要「本页还缺的条数」，起点交给它自己的游标语义。
-    const PageRequest slice{std::to_string(entry.offset), remaining};
-    Result<Page<Playlist>> result = reader->get().list_playlists(slice, ctx);
-    status.elapsed_ms = current_ms() - started;
-
-    if (ctx.stopped()) {
-      lease.value().finish(ctx.stop_error());
-      return Result<RoutedPage<PlaylistSummary>>::failure(ctx.stop_error());
-    }
-    if (!result.ok()) {
-      lease.value().finish(result.error());
-      entry.done = true;
-      status.state = source_state_from(result.error().code);
-      status.error = result.error();
-      output.sources.push_back(std::move(status));
-      failures.push_back(result.error());
-      continue;
-    }
-
-    lease.value().finish(std::nullopt);
-    status.state = SourceState::Ok;
-    status.item_count = static_cast<int>(result.value().items.size());
-    output.sources.push_back(std::move(status));
-    any_success = true;
-
-    const std::size_t taken = result.value().items.size();
-    for (Playlist &playlist : result.value().items) {
-      const PlaylistRef ref = playlist.ref;
-      output.items.push_back(sourced_summary(summarize(playlist), ref));
-    }
-    entry.offset += static_cast<std::int64_t>(taken);
-    remaining -= static_cast<int>(taken);
-
-    // 该库自己说没了，或者这次一条都没给（再问也是同样的空页，判完）。
-    if (taken == 0 || !result.value().has_more) {
-      entry.done = true;
+  // 全局歌单在前：一次取全量，按游标切片。
+  if (remaining > 0 && store_ != nullptr) {
+    CursorEntry *entry = find_entry(state, kGlobalKey);
+    if (entry != nullptr && !entry->done) {
+      auto stored = store_->list();
+      if (stored.ok()) {
+        const std::vector<playlist::StoredPlaylist> &items = stored.value();
+        const std::size_t offset = static_cast<std::size_t>(entry->offset);
+        std::size_t taken = 0;
+        for (std::size_t i = offset; i < items.size() &&
+                                    taken < static_cast<std::size_t>(remaining);
+             ++i, ++taken) {
+          PlaylistSummary summary = stored_summary(items[i]);
+          PlaylistRef ref = summary.ref;
+          output.items.push_back(sourced_summary(std::move(summary), ref));
+        }
+        entry->offset += static_cast<std::int64_t>(taken);
+        remaining -= static_cast<int>(taken);
+        if (taken == 0 || static_cast<std::size_t>(entry->offset) >= items.size()) {
+          entry->done = true;
+        }
+        any_success = true;
+        SourceStatus status;
+        status.library_id = "";
+        status.item_count = static_cast<int>(taken);
+        statuses.push_back(std::move(status));
+      } else {
+        failures.push_back(stored.error());
+        entry->done = true;
+      }
     }
   }
 
-  // 全部来源都失败且没有任何结果：按优先级给一个整体错误（5.3.10）。
+  for (const LibraryRegistration &registration : candidates) {
+    CursorEntry *entry = find_entry(state, registration.library_id);
+    if (entry == nullptr || entry->done) {
+      continue;
+    }
+    if (remaining <= 0) {
+      break;
+    }
+    if (ctx.stopped()) {
+      return Result<RoutedPage<PlaylistSummary>>::failure(ctx.stop_error());
+    }
+
+    const std::int64_t started = current_ms();
+    auto lease =
+        registry_->acquire(registration.library_id, CapabilityId::PlaylistRead,
+                           started, ctx);
+    SourceStatus status;
+    status.library_id = registration.library_id;
+    if (!lease.ok()) {
+      entry->done = true;
+      status.state = source_state_from(lease.error().code);
+      status.error = lease.error();
+      failures.push_back(lease.error());
+      output.sources.push_back(std::move(status));
+      continue;
+    }
+    auto reader = lease.value().library()->capability<PlaylistReader>();
+    if (!reader.has_value()) {
+      Error error = Error::make(ErrorCode::Unsupported, "no playlist reader");
+      error.library_id = registration.library_id;
+      lease.value().finish(error);
+      entry->done = true;
+      status.state = SourceState::Unsupported;
+      status.error = std::move(error);
+      failures.push_back(*status.error);
+      output.sources.push_back(std::move(status));
+      continue;
+    }
+
+    PageRequest slice;
+    slice.cursor = std::to_string(entry->offset);
+    slice.limit = remaining;
+    auto result = reader->get().list_playlists(slice, ctx);
+    status.elapsed_ms = current_ms() - started;
+    if (!result.ok()) {
+      lease.value().finish(result.error());
+      entry->done = true;
+      status.state = source_state_from(result.error().code);
+      status.error = result.error();
+      failures.push_back(result.error());
+      output.sources.push_back(std::move(status));
+      continue;
+    }
+    lease.value().finish(std::nullopt);
+    any_success = true;
+    const std::size_t taken = result.value().items.size();
+    for (Playlist &item : result.value().items) {
+      PlaylistRef ref = item.ref;
+      output.items.push_back(sourced_summary(summarize(item), ref));
+    }
+    entry->offset += static_cast<std::int64_t>(taken);
+    remaining -= static_cast<int>(taken);
+    if (taken == 0 || !result.value().has_more) {
+      entry->done = true;
+    }
+    status.item_count = static_cast<int>(taken);
+    output.sources.push_back(std::move(status));
+  }
+
   if (!any_success && output.items.empty() && !failures.empty()) {
     std::size_t chosen = 0;
     for (std::size_t i = 1; i < failures.size(); ++i) {
@@ -353,7 +494,7 @@ PlaylistDirectoryImpl::list_playlists(const PageRequest &page,
   }
 
   bool more = false;
-  for (const LibraryCursor &entry : state) {
+  for (const CursorEntry &entry : state) {
     if (!entry.done) {
       more = true;
       break;
@@ -368,11 +509,19 @@ PlaylistDirectoryImpl::list_playlists(const PageRequest &page,
 
 Result<Sourced<Playlist>>
 PlaylistDirectoryImpl::get_playlist(const PlaylistRef &ref,
-                               const CallContext &ctx) {
+                                    const CallContext &ctx) {
   if (ref.entity_type != EntityType::Playlist) {
     return Result<Sourced<Playlist>>::failure(
         Error::make(ErrorCode::InvalidRequest, "invalid playlist reference"));
   }
+  if (ref.library_id.empty()) {
+    auto loaded = load_global(ref.entity_id);
+    if (!loaded.ok()) {
+      return Result<Sourced<Playlist>>::failure(loaded.error());
+    }
+    return wrap(loaded.value(), loaded.value().ref);
+  }
+
   if (registry_ == nullptr) {
     return Result<Sourced<Playlist>>::failure(Error::make(
         ErrorCode::ProviderUnavailable, "library registry is not configured"));
@@ -383,19 +532,15 @@ PlaylistDirectoryImpl::get_playlist(const PlaylistRef &ref,
   if (!lease.ok()) {
     return Result<Sourced<Playlist>>::failure(lease.error());
   }
-
-  auto library = lease.value().library();
-  auto reader = library->capability<PlaylistReader>();
+  auto reader = lease.value().library()->capability<PlaylistReader>();
   if (!reader.has_value()) {
     Error error = Error::make(ErrorCode::Unsupported, "no playlist reader");
     error.library_id = ref.library_id;
     lease.value().finish(error);
     return Result<Sourced<Playlist>>::failure(std::move(error));
   }
-
-  Result<Playlist> result = reader->get().get_playlist(ref, ctx);
+  auto result = reader->get().get_playlist(ref, ctx);
   if (ctx.stopped()) {
-    lease.value().finish(ctx.stop_error());
     return Result<Sourced<Playlist>>::failure(ctx.stop_error());
   }
   if (!result.ok()) {
@@ -403,10 +548,8 @@ PlaylistDirectoryImpl::get_playlist(const PlaylistRef &ref,
     return Result<Sourced<Playlist>>::failure(result.error());
   }
   lease.value().finish(std::nullopt);
-
   const PlaylistRef source = result.value().ref;
-  return Result<Sourced<Playlist>>::success(
-      sourced_playlist(std::move(result.value()), source));
+  return wrap(result.value(), source);
 }
 
 Result<Sourced<Playlist>>
@@ -414,28 +557,69 @@ PlaylistDirectoryImpl::create_playlist(const std::string &library_id,
                                        const std::string &name,
                                        const std::string &description,
                                        const CallContext &ctx) {
-  (void)library_id;
-  (void)name;
-  (void)description;
-  (void)ctx;
-  return unsupported_playlist();
+  if (library_id.empty()) {
+    if (store_ == nullptr) {
+      return unsupported_playlist();
+    }
+    auto created = store_->create(name, description);
+    if (!created.ok()) {
+      return Result<Sourced<Playlist>>::failure(created.error());
+    }
+    // 新建歌单为空，不需要回查曲目。
+    Playlist out;
+    out.ref = global_ref(created.value().id);
+    out.name = created.value().name;
+    out.description = created.value().description;
+    return wrap(out, out.ref);
+  }
+
+  auto written = with_writer(library_id, ctx, [&](PlaylistWriter &writer) {
+    return writer.create_playlist(name, description, ctx);
+  });
+  return wrap_written(std::move(written));
 }
 
 Result<Sourced<Playlist>>
 PlaylistDirectoryImpl::rename_playlist(const PlaylistRef &ref,
                                        const std::string &name,
                                        const CallContext &ctx) {
-  (void)ref;
-  (void)name;
-  (void)ctx;
-  return unsupported_playlist();
+  if (ref.entity_type != EntityType::Playlist) {
+    return Result<Sourced<Playlist>>::failure(
+        Error::make(ErrorCode::InvalidRequest, "invalid playlist reference"));
+  }
+  if (ref.library_id.empty()) {
+    if (store_ == nullptr) {
+      return unsupported_playlist();
+    }
+    auto renamed = store_->rename(ref.entity_id, name);
+    if (!renamed.ok()) {
+      return Result<Sourced<Playlist>>::failure(renamed.error());
+    }
+    return wrap(Playlist{global_ref(renamed.value().id), renamed.value().name,
+                         renamed.value().description, {}},
+                global_ref(renamed.value().id));
+  }
+  auto written = with_writer(ref.library_id, ctx, [&](PlaylistWriter &writer) {
+    return writer.rename_playlist(ref, name, ctx);
+  });
+  return wrap_written(std::move(written));
 }
 
 Status PlaylistDirectoryImpl::delete_playlist(const PlaylistRef &ref,
                                               const CallContext &ctx) {
-  (void)ref;
-  (void)ctx;
-  return unsupported_playlist_status();
+  if (ref.entity_type != EntityType::Playlist) {
+    return Status::failure(
+        Error::make(ErrorCode::InvalidRequest, "invalid playlist reference"));
+  }
+  if (ref.library_id.empty()) {
+    if (store_ == nullptr) {
+      return unsupported_playlist_status();
+    }
+    return store_->remove(ref.entity_id);
+  }
+  return with_writer(ref.library_id, ctx, [&](PlaylistWriter &writer) {
+    return writer.delete_playlist(ref, ctx);
+  });
 }
 
 Result<Sourced<Playlist>>
@@ -443,52 +627,177 @@ PlaylistDirectoryImpl::add_tracks(const PlaylistRef &ref,
                                   const std::vector<TrackRef> &tracks,
                                   std::optional<std::size_t> position,
                                   const CallContext &ctx) {
-  (void)ref;
-  (void)tracks;
-  (void)position;
-  (void)ctx;
-  return unsupported_playlist();
+  if (ref.entity_type != EntityType::Playlist) {
+    return Result<Sourced<Playlist>>::failure(
+        Error::make(ErrorCode::InvalidRequest, "invalid playlist reference"));
+  }
+  if (ref.library_id.empty()) {
+    if (store_ == nullptr) {
+      return unsupported_playlist();
+    }
+    std::vector<playlist::StoredSong> songs;
+    songs.reserve(tracks.size());
+    for (const TrackRef &track_ref : tracks) {
+      if (registry_ == nullptr) {
+        return Result<Sourced<Playlist>>::failure(Error::make(
+            ErrorCode::ProviderUnavailable, "library registry is not set"));
+      }
+      auto lease = registry_->acquire(track_ref.library_id,
+                                      CapabilityId::CatalogRead, current_ms(),
+                                      ctx);
+      if (!lease.ok()) {
+        return Result<Sourced<Playlist>>::failure(lease.error());
+      }
+      auto catalog = lease.value().library()->capability<CatalogReader>();
+      if (!catalog.has_value()) {
+        Error error = Error::make(ErrorCode::Unsupported, "no catalog reader");
+        error.library_id = track_ref.library_id;
+        lease.value().finish(error);
+        return Result<Sourced<Playlist>>::failure(std::move(error));
+      }
+      auto got = catalog->get().get_track(track_ref, ctx);
+      if (!got.ok()) {
+        lease.value().finish(got.error());
+        return Result<Sourced<Playlist>>::failure(got.error());
+      }
+      lease.value().finish(std::nullopt);
+
+      const Track &track = got.value();
+      playlist::StoredSong song;
+      song.ref = track.ref;
+      song.title = track.title;
+      song.duration_ms = track.duration_ms;
+      for (const ArtistLink &artist : track.artists) {
+        if (!song.artist.empty()) {
+          song.artist += "; ";
+        }
+        song.artist += artist.name;
+      }
+      for (const AlbumArtistLink &artist : track.album_artists) {
+        if (!song.album_artist.empty()) {
+          song.album_artist += "; ";
+        }
+        song.album_artist += artist.name;
+      }
+      if (track.album.has_value()) {
+        song.album = track.album->title;
+      }
+      songs.push_back(std::move(song));
+    }
+    auto added = store_->add_songs(ref.entity_id, songs, position);
+    if (!added.ok()) {
+      return Result<Sourced<Playlist>>::failure(added.error());
+    }
+    auto loaded = load_global(added.value().id);
+    if (!loaded.ok()) {
+      return Result<Sourced<Playlist>>::failure(loaded.error());
+    }
+    return wrap(loaded.value(), loaded.value().ref);
+  }
+  auto written = with_writer(ref.library_id, ctx, [&](PlaylistWriter &writer) {
+    return writer.add_tracks(ref, tracks, position, ctx);
+  });
+  return wrap_written(std::move(written));
 }
 
 Result<Sourced<Playlist>>
 PlaylistDirectoryImpl::remove_tracks(const PlaylistRef &ref,
                                      const std::vector<std::size_t> &indices,
                                      const CallContext &ctx) {
-  (void)ref;
-  (void)indices;
-  (void)ctx;
-  return unsupported_playlist();
+  if (ref.entity_type != EntityType::Playlist) {
+    return Result<Sourced<Playlist>>::failure(
+        Error::make(ErrorCode::InvalidRequest, "invalid playlist reference"));
+  }
+  if (ref.library_id.empty()) {
+    if (store_ == nullptr) {
+      return unsupported_playlist();
+    }
+    auto removed = store_->remove_songs(ref.entity_id, indices);
+    if (!removed.ok()) {
+      return Result<Sourced<Playlist>>::failure(removed.error());
+    }
+    auto loaded = load_global(removed.value().id);
+    if (!loaded.ok()) {
+      return Result<Sourced<Playlist>>::failure(loaded.error());
+    }
+    return wrap(loaded.value(), loaded.value().ref);
+  }
+  auto written = with_writer(ref.library_id, ctx, [&](PlaylistWriter &writer) {
+    return writer.remove_tracks(ref, indices, ctx);
+  });
+  return wrap_written(std::move(written));
 }
 
 Result<Sourced<Playlist>>
 PlaylistDirectoryImpl::move_track(const PlaylistRef &ref, std::size_t from,
-                                  std::size_t to,
-                                  const CallContext &ctx) {
-  (void)ref;
-  (void)from;
-  (void)to;
-  (void)ctx;
-  return unsupported_playlist();
+                                  std::size_t to, const CallContext &ctx) {
+  if (ref.entity_type != EntityType::Playlist) {
+    return Result<Sourced<Playlist>>::failure(
+        Error::make(ErrorCode::InvalidRequest, "invalid playlist reference"));
+  }
+  if (ref.library_id.empty()) {
+    if (store_ == nullptr) {
+      return unsupported_playlist();
+    }
+    auto moved = store_->move_song(ref.entity_id, from, to);
+    if (!moved.ok()) {
+      return Result<Sourced<Playlist>>::failure(moved.error());
+    }
+    auto loaded = load_global(moved.value().id);
+    if (!loaded.ok()) {
+      return Result<Sourced<Playlist>>::failure(loaded.error());
+    }
+    return wrap(loaded.value(), loaded.value().ref);
+  }
+  auto written = with_writer(ref.library_id, ctx, [&](PlaylistWriter &writer) {
+    return writer.move_track(ref, from, to, ctx);
+  });
+  return wrap_written(std::move(written));
 }
 
 Result<Sourced<Playlist>>
 PlaylistDirectoryImpl::clear_playlist(const PlaylistRef &ref,
                                       const CallContext &ctx) {
-  (void)ref;
-  (void)ctx;
-  return unsupported_playlist();
+  if (ref.entity_type != EntityType::Playlist) {
+    return Result<Sourced<Playlist>>::failure(
+        Error::make(ErrorCode::InvalidRequest, "invalid playlist reference"));
+  }
+  if (ref.library_id.empty()) {
+    if (store_ == nullptr) {
+      return unsupported_playlist();
+    }
+    auto cleared = store_->clear(ref.entity_id);
+    if (!cleared.ok()) {
+      return Result<Sourced<Playlist>>::failure(cleared.error());
+    }
+    return wrap(Playlist{global_ref(cleared.value().id), cleared.value().name,
+                         cleared.value().description, {}},
+                global_ref(cleared.value().id));
+  }
+  auto written = with_writer(ref.library_id, ctx, [&](PlaylistWriter &writer) {
+    return writer.clear_playlist(ref, ctx);
+  });
+  return wrap_written(std::move(written));
 }
 
 Status PlaylistDirectoryImpl::refresh_playlists(const std::string &library_id,
                                                 const CallContext &ctx) {
-  (void)library_id;
   (void)ctx;
+  if (library_id.empty()) {
+    if (store_ == nullptr) {
+      return unsupported_playlist_status();
+    }
+    return store_->load();
+  }
   return unsupported_playlist_status();
 }
 
 std::shared_ptr<IPlaylistDirectory>
-make_playlist_directory(std::shared_ptr<LibraryRegistry> registry) {
-  return std::make_shared<PlaylistDirectoryImpl>(std::move(registry));
+make_playlist_directory(std::shared_ptr<LibraryRegistry> registry,
+                        std::shared_ptr<playlist::IPlaylistStore> store,
+                        std::shared_ptr<MediaRouter> media_router) {
+  return std::make_shared<PlaylistDirectoryImpl>(
+      std::move(registry), std::move(store), std::move(media_router));
 }
 
 } // namespace media_library

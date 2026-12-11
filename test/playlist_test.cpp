@@ -162,7 +162,7 @@ int main(int argc, char **argv) {
     jf_read_id = j["id"].asString();
   }
   check(!jf_read_id.empty(), "创建 Jellyfin 读取用歌单");
-  const std::string pl_ref = "local-main:playlist:" + jf_read_id;
+  const std::string pl_ref = ":playlist:" + jf_read_id;
   if (!jf_read_id.empty()) {
     r = test_http::httpRequest(
         host, port, "POST", "/api/playlists/" + jf_read_id + "/songs",
@@ -233,7 +233,7 @@ int main(int argc, char **argv) {
   }
   check(!local_art_id.empty(), "创建本地封面测试歌单");
   if (!local_art_id.empty()) {
-    const std::string local_art_ref = "local-main:playlist:" + local_art_id;
+    const std::string local_art_ref = ":playlist:" + local_art_id;
     r = test_http::httpRequest(
         host, port, "GET", "/api/v1/playlists/" + local_art_ref + "/artwork");
     check(r.status == 404, "本地歌单 v1 artwork -> 404（实际 " +

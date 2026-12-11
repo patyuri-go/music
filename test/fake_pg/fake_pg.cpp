@@ -453,7 +453,7 @@ Result resolve(const std::string &sql, const Params &params) {
     return Result{{{"version", kInt4}}, {{kSchemaVersion}}, "SELECT 1"};
   }
 
-  // ---- playlist::matchSong / playlist::loadAll 的歌名查询 ----
+  // ---- JsonPlaylistStore 旧歌单迁移的路径查询 ----
   if (startsWith(norm, "SELECT ID, TITLE, ALBUM_ID, DURATION_MS FROM TRACK")) {
     const std::vector<Column> columns = {{"id", kInt8},
                                          {"title", kText},
@@ -881,6 +881,14 @@ Result resolve(const std::string &sql, const Params &params) {
     }
     return Result{columns, std::move(out),
                   "SELECT " + std::to_string(out.size())};
+  }
+  if (startsWith(norm, "SELECT PATH FROM TRACK WHERE ID")) {
+    const std::vector<Column> columns = {{"path", kText}};
+    const fx::TrackRow *row = fx::track(param_int(params, 0));
+    if (row == nullptr) {
+      return Result{columns, {}, "SELECT 0"};
+    }
+    return single(columns, {row->path}, "SELECT 1");
   }
   if (startsWith(norm, "SELECT PATH, MTIME, ALBUM_ID FROM TRACK WHERE ID")) {
     const std::vector<Column> columns = {

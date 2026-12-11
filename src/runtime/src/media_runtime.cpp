@@ -1,6 +1,7 @@
 #include "runtime/media_runtime.h"
 
 #include "core/json_util.h"
+#include "playlist/playlist.h"
 #include "providers/local/local_library.h"
 #include "providers/netease/netease_library.h"
 #include "routing/playlist_directory.h"
@@ -234,7 +235,10 @@ MediaRuntime::MediaRuntime(const MediaRuntimeOptions &options) {
     next->router = make_router(next->registry, next->links,
                                next->aspect_priority, next->aggregate_priority);
     next->media_router = make_media_router(next->router);
-    next->playlist_directory = make_playlist_directory(next->registry);
+    auto playlist_store = playlist::make_json_playlist_store();
+    playlist_store->load();
+    next->playlist_directory = make_playlist_directory(
+        next->registry, std::move(playlist_store), next->media_router);
     next->artwork = make_artwork_service(next->media_router, next->registry);
   } catch (...) {
     // 构造中途失败时不能让已经注册的库泄漏；注册表逆序 close 后释放缓存。

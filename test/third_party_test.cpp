@@ -310,7 +310,7 @@ void runSubsonic(const Config &cfg) {
   }
   check(!local_playlist_id.empty(), "创建本地封面测试歌单");
   const std::string local_playlist_ref =
-      "local-main:playlist:" + local_playlist_id;
+      ":playlist:" + local_playlist_id;
   if (!local_playlist_id.empty()) {
     const Response playlists =
         get(cfg, cfg.subsonic_port, "/rest/getPlaylists");

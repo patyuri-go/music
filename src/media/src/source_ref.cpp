@@ -121,7 +121,10 @@ std::optional<SourceRef> parse_ref(std::string_view text) {
   }
   ref.entity_type = *type;
   const auto decoded = decode(std::string(text.substr(second + 1)));
-  if (!decoded || decoded->empty() || ref.library_id.empty()) {
+  // 空 library_id 只属于全局歌单：它不隶属于任何媒体库，由歌单管理器维护。
+  // 其他实体类型仍然必须有库归属。
+  if (!decoded || decoded->empty() ||
+      (ref.library_id.empty() && ref.entity_type != EntityType::Playlist)) {
     return std::nullopt;
   }
   ref.entity_id = *decoded;

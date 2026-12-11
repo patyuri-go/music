@@ -12,6 +12,10 @@
 #include <string>
 #include <vector>
 
+namespace playlist {
+class IPlaylistStore;
+} // namespace playlist
+
 namespace media_library {
 
 // 歌单总管接口。
@@ -74,8 +78,12 @@ public:
 };
 
 // 创建默认实现。具体实现类型不在此暴露，调用方只依赖上面的接口。
-std::shared_ptr<IPlaylistDirectory>
-make_playlist_directory(std::shared_ptr<LibraryRegistry> registry);
+// store 提供全局歌单（ref.library_id 为空）的持久化；media_router 用于按曲目
+// 引用尽力解析全局歌单条目的封面，可为空。
+std::shared_ptr<IPlaylistDirectory> make_playlist_directory(
+    std::shared_ptr<LibraryRegistry> registry,
+    std::shared_ptr<playlist::IPlaylistStore> store,
+    std::shared_ptr<MediaRouter> media_router = nullptr);
 
 } // namespace media_library
 

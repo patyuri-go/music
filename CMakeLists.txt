@@ -182,7 +182,7 @@ musicd_component(playlist playlist
   ./src/playlist/src/playlist.cpp
 )
 target_link_libraries(playlist
-  PUBLIC musicd::core musicd::db
+  PUBLIC musicd::core
   PRIVATE musicd::media JsonCpp::JsonCpp
 )
 
@@ -230,6 +230,7 @@ musicd_component(routing routing
 )
 target_link_libraries(routing
   PUBLIC musicd::core musicd::io musicd::media musicd::db
+  PRIVATE musicd::playlist
 )
 
 musicd_component(providers_local providers/local
@@ -263,6 +264,7 @@ target_link_libraries(runtime
   PRIVATE
     musicd::providers_local
     musicd::providers_netease
+    musicd::playlist
     JsonCpp::JsonCpp
 )
 

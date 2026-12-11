@@ -82,6 +82,14 @@ TEST(SourceRefTest, DecodesLowercaseHex) {
   expectRef(parsed, "local-main", EntityType::Track, "a:b/c");
 }
 
+TEST(SourceRefTest, AllowsGlobalPlaylistRefWithoutLibrary) {
+  // 全局歌单不属于任何媒体库：空 library_id 只在 Playlist 类型上合法。
+  const SourceRef ref{"", EntityType::Playlist, "abc123"};
+  EXPECT_EQ(media_library::to_string(ref), ":playlist:abc123");
+  const auto parsed = media_library::parse_ref(":playlist:abc123");
+  expectRef(parsed, "", EntityType::Playlist, "abc123");
+}
+
 TEST(SourceRefTest, RejectsMalformedRefs) {
   const std::vector<std::string> cases = {
       "",
