@@ -29,6 +29,7 @@ add_executable(unit_tests
   ./netease_artwork_cache_test.cpp
   ./netease_live_test.cpp
   ./http_transport_injection_test.cpp
+  ./metadata_cache_test.cpp
   ./component_headers_test.cpp
 )
 

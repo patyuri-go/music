@@ -200,6 +200,7 @@ musicd_component(cache cache
   ./src/cache/src/artwork_cache.cpp
   ./src/cache/src/cache_descriptor.cpp
   ./src/cache/src/cache_library.cpp
+  ./src/cache/src/metadata_cache.cpp
   ./src/cache/src/sha256.cpp
 )
 target_link_libraries(cache
