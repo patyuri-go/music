@@ -183,7 +183,7 @@ musicd_component(playlist playlist
 )
 target_link_libraries(playlist
   PUBLIC musicd::core musicd::db
-  PRIVATE JsonCpp::JsonCpp
+  PRIVATE musicd::media JsonCpp::JsonCpp
 )
 
 musicd_component(providers_netease_api providers/netease/api

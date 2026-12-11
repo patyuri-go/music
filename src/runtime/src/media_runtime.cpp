@@ -25,7 +25,7 @@ struct RuntimeState {
   std::shared_ptr<AggregatePriority> aggregate_priority;
   std::shared_ptr<Router> router;
   std::shared_ptr<MediaRouter> media_router;
-  std::shared_ptr<PlaylistDirectory> playlist_directory;
+  std::shared_ptr<IPlaylistDirectory> playlist_directory;
   std::shared_ptr<ArtworkService> artwork;
 };
 
@@ -289,7 +289,7 @@ std::shared_ptr<MediaRouter> media_router_ptr() noexcept {
   return runtime_state() == nullptr ? nullptr : runtime_state()->media_router;
 }
 
-std::shared_ptr<PlaylistDirectory> playlist_directory_ptr() noexcept {
+std::shared_ptr<IPlaylistDirectory> playlist_directory_ptr() noexcept {
   std::lock_guard<std::mutex> lock(mutex());
   return runtime_state() == nullptr ? nullptr
                                     : runtime_state()->playlist_directory;
@@ -318,7 +318,7 @@ MediaRouter &media_router() {
   return *runtime_state()->media_router;
 }
 
-PlaylistDirectory &playlist_directory() {
+IPlaylistDirectory &playlist_directory() {
   std::lock_guard<std::mutex> lock(mutex());
   if (runtime_state() == nullptr ||
       runtime_state()->playlist_directory == nullptr) {

@@ -38,6 +38,7 @@ using media_library::ErrorCode;
 using media_library::PageRequest;
 using media_library::Playlist;
 using media_library::PlaylistRef;
+using media_library::PlaylistSummary;
 using media_library::SourceRef;
 using media_library::Track;
 using media_library::TrackRef;
@@ -656,13 +657,13 @@ http_server::ResponsePtr handle_search(const http_server::RequestPtr &req, bool 
 // ---------------------------------------------------------------------------
 
 http_server::ResponsePtr handle_playlists(const http_server::RequestPtr &req) {
-  const std::shared_ptr<media_library::PlaylistDirectory> directory =
+  const std::shared_ptr<media_library::IPlaylistDirectory> directory =
       media_library::playlist_directory_ptr();
   if (directory == nullptr) {
     return failure_response(Code::Ok, "media runtime is not initialized");
   }
   const Paging paging = subsonic::paging(req, g_session.default_page_size);
-  media_library::Result<media_library::RoutedPage<Playlist>> result =
+  media_library::Result<media_library::RoutedPage<PlaylistSummary>> result =
       directory->list_playlists(page_of(paging), context_of(req));
   if (!result.ok()) {
     return failure_response(code_of(result.error().code),
@@ -670,7 +671,7 @@ http_server::ResponsePtr handle_playlists(const http_server::RequestPtr &req) {
   }
   Json::Value items(Json::arrayValue);
   for (const auto &item : result.value().items) {
-    items.append(playlist_dto(item.value, false));
+    items.append(playlist_summary_dto(item.value));
   }
   Json::Value payload;
   payload["playlists"] = Json::Value(Json::objectValue);
@@ -679,7 +680,7 @@ http_server::ResponsePtr handle_playlists(const http_server::RequestPtr &req) {
 }
 
 http_server::ResponsePtr handle_playlist(const http_server::RequestPtr &req) {
-  const std::shared_ptr<media_library::PlaylistDirectory> directory =
+  const std::shared_ptr<media_library::IPlaylistDirectory> directory =
       media_library::playlist_directory_ptr();
   const std::optional<std::string> raw = id_param(req);
   if (!raw.has_value()) {

@@ -38,6 +38,10 @@ Json::Value playlistItem(const media_library::Playlist &p,
                                 const std::string &playlistId, int childCount,
                                 long long runtimeTicks);
 
+// 汇总页用的重载：只需要名称与描述，曲目数与时长直接来自摘要。
+Json::Value playlistItem(const media_library::PlaylistSummary &summary,
+                                const std::string &playlistId);
+
 // 歌单详情。带 ItemIds，客户端据此再拉 /Playlists/<id>/Items。
 Json::Value playlistDto(const media_library::Playlist &p,
                                const std::string &playlistId);

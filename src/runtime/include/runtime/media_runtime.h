@@ -85,14 +85,14 @@ std::shared_ptr<CacheLibrary> cache_library_ptr() noexcept;
 // 返回空表示运行期尚未初始化。HTTP 层用这个判断，避免异常穿过请求处理。
 std::shared_ptr<MediaRouter> media_router_ptr() noexcept;
 // 播放列表总管：与 MediaRouter 并列的另一条入口（歌单走它，不走路由器）。
-std::shared_ptr<PlaylistDirectory> playlist_directory_ptr() noexcept;
+std::shared_ptr<IPlaylistDirectory> playlist_directory_ptr() noexcept;
 std::shared_ptr<LibraryRegistry> library_registry_ptr() noexcept;
 std::shared_ptr<EntityLinkResolver> entity_links_ptr() noexcept;
 std::shared_ptr<ArtworkService> artwork_service_ptr() noexcept;
 
 // 未初始化属于程序错误。
 MediaRouter &media_router();
-PlaylistDirectory &playlist_directory();
+IPlaylistDirectory &playlist_directory();
 LibraryRegistry &library_registry();
 EntityLinkResolver &entity_links();
 ArtworkService &artwork_service();

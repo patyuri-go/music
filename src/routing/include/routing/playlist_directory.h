@@ -6,41 +6,75 @@
 #include "routing/media_router.h"
 #include "media/registry.h"
 
+#include <cstddef>
 #include <memory>
+#include <optional>
+#include <string>
+#include <vector>
 
 namespace media_library {
 
-// 播放列表总管。与 Router 平级，不是 Router 的成员。
+// 歌单总管接口。
 //
-// 职责只有两件：
-//   1. list_playlists：依次向「声明了 playlist_read 的库」要一段歌单列表，
-//      按库的自然顺序虚拟拼接成一页返回；
-//   2. get_playlist：按 PlaylistRef 自带的 library_id 交给该库展开内容。
+// 所有歌单请求都从这里进：读、写、刷新。它是唯一知道「全局歌单 + 各库歌单」
+// 如何拼在一起的层。实现的边界：
+//   - 全局歌单（ref.library_id 为空）由管理器自己的存储维护，可跨库收曲；
+//   - 库内歌单按 ref.library_id 找到库，读走 PlaylistReader、写走
+//     PlaylistWriter；管理器不做跨库事务、不合并两个库的歌单内容；
+//   - 每次写只作用于一个歌单，单次调用内原子；
+//   - 管理器本身无状态，状态在库和全局存储里。
 //
-// 边界（有意不做）：
-//   - 不写：没有 PlaylistWriter 能力，写操作仍不支持。
-//   - 不排序：不读 library_priority，不按名字/时间重排，只按库的自然顺序。
-//   - 不改引用：返回的 Playlist.ref 仍是各库自己的引用，不改写、不换源。
-//   - 不合并内容：歌单本身各归各库，总管不跨库合并曲目。
-//   - 不全量扫描：每库每次只要 limit 条，翻页靠游标推进。
-class PlaylistDirectory {
+// 列表合并顺序固定：全局歌单在前，其后按注册表顺序排列各库歌单。cursor 是
+// 管理器签发的不透明串，调用方不得解析或跨接口复用。
+class IPlaylistDirectory {
 public:
-  explicit PlaylistDirectory(std::shared_ptr<LibraryRegistry> registry);
+  virtual ~IPlaylistDirectory() = default;
 
-  // 跨库汇总一页。cursor 是本对象自己签发的不透明串，见 .cpp 的编码说明。
-  // 所有库都失败时返回最优错误；没有库声明该能力时返回空页（不是错误）。
-  Result<RoutedPage<Playlist>> list_playlists(const PageRequest &page,
-                                              const CallContext &ctx);
+  virtual Result<RoutedPage<PlaylistSummary>>
+  list_playlists(const PageRequest &page, const CallContext &ctx) = 0;
 
-  // 单源展开：ref 自带 library_id，不遍历、不回退、不换源。
-  Result<Sourced<Playlist>> get_playlist(const PlaylistRef &ref,
-                                         const CallContext &ctx);
+  virtual Result<Sourced<Playlist>>
+  get_playlist(const PlaylistRef &ref, const CallContext &ctx) = 0;
 
-private:
-  std::shared_ptr<LibraryRegistry> registry_;
+  // library_id 为空表示创建全局歌单；否则必须有对应库且该库声明 PlaylistWrite。
+  virtual Result<Sourced<Playlist>>
+  create_playlist(const std::string &library_id, const std::string &name,
+                  const std::string &description, const CallContext &ctx) = 0;
+
+  virtual Result<Sourced<Playlist>>
+  rename_playlist(const PlaylistRef &ref, const std::string &name,
+                  const CallContext &ctx) = 0;
+
+  virtual Status delete_playlist(const PlaylistRef &ref,
+                                 const CallContext &ctx) = 0;
+
+  // position 为空表示追加到末尾。
+  virtual Result<Sourced<Playlist>>
+  add_tracks(const PlaylistRef &ref, const std::vector<TrackRef> &tracks,
+             std::optional<std::size_t> position,
+             const CallContext &ctx) = 0;
+
+  // indices 按升序解释；任一越界则整次失败，不产生部分修改。
+  virtual Result<Sourced<Playlist>>
+  remove_tracks(const PlaylistRef &ref,
+                const std::vector<std::size_t> &indices,
+                const CallContext &ctx) = 0;
+
+  virtual Result<Sourced<Playlist>>
+  move_track(const PlaylistRef &ref, std::size_t from, std::size_t to,
+             const CallContext &ctx) = 0;
+
+  virtual Result<Sourced<Playlist>>
+  clear_playlist(const PlaylistRef &ref, const CallContext &ctx) = 0;
+
+  // 让指定库重读自己的歌单来源。空 library_id（全局）没有可刷新来源，返回
+  // Unsupported；刷新不归 PlaylistWriter，也不由本接口承诺跨库刷新。
+  virtual Status refresh_playlists(const std::string &library_id,
+                                   const CallContext &ctx) = 0;
 };
 
-std::shared_ptr<PlaylistDirectory>
+// 创建默认实现。具体实现类型不在此暴露，调用方只依赖上面的接口。
+std::shared_ptr<IPlaylistDirectory>
 make_playlist_directory(std::shared_ptr<LibraryRegistry> registry);
 
 } // namespace media_library

@@ -56,6 +56,33 @@ Sourced<Playlist> sourced_playlist(Playlist value,
   return output;
 }
 
+PlaylistSummary summarize(const Playlist &playlist) {
+  PlaylistSummary summary;
+  summary.ref = playlist.ref;
+  summary.name = playlist.name;
+  summary.description = playlist.description;
+  summary.song_count = static_cast<int>(playlist.tracks.size());
+  for (const Track &track : playlist.tracks) {
+    if (track.duration_ms.has_value()) {
+      summary.total_duration_ms += *track.duration_ms;
+    }
+  }
+  return summary;
+}
+
+// 列表项只暴露摘要，来源同样是歌单自带的库。
+Sourced<PlaylistSummary> sourced_summary(PlaylistSummary value,
+                                         const PlaylistRef &ref) {
+  Sourced<PlaylistSummary> output;
+  output.origin.library_id = ref.library_id;
+  output.origin.ref = ref;
+  output.origin.aspect = std::nullopt;
+  output.origin.substituted = false;
+  output.origin.chain = single_hop(ref.library_id, 0);
+  output.value = std::move(value);
+  return output;
+}
+
 // ---------------------------------------------------------------------------
 // 聚合游标。
 //
@@ -131,22 +158,81 @@ std::vector<LibraryCursor> decode_cursor(const std::optional<std::string> &text)
 
 } // namespace
 
-PlaylistDirectory::PlaylistDirectory(std::shared_ptr<LibraryRegistry> registry)
-    : registry_(std::move(registry)) {}
+// 默认实现只在本文件可见；外部只能通过 IPlaylistDirectory 使用它。
+class PlaylistDirectoryImpl final : public IPlaylistDirectory {
+public:
+  explicit PlaylistDirectoryImpl(std::shared_ptr<LibraryRegistry> registry)
+      : registry_(std::move(registry)) {}
 
-Result<RoutedPage<Playlist>>
-PlaylistDirectory::list_playlists(const PageRequest &page,
+  Result<RoutedPage<PlaylistSummary>>
+  list_playlists(const PageRequest &page, const CallContext &ctx) override;
+
+  Result<Sourced<Playlist>>
+  get_playlist(const PlaylistRef &ref, const CallContext &ctx) override;
+
+  Result<Sourced<Playlist>>
+  create_playlist(const std::string &library_id, const std::string &name,
+                  const std::string &description,
+                  const CallContext &ctx) override;
+
+  Result<Sourced<Playlist>>
+  rename_playlist(const PlaylistRef &ref, const std::string &name,
+                  const CallContext &ctx) override;
+
+  Status delete_playlist(const PlaylistRef &ref,
+                         const CallContext &ctx) override;
+
+  Result<Sourced<Playlist>>
+  add_tracks(const PlaylistRef &ref, const std::vector<TrackRef> &tracks,
+             std::optional<std::size_t> position,
+             const CallContext &ctx) override;
+
+  Result<Sourced<Playlist>>
+  remove_tracks(const PlaylistRef &ref,
+                const std::vector<std::size_t> &indices,
+                const CallContext &ctx) override;
+
+  Result<Sourced<Playlist>>
+  move_track(const PlaylistRef &ref, std::size_t from, std::size_t to,
+             const CallContext &ctx) override;
+
+  Result<Sourced<Playlist>>
+  clear_playlist(const PlaylistRef &ref, const CallContext &ctx) override;
+
+  Status refresh_playlists(const std::string &library_id,
+                           const CallContext &ctx) override;
+
+private:
+  std::shared_ptr<LibraryRegistry> registry_;
+};
+
+namespace {
+
+Result<Sourced<Playlist>> unsupported_playlist() {
+  return Result<Sourced<Playlist>>::failure(
+      Error::make(ErrorCode::Unsupported, "playlist writing is not implemented"));
+}
+
+Status unsupported_playlist_status() {
+  return Status::failure(
+      Error::make(ErrorCode::Unsupported, "playlist writing is not implemented"));
+}
+
+} // namespace
+
+Result<RoutedPage<PlaylistSummary>>
+PlaylistDirectoryImpl::list_playlists(const PageRequest &page,
                                  const CallContext &ctx) {
-  RoutedPage<Playlist> output;
+  RoutedPage<PlaylistSummary> output;
 
   // 没有注册表或没有库声明 playlist_read 都不是错误：就是一个空目录。
   if (registry_ == nullptr) {
-    return Result<RoutedPage<Playlist>>::success(std::move(output));
+    return Result<RoutedPage<PlaylistSummary>>::success(std::move(output));
   }
   const std::vector<LibraryRegistration> candidates =
       registry_->candidates(CapabilityId::PlaylistRead, true);
   if (candidates.empty()) {
-    return Result<RoutedPage<Playlist>>::success(std::move(output));
+    return Result<RoutedPage<PlaylistSummary>>::success(std::move(output));
   }
 
   const int limit = page.limit > 0 ? page.limit : 50;
@@ -178,7 +264,7 @@ PlaylistDirectory::list_playlists(const PageRequest &page,
       continue;
     }
     if (ctx.stopped()) {
-      return Result<RoutedPage<Playlist>>::failure(ctx.stop_error());
+      return Result<RoutedPage<PlaylistSummary>>::failure(ctx.stop_error());
     }
 
     SourceStatus status;
@@ -222,7 +308,7 @@ PlaylistDirectory::list_playlists(const PageRequest &page,
 
     if (ctx.stopped()) {
       lease.value().finish(ctx.stop_error());
-      return Result<RoutedPage<Playlist>>::failure(ctx.stop_error());
+      return Result<RoutedPage<PlaylistSummary>>::failure(ctx.stop_error());
     }
     if (!result.ok()) {
       lease.value().finish(result.error());
@@ -243,7 +329,7 @@ PlaylistDirectory::list_playlists(const PageRequest &page,
     const std::size_t taken = result.value().items.size();
     for (Playlist &playlist : result.value().items) {
       const PlaylistRef ref = playlist.ref;
-      output.items.push_back(sourced_playlist(std::move(playlist), ref));
+      output.items.push_back(sourced_summary(summarize(playlist), ref));
     }
     entry.offset += static_cast<std::int64_t>(taken);
     remaining -= static_cast<int>(taken);
@@ -263,7 +349,7 @@ PlaylistDirectory::list_playlists(const PageRequest &page,
         chosen = i;
       }
     }
-    return Result<RoutedPage<Playlist>>::failure(failures[chosen]);
+    return Result<RoutedPage<PlaylistSummary>>::failure(failures[chosen]);
   }
 
   bool more = false;
@@ -277,11 +363,11 @@ PlaylistDirectory::list_playlists(const PageRequest &page,
   if (more) {
     output.next_cursor = encode_cursor(state);
   }
-  return Result<RoutedPage<Playlist>>::success(std::move(output));
+  return Result<RoutedPage<PlaylistSummary>>::success(std::move(output));
 }
 
 Result<Sourced<Playlist>>
-PlaylistDirectory::get_playlist(const PlaylistRef &ref,
+PlaylistDirectoryImpl::get_playlist(const PlaylistRef &ref,
                                const CallContext &ctx) {
   if (ref.entity_type != EntityType::Playlist) {
     return Result<Sourced<Playlist>>::failure(
@@ -323,9 +409,86 @@ PlaylistDirectory::get_playlist(const PlaylistRef &ref,
       sourced_playlist(std::move(result.value()), source));
 }
 
-std::shared_ptr<PlaylistDirectory>
+Result<Sourced<Playlist>>
+PlaylistDirectoryImpl::create_playlist(const std::string &library_id,
+                                       const std::string &name,
+                                       const std::string &description,
+                                       const CallContext &ctx) {
+  (void)library_id;
+  (void)name;
+  (void)description;
+  (void)ctx;
+  return unsupported_playlist();
+}
+
+Result<Sourced<Playlist>>
+PlaylistDirectoryImpl::rename_playlist(const PlaylistRef &ref,
+                                       const std::string &name,
+                                       const CallContext &ctx) {
+  (void)ref;
+  (void)name;
+  (void)ctx;
+  return unsupported_playlist();
+}
+
+Status PlaylistDirectoryImpl::delete_playlist(const PlaylistRef &ref,
+                                              const CallContext &ctx) {
+  (void)ref;
+  (void)ctx;
+  return unsupported_playlist_status();
+}
+
+Result<Sourced<Playlist>>
+PlaylistDirectoryImpl::add_tracks(const PlaylistRef &ref,
+                                  const std::vector<TrackRef> &tracks,
+                                  std::optional<std::size_t> position,
+                                  const CallContext &ctx) {
+  (void)ref;
+  (void)tracks;
+  (void)position;
+  (void)ctx;
+  return unsupported_playlist();
+}
+
+Result<Sourced<Playlist>>
+PlaylistDirectoryImpl::remove_tracks(const PlaylistRef &ref,
+                                     const std::vector<std::size_t> &indices,
+                                     const CallContext &ctx) {
+  (void)ref;
+  (void)indices;
+  (void)ctx;
+  return unsupported_playlist();
+}
+
+Result<Sourced<Playlist>>
+PlaylistDirectoryImpl::move_track(const PlaylistRef &ref, std::size_t from,
+                                  std::size_t to,
+                                  const CallContext &ctx) {
+  (void)ref;
+  (void)from;
+  (void)to;
+  (void)ctx;
+  return unsupported_playlist();
+}
+
+Result<Sourced<Playlist>>
+PlaylistDirectoryImpl::clear_playlist(const PlaylistRef &ref,
+                                      const CallContext &ctx) {
+  (void)ref;
+  (void)ctx;
+  return unsupported_playlist();
+}
+
+Status PlaylistDirectoryImpl::refresh_playlists(const std::string &library_id,
+                                                const CallContext &ctx) {
+  (void)library_id;
+  (void)ctx;
+  return unsupported_playlist_status();
+}
+
+std::shared_ptr<IPlaylistDirectory>
 make_playlist_directory(std::shared_ptr<LibraryRegistry> registry) {
-  return std::make_shared<PlaylistDirectory>(std::move(registry));
+  return std::make_shared<PlaylistDirectoryImpl>(std::move(registry));
 }
 
 } // namespace media_library

@@ -117,6 +117,18 @@ struct Playlist {
   std::vector<Track> tracks;
 };
 
+// 歌单列表项。列表页只带统计，不带曲目，避免为了展示条数展开整张歌单。
+//
+// ref.library_id 为空表示全局歌单：它不属于任何媒体库，曲目可跨库。
+// 封面不在这里：列表页按需另行解析，避免列表请求放大成 N 次封面查询。
+struct PlaylistSummary {
+  PlaylistRef ref;
+  std::string name;
+  std::string description;
+  int song_count = 0;
+  std::int64_t total_duration_ms = 0;
+};
+
 // 歌词的时间模式与内容特征。
 //
 // `Lyrics::modes` 固定包含且只包含一个时间模式（WordSynced / LineSynced /

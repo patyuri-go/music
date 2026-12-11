@@ -329,6 +329,27 @@ Json::Value playlistItem(const media_library::Playlist &p,
   return r;
 }
 
+Json::Value playlistItem(const media_library::PlaylistSummary &summary,
+                                const std::string &playlistId) {
+  Json::Value r;
+  r["Name"] = summary.name;
+  r["ServerId"] = serverId();
+  r["Id"] = playlistId;
+  r["Type"] = "Playlist";
+  r["MediaType"] = "Audio";
+  r["IsFolder"] = true;
+  r["ChildCount"] = summary.song_count;
+  if (!summary.description.empty()) {
+    r["Overview"] = summary.description;
+  }
+  if (summary.total_duration_ms > 0) {
+    const long long ticks = summary.total_duration_ms * 10000LL;
+    r["RunTimeTicks"] = static_cast<Json::Int64>(ticks);
+    r["CumulativeRunTimeTicks"] = static_cast<Json::Int64>(ticks);
+  }
+  return r;
+}
+
 Json::Value playlistDto(const media_library::Playlist &p,
                                const std::string &playlistId) {
   Json::Value ids(Json::arrayValue);

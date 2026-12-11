@@ -39,6 +39,9 @@ Json::Value album_info_dto(const media_library::AlbumInfo &info);
 Json::Value playlist_dto(const media_library::Playlist &playlist,
                                 bool include_entries);
 
+// <playlist> 列表项：只带摘要，不展开曲目。
+Json::Value playlist_summary_dto(const media_library::PlaylistSummary &summary);
+
 // <musicFolder>：库。
 Json::Value music_folder_dto(const std::string &library_id,
                                     const std::string &name);

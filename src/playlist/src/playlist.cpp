@@ -1,4 +1,5 @@
 #include "playlist/playlist.h"
+#include "playlist_store.h"
 
 #include <algorithm>
 #include <cstdint>

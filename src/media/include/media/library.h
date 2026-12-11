@@ -7,6 +7,7 @@
 #include "media/source_ref.h"
 #include "media/stream_resolve.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -214,6 +215,44 @@ public:
                                                 const CallContext &ctx) = 0;
   virtual Result<Playlist> get_playlist(const PlaylistRef &ref,
                                         const CallContext &ctx) = 0;
+};
+
+// 可选能力：媒体库方写歌单。
+//
+// 与 PlaylistReader 对称：管理器持有 ref 的 library_id，找到该库后把写请求
+// 原样转发。所有方法只作用于一个歌单，不提供跨库事务或跨库合并。
+// 返回的 Playlist 是写入后的完整快照，origin 由管理器补，不由能力实现填。
+class PlaylistWriter {
+public:
+  virtual ~PlaylistWriter() = default;
+
+  virtual Result<Playlist> create_playlist(const std::string &name,
+                                           const std::string &description,
+                                           const CallContext &ctx) = 0;
+  virtual Result<Playlist> rename_playlist(const PlaylistRef &ref,
+                                           const std::string &name,
+                                           const CallContext &ctx) = 0;
+  virtual Status delete_playlist(const PlaylistRef &ref,
+                                 const CallContext &ctx) = 0;
+
+  // position 为空表示追加到末尾；超出当前长度按末尾处理。
+  virtual Result<Playlist>
+  add_tracks(const PlaylistRef &ref, const std::vector<TrackRef> &tracks,
+             std::optional<std::size_t> position,
+             const CallContext &ctx) = 0;
+
+  // indices 按升序解释；任一越界则整次调用失败，不产生部分修改。
+  virtual Result<Playlist>
+  remove_tracks(const PlaylistRef &ref,
+                const std::vector<std::size_t> &indices,
+                const CallContext &ctx) = 0;
+
+  // from/to 都是当前曲目下标；移动后其余曲目相对顺序不变。
+  virtual Result<Playlist> move_track(const PlaylistRef &ref,
+                                      std::size_t from, std::size_t to,
+                                      const CallContext &ctx) = 0;
+  virtual Result<Playlist> clear_playlist(const PlaylistRef &ref,
+                                          const CallContext &ctx) = 0;
 };
 
 // 可选能力：把封面描述变成字节流。

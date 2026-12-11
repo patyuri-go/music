@@ -257,6 +257,22 @@ Json::Value playlist_dto(const media_library::Playlist &playlist,
   return node;
 }
 
+Json::Value playlist_summary_dto(
+    const media_library::PlaylistSummary &summary) {
+  Json::Value node;
+  node["id"] = id_of(summary.ref);
+  node["coverArt"] = id_of(summary.ref);
+  node["name"] = summary.name;
+  if (!summary.description.empty()) {
+    node["comment"] = summary.description;
+  }
+  node["owner"] = "anonymous";
+  node["public"] = true;
+  node["songCount"] = summary.song_count;
+  node["duration"] = static_cast<int>(summary.total_duration_ms / 1000);
+  return node;
+}
+
 Json::Value music_folder_dto(const std::string &library_id,
                                     const std::string &name) {
   Json::Value node;

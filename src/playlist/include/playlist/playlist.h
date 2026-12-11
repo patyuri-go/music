@@ -8,6 +8,10 @@
 // 播放列表：每个歌单一个 JSON 文件（<playlist_dir>/<id>.json），不入数据库。
 // 每首歌保存虚拟路径（与 DB track.path 逐字节一致）、专辑、专辑艺术家。
 // 刷新时用虚拟路径匹配 DB；命中则从 DB 补全标题/艺术家/时长等信息。
+//
+// 注意：这是既有的自由函数实现，仍在服务原生 API。新的全局歌单虚接口在
+// src/playlist/src/playlist_store.h，由 PlaylistDirectory 内部使用；实现阶段
+// 会把这里的自由函数替换成 IPlaylistStore 的具体实现。
 namespace playlist {
 
 struct Song {

@@ -195,6 +195,16 @@ Json::Value playlist_json(const Playlist &playlist) {
   return out;
 }
 
+Json::Value playlist_summary_json(const PlaylistSummary &summary) {
+  Json::Value out;
+  out["ref"] = ref_json(summary.ref);
+  out["name"] = summary.name;
+  out["description"] = summary.description;
+  out["song_count"] = summary.song_count;
+  out["total_duration_ms"] = Json::Value(Json::Int64(summary.total_duration_ms));
+  return out;
+}
+
 Json::Value lyrics_json(const Lyrics &lyrics) {
   Json::Value out;
   out["track"] = ref_json(lyrics.track);
@@ -872,23 +882,23 @@ http_server::ResponsePtr playlists(const http_server::RequestPtr &req) {
     return http_util::jsonResponse(200, json_util::dump(body));
   }
 
-  const std::shared_ptr<media_library::PlaylistDirectory> directory =
+  const std::shared_ptr<media_library::IPlaylistDirectory> directory =
       media_library::playlist_directory_ptr();
   if (directory == nullptr) {
     return unavailable();
   }
-  Result<RoutedPage<Playlist>> result =
+  Result<RoutedPage<PlaylistSummary>> result =
       directory->list_playlists(page_of(req), context_of(req));
   if (!result.ok()) {
     return fail(result.error());
   }
-  Json::Value body = routed_page_json(result.value(), playlist_json);
+  Json::Value body = routed_page_json(result.value(), playlist_summary_json);
   body["mode"] = "aggregate";
   return http_util::jsonResponse(200, json_util::dump(body));
 }
 
 http_server::ResponsePtr playlist(const http_server::RequestPtr &req, const std::string &ref_text) {
-  const std::shared_ptr<media_library::PlaylistDirectory> directory =
+  const std::shared_ptr<media_library::IPlaylistDirectory> directory =
       media_library::playlist_directory_ptr();
   if (directory == nullptr) {
     return unavailable();

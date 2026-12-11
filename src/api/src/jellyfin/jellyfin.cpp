@@ -403,7 +403,7 @@ Json::Value searchHitItem(const media_library::SearchHit &hit) {
 // Jellyfin 客户端用 startIndex/limit 翻页，总管用不透明游标，因此每次向总管
 // 取「startIndex + limit」条再切片——门面不持有游标，也不做缓存。
 http_server::ResponsePtr playlistListPage(int startIndex, int limit) {
-  const std::shared_ptr<media_library::PlaylistDirectory> directory =
+  const std::shared_ptr<media_library::IPlaylistDirectory> directory =
       media_library::playlist_directory_ptr();
   if (directory == nullptr) {
     return emptyList();
@@ -426,19 +426,8 @@ http_server::ResponsePtr playlistListPage(int startIndex, int limit) {
     if (static_cast<int>(items.size()) >= page_size) {
       break;
     }
-    // 列表卡片要曲目数与时长：总管列表只给摘要，这里逐个歌单展开一次。
-    // 代价是每个歌单一次远端请求，按当前口径接受。
-    int childCount = 0;
-    long long runtimeTicks = 0;
-    const auto full = directory->get_playlist(sourced.value.ref, {});
-    if (full.ok()) {
-      childCount = static_cast<int>(full.value().value.tracks.size());
-      for (const auto &track : full.value().value.tracks) {
-        runtimeTicks += track.duration_ms.value_or(0) * 10000LL;
-      }
-    }
-    items.push_back(playlistItem(sourced.value, itemId(sourced.value.ref),
-                                 childCount, runtimeTicks));
+    // 列表卡片要曲目数与时长；总管列表已带摘要，无需逐项展开歌单。
+    items.push_back(playlistItem(sourced.value, itemId(sourced.value.ref)));
   }
   // 总管不提供 total，只能报「本次已知的条数」（契约缺口，见文档）。
   return json(200, queryResult(std::move(items),
@@ -1070,7 +1059,7 @@ http_server::ResponsePtr handlePlaylists(const http_server::RequestPtr &req) {
 // 歌单详情。歌单 id 就是 SourceRef 的规范字符串，直接解析后交给总管；
 // 不遍历库、不回退、不换源。
 http_server::ResponsePtr handlePlaylistById(const std::string &idstr) {
-  const std::shared_ptr<media_library::PlaylistDirectory> directory =
+  const std::shared_ptr<media_library::IPlaylistDirectory> directory =
       media_library::playlist_directory_ptr();
   const auto ref = parse_path_ref(idstr);
   if (directory == nullptr || !ref.has_value() ||
@@ -1087,7 +1076,7 @@ http_server::ResponsePtr handlePlaylistById(const std::string &idstr) {
 // 歌单内的曲目。曲目随歌单一起返回（Playlist.tracks 是完整领域模型），
 // 不再逐条回查。
 http_server::ResponsePtr handlePlaylistItems(const std::string &idstr) {
-  const std::shared_ptr<media_library::PlaylistDirectory> directory =
+  const std::shared_ptr<media_library::IPlaylistDirectory> directory =
       media_library::playlist_directory_ptr();
   const auto ref = parse_path_ref(idstr);
   if (directory == nullptr || !ref.has_value() ||
