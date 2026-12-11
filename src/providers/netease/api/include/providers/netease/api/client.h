@@ -7,10 +7,8 @@
 
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace api_enhanced {
@@ -21,7 +19,8 @@ struct NeteaseClientOptions {
   // 可选：透传 realIP。
   std::string real_ip;
   std::string default_level{"exhigh"};
-  // 元数据缓存 TTL；song/url 永远不缓存（直链会过期）。
+  // 仅保留字段以免破坏配置/构造调用；客户端内部 JSON 缓存已移除，
+  // 领域元数据缓存由 cache::IMetadataCache 负责。
   int metadata_ttl_ms{600000};
   int cache_capacity{512};
 };
@@ -217,8 +216,7 @@ public:
 
   // /playlist/detail?id=
   //
-  // cacheable=false 用于「每次都要最新封面」的取图路径：绕过客户端
-  // 元数据缓存，直接问平台。
+  // cacheable 参数保留仅为兼容旧调用点；客户端不再有 JSON 缓存。
   media_library::Result<NeteasePlaylist>
   playlist(std::int64_t id, const media_library::CallContext &ctx,
            bool cacheable = true);
@@ -231,13 +229,7 @@ public:
   const NeteaseClientOptions &options() const noexcept { return options_; }
 
 private:
-  struct CacheEntry {
-    std::string body;
-    std::int64_t expires_at_ms{0};
-  };
-
-  // 带 TTL 的 GET：path 命中缓存且未过期则不发请求。
-  // cacheable=false 用于 song/url 这类一次性直链。
+  // GET 并解析；cacheable 参数仅为旧调用点保留，当前实现始终直达 transport。
   media_library::Result<std::string>
   get_json(const std::string &path,
            std::vector<std::pair<std::string, std::string>> query,
@@ -245,9 +237,6 @@ private:
 
   std::shared_ptr<NeteaseTransport> transport_;
   NeteaseClientOptions options_;
-  // 同一 client 会被多线程调用（registry 按 max_concurrency 放行）。
-  mutable std::mutex mutex_;
-  std::unordered_map<std::string, CacheEntry> cache_;
 };
 
 } // namespace api_enhanced

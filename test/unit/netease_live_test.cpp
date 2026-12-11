@@ -160,7 +160,7 @@ std::optional<LiveConfig> load_config(const fs::path &path,
   return std::nullopt;
 }
 
-// 统计真正打到 transport 的请求数；NeteaseClient 的 TTL 命中不会增加。
+// 统计真正打到 transport 的请求数。
 class CountingTransport final : public api_enhanced::NeteaseTransport {
 public:
   explicit CountingTransport(

@@ -2,6 +2,8 @@
 
 #include "providers/netease/api/ids.h"
 #include "cache/artwork_cache.h"
+#include "cache/metadata_cache.h"
+#include "media/source_ref.h"
 #include "net/http_client.h"
 #include "net/http_stream.h"
 #include "io/byte_io.h"
@@ -49,6 +51,14 @@ std::int64_t open_timeout_for(const CallContext &ctx,
 // 探针阶段的放弃判据：库把流交给 HTTP 层之前，客户端断开或预算耗尽
 // 也要能立刻停掉上游。lambda 捕获令牌（而不是 ctx 引用），因为调用
 // 可能发生在发起请求的栈帧之外。
+// 验证任务持有的是任务池的取消令牌；CallContext 只需要在本次同步调用期间
+// 借用它，不拥有生命周期。
+CallContext background_context(RequestCancel &cancel) {
+  CallContext ctx;
+  ctx.cancel = std::shared_ptr<RequestCancel>(&cancel, [](RequestCancel *) {});
+  return ctx;
+}
+
 http_client::CancelHook abandon_hook(const CallContext &ctx) {
   std::shared_ptr<RequestCancel> cancel = ctx.cancel;
   if (cancel == nullptr) {
@@ -232,10 +242,13 @@ bool contains_name(const std::vector<AlbumArtistLink> &links,
 NeteaseLibrary::NeteaseLibrary(
     std::string library_id, std::string display_name,
     std::shared_ptr<api_enhanced::NeteaseClient> client, std::string uid,
-    std::shared_ptr<CacheLibrary> cache)
+    std::shared_ptr<CacheLibrary> cache,
+    std::shared_ptr<IMetadataCache> metadata_cache,
+    std::chrono::milliseconds metadata_ttl)
     : library_id_(std::move(library_id)),
       display_name_(std::move(display_name)), client_(std::move(client)),
-      uid_(std::move(uid)), cache_library_(std::move(cache)) {}
+      uid_(std::move(uid)), cache_library_(std::move(cache)),
+      metadata_cache_(std::move(metadata_cache)), metadata_ttl_(metadata_ttl) {}
 
 void NeteaseLibrary::set_cache_library(std::shared_ptr<CacheLibrary> cache) {
   cache_library_ = std::move(cache);
@@ -289,6 +302,7 @@ CapabilitySet NeteaseLibrary::capabilities() const {
 void NeteaseLibrary::close() noexcept {
   std::lock_guard<std::mutex> lock(mutex_);
   client_.reset();
+  metadata_cache_.reset();
   login_.reset();
 }
 
@@ -451,6 +465,42 @@ Artist NeteaseLibrary::artist_from_brief(
 Result<Track> NeteaseLibrary::get_track(const TrackRef &ref,
                                         const CallContext &ctx) {
   using R = Result<Track>;
+  std::shared_ptr<api_enhanced::NeteaseClient> client;
+  std::shared_ptr<IMetadataCache> cache;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    client = client_;
+    cache = metadata_cache_;
+  }
+  if (client == nullptr) {
+    return R::failure(Error::make(ErrorCode::ProviderUnavailable,
+                                  "netease client is closed"));
+  }
+  if (cache == nullptr || metadata_ttl_.count() <= 0) {
+    return fetch_track(client, ref, ctx);
+  }
+
+  auto self = shared_from_this();
+  auto fetch = [self, client, ref, ctx] {
+    return self->fetch_track(client, ref, ctx);
+  };
+  auto revalidate = [self, client, ref](RequestCancel &cancel) {
+    return self->fetch_track(client, ref, background_context(cancel));
+  };
+  auto cached = cache->get_track(
+      MetadataCacheKey{"track", to_string(ref)},
+      MetadataCacheConfig(metadata_ttl_), std::move(fetch),
+      std::move(revalidate));
+  if (!cached.ok()) {
+    return R::failure(cached.error());
+  }
+  return R::success(*cached.value());
+}
+
+Result<Track> NeteaseLibrary::fetch_track(
+    const std::shared_ptr<api_enhanced::NeteaseClient> &client,
+    const TrackRef &ref, const CallContext &ctx) const {
+  using R = Result<Track>;
   if (ref.entity_type != EntityType::Track || ref.library_id != library_id_) {
     return R::failure(
         Error::make(ErrorCode::InvalidRequest, "invalid track reference"));
@@ -458,16 +508,6 @@ Result<Track> NeteaseLibrary::get_track(const TrackRef &ref,
   const auto id = api_enhanced::parse_platform_id(ref.entity_id);
   if (!id.ok()) {
     return R::failure(id.error());
-  }
-
-  std::shared_ptr<api_enhanced::NeteaseClient> client;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    client = client_;
-  }
-  if (client == nullptr) {
-    return R::failure(Error::make(ErrorCode::ProviderUnavailable,
-                                  "netease client is closed"));
   }
 
   auto songs = client->song_detail({id.value()}, ctx);
@@ -491,6 +531,42 @@ Result<Track> NeteaseLibrary::get_track(const TrackRef &ref,
 Result<Album> NeteaseLibrary::get_album(const AlbumRef &ref,
                                         const CallContext &ctx) {
   using R = Result<Album>;
+  std::shared_ptr<api_enhanced::NeteaseClient> client;
+  std::shared_ptr<IMetadataCache> cache;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    client = client_;
+    cache = metadata_cache_;
+  }
+  if (client == nullptr) {
+    return R::failure(Error::make(ErrorCode::ProviderUnavailable,
+                                  "netease client is closed"));
+  }
+  if (cache == nullptr || metadata_ttl_.count() <= 0) {
+    return fetch_album(client, ref, ctx);
+  }
+
+  auto self = shared_from_this();
+  auto fetch = [self, client, ref, ctx] {
+    return self->fetch_album(client, ref, ctx);
+  };
+  auto revalidate = [self, client, ref](RequestCancel &cancel) {
+    return self->fetch_album(client, ref, background_context(cancel));
+  };
+  auto cached = cache->get_album(
+      MetadataCacheKey{"album", to_string(ref)},
+      MetadataCacheConfig(metadata_ttl_), std::move(fetch),
+      std::move(revalidate));
+  if (!cached.ok()) {
+    return R::failure(cached.error());
+  }
+  return R::success(*cached.value());
+}
+
+Result<Album> NeteaseLibrary::fetch_album(
+    const std::shared_ptr<api_enhanced::NeteaseClient> &client,
+    const AlbumRef &ref, const CallContext &ctx) const {
+  using R = Result<Album>;
   if (ref.entity_type != EntityType::Album || ref.library_id != library_id_) {
     return R::failure(
         Error::make(ErrorCode::InvalidRequest, "invalid album reference"));
@@ -498,16 +574,6 @@ Result<Album> NeteaseLibrary::get_album(const AlbumRef &ref,
   const auto id = api_enhanced::parse_platform_id(ref.entity_id);
   if (!id.ok()) {
     return R::failure(id.error());
-  }
-
-  std::shared_ptr<api_enhanced::NeteaseClient> client;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    client = client_;
-  }
-  if (client == nullptr) {
-    return R::failure(Error::make(ErrorCode::ProviderUnavailable,
-                                  "netease client is closed"));
   }
 
   auto album = client->album(id.value(), ctx);
@@ -524,6 +590,42 @@ Result<Album> NeteaseLibrary::get_album(const AlbumRef &ref,
 Result<Artist> NeteaseLibrary::get_artist(const ArtistRef &ref,
                                           const CallContext &ctx) {
   using R = Result<Artist>;
+  std::shared_ptr<api_enhanced::NeteaseClient> client;
+  std::shared_ptr<IMetadataCache> cache;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    client = client_;
+    cache = metadata_cache_;
+  }
+  if (client == nullptr) {
+    return R::failure(Error::make(ErrorCode::ProviderUnavailable,
+                                  "netease client is closed"));
+  }
+  if (cache == nullptr || metadata_ttl_.count() <= 0) {
+    return fetch_artist(client, ref, ctx);
+  }
+
+  auto self = shared_from_this();
+  auto fetch = [self, client, ref, ctx] {
+    return self->fetch_artist(client, ref, ctx);
+  };
+  auto revalidate = [self, client, ref](RequestCancel &cancel) {
+    return self->fetch_artist(client, ref, background_context(cancel));
+  };
+  auto cached = cache->get_artist(
+      MetadataCacheKey{"artist", to_string(ref)},
+      MetadataCacheConfig(metadata_ttl_), std::move(fetch),
+      std::move(revalidate));
+  if (!cached.ok()) {
+    return R::failure(cached.error());
+  }
+  return R::success(*cached.value());
+}
+
+Result<Artist> NeteaseLibrary::fetch_artist(
+    const std::shared_ptr<api_enhanced::NeteaseClient> &client,
+    const ArtistRef &ref, const CallContext &ctx) const {
+  using R = Result<Artist>;
   if (ref.entity_type != EntityType::Artist || ref.library_id != library_id_) {
     return R::failure(
         Error::make(ErrorCode::InvalidRequest, "invalid artist reference"));
@@ -531,16 +633,6 @@ Result<Artist> NeteaseLibrary::get_artist(const ArtistRef &ref,
   const auto id = api_enhanced::parse_platform_id(ref.entity_id);
   if (!id.ok()) {
     return R::failure(id.error());
-  }
-
-  std::shared_ptr<api_enhanced::NeteaseClient> client;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    client = client_;
-  }
-  if (client == nullptr) {
-    return R::failure(Error::make(ErrorCode::ProviderUnavailable,
-                                  "netease client is closed"));
   }
 
   auto artist = client->artist(id.value(), ctx);
@@ -557,6 +649,42 @@ Result<Artist> NeteaseLibrary::get_artist(const ArtistRef &ref,
 Result<AlbumInfo> NeteaseLibrary::get_album_info(const AlbumRef &ref,
                                                  const CallContext &ctx) {
   using R = Result<AlbumInfo>;
+  std::shared_ptr<api_enhanced::NeteaseClient> client;
+  std::shared_ptr<IMetadataCache> cache;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    client = client_;
+    cache = metadata_cache_;
+  }
+  if (client == nullptr) {
+    return R::failure(Error::make(ErrorCode::ProviderUnavailable,
+                                  "netease client is closed"));
+  }
+  if (cache == nullptr || metadata_ttl_.count() <= 0) {
+    return fetch_album_info(client, ref, ctx);
+  }
+
+  auto self = shared_from_this();
+  auto fetch = [self, client, ref, ctx] {
+    return self->fetch_album_info(client, ref, ctx);
+  };
+  auto revalidate = [self, client, ref](RequestCancel &cancel) {
+    return self->fetch_album_info(client, ref, background_context(cancel));
+  };
+  auto cached = cache->get_album_info(
+      MetadataCacheKey{"album_info", to_string(ref)},
+      MetadataCacheConfig(metadata_ttl_), std::move(fetch),
+      std::move(revalidate));
+  if (!cached.ok()) {
+    return R::failure(cached.error());
+  }
+  return R::success(*cached.value());
+}
+
+Result<AlbumInfo> NeteaseLibrary::fetch_album_info(
+    const std::shared_ptr<api_enhanced::NeteaseClient> &client,
+    const AlbumRef &ref, const CallContext &ctx) const {
+  using R = Result<AlbumInfo>;
   if (ref.entity_type != EntityType::Album || ref.library_id != library_id_) {
     return R::failure(
         Error::make(ErrorCode::InvalidRequest, "invalid album reference"));
@@ -564,16 +692,6 @@ Result<AlbumInfo> NeteaseLibrary::get_album_info(const AlbumRef &ref,
   const auto id = api_enhanced::parse_platform_id(ref.entity_id);
   if (!id.ok()) {
     return R::failure(id.error());
-  }
-
-  std::shared_ptr<api_enhanced::NeteaseClient> client;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    client = client_;
-  }
-  if (client == nullptr) {
-    return R::failure(Error::make(ErrorCode::ProviderUnavailable,
-                                  "netease client is closed"));
   }
 
   auto album = client->album(id.value(), ctx);
@@ -594,6 +712,42 @@ Result<AlbumInfo> NeteaseLibrary::get_album_info(const AlbumRef &ref,
 Result<ArtistInfo> NeteaseLibrary::get_artist_info(const SourceRef &ref,
                                                    const CallContext &ctx) {
   using R = Result<ArtistInfo>;
+  std::shared_ptr<api_enhanced::NeteaseClient> client;
+  std::shared_ptr<IMetadataCache> cache;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    client = client_;
+    cache = metadata_cache_;
+  }
+  if (client == nullptr) {
+    return R::failure(Error::make(ErrorCode::ProviderUnavailable,
+                                  "netease client is closed"));
+  }
+  if (cache == nullptr || metadata_ttl_.count() <= 0) {
+    return fetch_artist_info(client, ref, ctx);
+  }
+
+  auto self = shared_from_this();
+  auto fetch = [self, client, ref, ctx] {
+    return self->fetch_artist_info(client, ref, ctx);
+  };
+  auto revalidate = [self, client, ref](RequestCancel &cancel) {
+    return self->fetch_artist_info(client, ref, background_context(cancel));
+  };
+  auto cached = cache->get_artist_info(
+      MetadataCacheKey{"artist_info", to_string(ref)},
+      MetadataCacheConfig(metadata_ttl_), std::move(fetch),
+      std::move(revalidate));
+  if (!cached.ok()) {
+    return R::failure(cached.error());
+  }
+  return R::success(*cached.value());
+}
+
+Result<ArtistInfo> NeteaseLibrary::fetch_artist_info(
+    const std::shared_ptr<api_enhanced::NeteaseClient> &client,
+    const SourceRef &ref, const CallContext &ctx) const {
+  using R = Result<ArtistInfo>;
   if ((ref.entity_type != EntityType::Artist &&
        ref.entity_type != EntityType::AlbumArtist) ||
       ref.library_id != library_id_) {
@@ -603,16 +757,6 @@ Result<ArtistInfo> NeteaseLibrary::get_artist_info(const SourceRef &ref,
   const auto id = api_enhanced::parse_platform_id(ref.entity_id);
   if (!id.ok()) {
     return R::failure(id.error());
-  }
-
-  std::shared_ptr<api_enhanced::NeteaseClient> client;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    client = client_;
-  }
-  if (client == nullptr) {
-    return R::failure(Error::make(ErrorCode::ProviderUnavailable,
-                                  "netease client is closed"));
   }
 
   auto artist = client->artist(id.value(), ctx);
@@ -1405,6 +1549,42 @@ Result<Page<Playlist>> NeteaseLibrary::list_playlists(const PageRequest &page,
 Result<Playlist> NeteaseLibrary::get_playlist(const PlaylistRef &ref,
                                               const CallContext &ctx) {
   using R = Result<Playlist>;
+  std::shared_ptr<api_enhanced::NeteaseClient> client;
+  std::shared_ptr<IMetadataCache> cache;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    client = client_;
+    cache = metadata_cache_;
+  }
+  if (client == nullptr) {
+    return R::failure(Error::make(ErrorCode::ProviderUnavailable,
+                                  "netease client is closed"));
+  }
+  if (cache == nullptr || metadata_ttl_.count() <= 0) {
+    return fetch_playlist(client, ref, ctx);
+  }
+
+  auto self = shared_from_this();
+  auto fetch = [self, client, ref, ctx] {
+    return self->fetch_playlist(client, ref, ctx);
+  };
+  auto revalidate = [self, client, ref](RequestCancel &cancel) {
+    return self->fetch_playlist(client, ref, background_context(cancel));
+  };
+  auto cached = cache->get_playlist(
+      MetadataCacheKey{"playlist", to_string(ref)},
+      MetadataCacheConfig(metadata_ttl_), std::move(fetch),
+      std::move(revalidate));
+  if (!cached.ok()) {
+    return R::failure(cached.error());
+  }
+  return R::success(*cached.value());
+}
+
+Result<Playlist> NeteaseLibrary::fetch_playlist(
+    const std::shared_ptr<api_enhanced::NeteaseClient> &client,
+    const PlaylistRef &ref, const CallContext &ctx) const {
+  using R = Result<Playlist>;
   if (ref.entity_type != EntityType::Playlist ||
       ref.library_id != library_id_) {
     return R::failure(
@@ -1413,16 +1593,6 @@ Result<Playlist> NeteaseLibrary::get_playlist(const PlaylistRef &ref,
   const auto id = api_enhanced::parse_platform_id(ref.entity_id);
   if (!id.ok()) {
     return R::failure(id.error());
-  }
-
-  std::shared_ptr<api_enhanced::NeteaseClient> client;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    client = client_;
-  }
-  if (client == nullptr) {
-    return R::failure(Error::make(ErrorCode::ProviderUnavailable,
-                                  "netease client is closed"));
   }
 
   auto detail = client->playlist(id.value(), ctx);
@@ -1494,7 +1664,14 @@ make_netease_library(const std::string &library_id,
                      const api_enhanced::NeteaseClientOptions &client_options,
                      const std::string &uid,
                      std::shared_ptr<CacheLibrary> cache,
-                     std::shared_ptr<http_client::HttpTransport> http) {
+                     std::shared_ptr<http_client::HttpTransport> http,
+                     std::shared_ptr<IMetadataCache> metadata_cache) {
+  // metadata_ttl_ms 现在只服务领域缓存；客户端 JSON 缓存始终关闭。
+  const auto metadata_ttl =
+      std::chrono::milliseconds(client_options.metadata_ttl_ms);
+  api_enhanced::NeteaseClientOptions effective_client_options = client_options;
+  effective_client_options.metadata_ttl_ms = 0;
+
   auto http_transport =
       api_enhanced::make_http_transport(transport, std::move(http));
   if (http_transport == nullptr) {
@@ -1513,9 +1690,10 @@ make_netease_library(const std::string &library_id,
   }
 
   auto client = std::make_shared<api_enhanced::NeteaseClient>(
-      std::move(throttled), client_options);
+      std::move(throttled), std::move(effective_client_options));
   auto library = std::make_shared<NeteaseLibrary>(
-      library_id, display_name, std::move(client), uid, std::move(cache));
+      library_id, display_name, std::move(client), uid, std::move(cache),
+      std::move(metadata_cache), metadata_ttl);
   library->initialize();
   library->probe_health(CallContext{});
 

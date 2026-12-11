@@ -187,22 +187,32 @@ media_library::Playlist make_playlist(std::string id, std::string name) {
   return playlist;
 }
 
-std::function<media_library::Result<media_library::Track>()>
+// 同一个回调同时可用于同步 fetch 和后台 revalidate；后台版本忽略取消令牌。
+template <typename T> struct FetchAndRevalidate {
+  std::function<media_library::Result<T>()> fn;
+
+  media_library::Result<T> operator()() const { return fn(); }
+  media_library::Result<T> operator()(musicd::RequestCancel &) const {
+    return fn();
+  }
+};
+
+FetchAndRevalidate<media_library::Track>
 track_fetch(std::string id, std::string title, int &count) {
-  return [id = std::move(id), title = std::move(title), &count] {
+  return {[id = std::move(id), title = std::move(title), &count] {
     ++count;
     return media_library::Result<media_library::Track>::success(
         make_track(id, title));
-  };
+  }};
 }
 
-std::function<media_library::Result<media_library::Album>()>
+FetchAndRevalidate<media_library::Album>
 album_fetch(std::string id, std::string title, int &count) {
-  return [id = std::move(id), title = std::move(title), &count] {
+  return {[id = std::move(id), title = std::move(title), &count] {
     ++count;
     return media_library::Result<media_library::Album>::success(
         make_album(id, title));
-  };
+  }};
 }
 
 TEST(MetadataCacheTest, MissThenFreshHit) {
@@ -267,7 +277,7 @@ TEST(MetadataCacheTest, ValidationFailureKeepsOldValueAndAllowsRetry) {
   int failure_count = 0;
   int success_count = 0;
   auto fetch = track_fetch("t1", "old", fetch_count);
-  auto failure = [&] {
+  auto failure = [&](musicd::RequestCancel &) {
     ++failure_count;
     return media_library::Result<media_library::Track>::failure(
         media_library::Error::make(media_library::ErrorCode::ProviderUnavailable,
@@ -408,7 +418,7 @@ TEST(MetadataCacheTest, CancelAfterRevalidateDiscardsResult) {
   int revalidate_count = 0;
   auto fetch = track_fetch("t1", "old", fetch_count);
   musicd::RequestCancel cancel;
-  auto revalidate = [&] {
+  auto revalidate = [&](musicd::RequestCancel &) {
     ++revalidate_count;
     cancel.cancel(musicd::StopReason::ClientGone);
     return media_library::Result<media_library::Track>::success(
@@ -439,7 +449,9 @@ TEST(MetadataCacheTest, DisabledConfigBypassesCache) {
   int cached_count = 0;
   int unused_count = 0;
   auto bypass = track_fetch("t1", "bypass", bypass_count);
-  std::function<media_library::Result<media_library::Track>()> no_revalidate;
+  std::function<media_library::Result<media_library::Track>(
+      musicd::RequestCancel &)>
+      no_revalidate;
   const auto key = make_key("lib", "t1");
 
   auto first =
@@ -467,7 +479,9 @@ TEST(MetadataCacheTest, EmptyCallbacks) {
   int fetch_count = 0;
   auto fetch = track_fetch("t1", "one", fetch_count);
   std::function<media_library::Result<media_library::Track>()> no_fetch;
-  std::function<media_library::Result<media_library::Track>()> no_revalidate;
+  std::function<media_library::Result<media_library::Track>(
+      musicd::RequestCancel &)>
+      no_revalidate;
   const auto key = make_key("lib", "t1");
 
   auto missing_fetch =
@@ -597,26 +611,26 @@ TEST(MetadataCacheTest, AllModelGetters) {
 
   auto track = track_fetch("t1", "track", track_count);
   auto album = album_fetch("al1", "album", album_count);
-  auto artist = [&] {
+  FetchAndRevalidate<media_library::Artist> artist{[&] {
     ++artist_count;
     return media_library::Result<media_library::Artist>::success(
         make_artist("ar1", "artist"));
-  };
-  auto album_info = [&] {
+  }};
+  FetchAndRevalidate<media_library::AlbumInfo> album_info{[&] {
     ++album_info_count;
     return media_library::Result<media_library::AlbumInfo>::success(
         make_album_info("al1", "info"));
-  };
-  auto artist_info = [&] {
+  }};
+  FetchAndRevalidate<media_library::ArtistInfo> artist_info{[&] {
     ++artist_info_count;
     return media_library::Result<media_library::ArtistInfo>::success(
         make_artist_info("ar1", "bio"));
-  };
-  auto playlist = [&] {
+  }};
+  FetchAndRevalidate<media_library::Playlist> playlist{[&] {
     ++playlist_count;
     return media_library::Result<media_library::Playlist>::success(
         make_playlist("p1", "playlist"));
-  };
+  }};
 
   const auto track_key = make_key("lib", "t1");
   const auto album_key = make_key("lib", "al1");

@@ -9,6 +9,7 @@
 #include "media/library.h"
 #include "media/registry.h"
 
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -21,6 +22,8 @@ class HttpTransport;
 } // namespace http_client
 
 namespace media_library {
+
+class IMetadataCache;
 
 // 网易云媒体库对象。
 //
@@ -42,10 +45,12 @@ class NeteaseLibrary : public Library,
                        public CacheLibraryAware,
                        public std::enable_shared_from_this<NeteaseLibrary> {
 public:
-  NeteaseLibrary(std::string library_id, std::string display_name,
-                 std::shared_ptr<api_enhanced::NeteaseClient> client,
-                 std::string uid = {},
-                 std::shared_ptr<CacheLibrary> cache = nullptr);
+  NeteaseLibrary(
+      std::string library_id, std::string display_name,
+      std::shared_ptr<api_enhanced::NeteaseClient> client,
+      std::string uid = {}, std::shared_ptr<CacheLibrary> cache = nullptr,
+      std::shared_ptr<IMetadataCache> metadata_cache = nullptr,
+      std::chrono::milliseconds metadata_ttl = std::chrono::milliseconds{600000});
 
   // 必须在 make_shared 之后调用：内部要 shared_from_this 注册能力。
   void initialize();
@@ -116,6 +121,26 @@ private:
   Album album_from_brief(const api_enhanced::NeteaseAlbumBrief &brief) const;
   Artist artist_from_brief(const api_enhanced::NeteaseArtist &brief) const;
 
+  // 上游取数。缓存命中路径不调用；未命中/验证时由 fetch/revalidate 调用。
+  Result<Track>
+  fetch_track(const std::shared_ptr<api_enhanced::NeteaseClient> &client,
+              const TrackRef &ref, const CallContext &ctx) const;
+  Result<Album>
+  fetch_album(const std::shared_ptr<api_enhanced::NeteaseClient> &client,
+              const AlbumRef &ref, const CallContext &ctx) const;
+  Result<Artist>
+  fetch_artist(const std::shared_ptr<api_enhanced::NeteaseClient> &client,
+               const ArtistRef &ref, const CallContext &ctx) const;
+  Result<AlbumInfo>
+  fetch_album_info(const std::shared_ptr<api_enhanced::NeteaseClient> &client,
+                   const AlbumRef &ref, const CallContext &ctx) const;
+  Result<ArtistInfo>
+  fetch_artist_info(const std::shared_ptr<api_enhanced::NeteaseClient> &client,
+                    const SourceRef &ref, const CallContext &ctx) const;
+  Result<Playlist>
+  fetch_playlist(const std::shared_ptr<api_enhanced::NeteaseClient> &client,
+                 const PlaylistRef &ref, const CallContext &ctx) const;
+
   // 登录态快照：只用于把 fee==1 翻译成 playable/restriction。
   std::optional<api_enhanced::NeteaseLoginStatus> login_snapshot() const;
   bool member_active() const;
@@ -132,6 +157,9 @@ private:
   std::string uid_;
   // 共享图片缓存；由 MediaRuntime 注入，可为空（不缓存）。
   std::shared_ptr<CacheLibrary> cache_library_;
+  // 共享领域元数据缓存；为空或 ttl <= 0 时直接访问上游。
+  std::shared_ptr<IMetadataCache> metadata_cache_;
+  std::chrono::milliseconds metadata_ttl_;
 
   mutable std::mutex mutex_;
   HealthSnapshot health_;
@@ -151,7 +179,8 @@ make_netease_library(const std::string &library_id,
                      const api_enhanced::NeteaseClientOptions &client,
                      const std::string &uid = {},
                      std::shared_ptr<CacheLibrary> cache = nullptr,
-                     std::shared_ptr<http_client::HttpTransport> http = nullptr);
+                     std::shared_ptr<http_client::HttpTransport> http = nullptr,
+                     std::shared_ptr<IMetadataCache> metadata_cache = nullptr);
 
 } // namespace media_library
 

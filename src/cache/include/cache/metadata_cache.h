@@ -48,6 +48,7 @@ struct MetadataCacheOptions {
 //   - 命中且 age < ttl：直接返回缓存值。
 //   - 命中且过期（ttl <= 0 或 age >= ttl）：立即返回旧值，并尝试把
 //     revalidate 投递到验证线程池；同一个 key 同时最多一个待验证任务。
+//     revalidate 会收到验证任务自己的取消令牌，供上游请求协作退出。
 //   - 验证成功替换缓存；失败保留旧值，后续过期命中可以再次投递。
 //   - 线程池返回 QueueFull/Stopping：丢弃本次验证，仍然返回旧值。
 //   - 验证任务带 generation；旧任务不能覆盖新写入的值。
@@ -60,35 +61,35 @@ public:
   virtual Result<std::shared_ptr<const Track>>
   get_track(const MetadataCacheKey &key, const MetadataCacheConfig &config,
             std::function<Result<Track>()> fetch,
-            std::function<Result<Track>()> revalidate) = 0;
+            std::function<Result<Track>(musicd::RequestCancel &)> revalidate) = 0;
 
   virtual Result<std::shared_ptr<const Album>>
   get_album(const MetadataCacheKey &key, const MetadataCacheConfig &config,
             std::function<Result<Album>()> fetch,
-            std::function<Result<Album>()> revalidate) = 0;
+            std::function<Result<Album>(musicd::RequestCancel &)> revalidate) = 0;
 
   virtual Result<std::shared_ptr<const Artist>>
   get_artist(const MetadataCacheKey &key, const MetadataCacheConfig &config,
              std::function<Result<Artist>()> fetch,
-             std::function<Result<Artist>()> revalidate) = 0;
+             std::function<Result<Artist>(musicd::RequestCancel &)> revalidate) = 0;
 
   virtual Result<std::shared_ptr<const AlbumInfo>>
   get_album_info(const MetadataCacheKey &key,
                  const MetadataCacheConfig &config,
                  std::function<Result<AlbumInfo>()> fetch,
-                 std::function<Result<AlbumInfo>()> revalidate) = 0;
+                 std::function<Result<AlbumInfo>(musicd::RequestCancel &)> revalidate) = 0;
 
   virtual Result<std::shared_ptr<const ArtistInfo>>
   get_artist_info(const MetadataCacheKey &key,
                   const MetadataCacheConfig &config,
                   std::function<Result<ArtistInfo>()> fetch,
-                  std::function<Result<ArtistInfo>()> revalidate) = 0;
+                  std::function<Result<ArtistInfo>(musicd::RequestCancel &)> revalidate) = 0;
 
   virtual Result<std::shared_ptr<const Playlist>>
   get_playlist(const MetadataCacheKey &key,
                const MetadataCacheConfig &config,
                std::function<Result<Playlist>()> fetch,
-               std::function<Result<Playlist>()> revalidate) = 0;
+               std::function<Result<Playlist>(musicd::RequestCancel &)> revalidate) = 0;
 };
 
 // 创建缓存。validator_pool 由组合根注入，缓存自己不创建线程；为空返回

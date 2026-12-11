@@ -1,6 +1,8 @@
 #include "runtime/media_runtime.h"
 
+#include "cache/metadata_cache.h"
 #include "core/json_util.h"
+#include "core/task_pool.h"
 #include "playlist/playlist.h"
 #include "providers/local/local_library.h"
 #include "providers/netease/netease_library.h"
@@ -20,6 +22,8 @@ namespace media_library {
 // 访问器读取，Jellyfin 兼容层因此与主服务共用同一套库实例。
 struct RuntimeState {
   std::shared_ptr<CacheLibrary> cache_library;
+  std::shared_ptr<musicd::ITaskPool> metadata_validator_pool;
+  std::shared_ptr<IMetadataCache> metadata_cache;
   std::shared_ptr<LibraryRegistry> registry;
   std::shared_ptr<AspectPriority> aspect_priority;
   std::shared_ptr<EntityLinkResolver> links;
@@ -61,7 +65,8 @@ Result<std::shared_ptr<Library>> create_local_library(const LibrarySpec &spec) {
 }
 
 Result<std::shared_ptr<Library>>
-create_netease_library(const LibrarySpec &spec) {
+create_netease_library(const LibrarySpec &spec,
+                       std::shared_ptr<IMetadataCache> metadata_cache) {
   const auto parsed = json_util::parse(spec.options_json);
   if (!parsed.has_value() || !parsed->isObject()) {
     return Result<std::shared_ptr<Library>>::failure(Error::make(
@@ -91,8 +96,9 @@ create_netease_library(const LibrarySpec &spec) {
       json_util::int_or(options, "metadata_ttl_ms", client.metadata_ttl_ms));
 
   const std::string uid = json_util::string_or(options, "uid", {});
-  auto created = make_netease_library(spec.library_id, spec.display_name,
-                                      transport, client, uid);
+  auto created = make_netease_library(
+      spec.library_id, spec.display_name, transport, client, uid,
+      /*cache=*/nullptr, /*http=*/nullptr, std::move(metadata_cache));
   if (!created.ok()) {
     return Result<std::shared_ptr<Library>>::failure(created.error());
   }
@@ -121,11 +127,25 @@ MediaRuntime::MediaRuntime(const MediaRuntimeOptions &options) {
   } else {
     next->cache_library = std::move(cache);
   }
+
+  next->metadata_validator_pool = musicd::make_task_pool(
+      musicd::TaskPoolOptions{/*workers=*/2, /*queue_capacity=*/256,
+                              /*default_work_timeout=*/std::nullopt});
+  next->metadata_cache =
+      make_metadata_cache(next->metadata_validator_pool);
+  if (next->metadata_cache == nullptr) {
+    throw std::runtime_error("MediaRuntime: metadata cache is not configured");
+  }
+
   next->registry = make_library_registry();
 
+  const std::shared_ptr<IMetadataCache> metadata_cache = next->metadata_cache;
   const std::map<PlatformKind, LibraryFactory> factories = {
       {PlatformKind::Local, &create_local_library},
-      {PlatformKind::NetEase, &create_netease_library},
+      {PlatformKind::NetEase,
+       [metadata_cache](const LibrarySpec &spec) {
+         return create_netease_library(spec, metadata_cache);
+       }},
   };
 
   try {
@@ -242,7 +262,12 @@ MediaRuntime::MediaRuntime(const MediaRuntimeOptions &options) {
     next->artwork = make_artwork_service(next->media_router, next->registry);
   } catch (...) {
     // 构造中途失败时不能让已经注册的库泄漏；注册表逆序 close 后释放缓存。
-    next->registry->shutdown();
+    if (next->registry != nullptr) {
+      next->registry->shutdown();
+    }
+    if (next->metadata_validator_pool != nullptr) {
+      next->metadata_validator_pool->stop();
+    }
     if (next->cache_library != nullptr) {
       next->cache_library->shutdown();
     }
@@ -272,6 +297,9 @@ MediaRuntime::~MediaRuntime() {
   // remove，否则同一个 Library 会被 close 两次。
   if (previous->registry != nullptr) {
     previous->registry->shutdown();
+  }
+  if (previous->metadata_validator_pool != nullptr) {
+    previous->metadata_validator_pool->stop();
   }
   if (previous->cache_library != nullptr) {
     previous->cache_library->shutdown();

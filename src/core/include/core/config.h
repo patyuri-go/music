@@ -58,6 +58,7 @@ struct NeteaseConfig {
   // 网易云用户 id，用于列出「我的歌单」；留空则 list_playlists 返回 InvalidRequest。
   std::string uid;
   int timeout_ms{8000};
+  // 领域元数据缓存 TTL（毫秒）；<=0 关闭该库的元数据缓存。
   int metadata_ttl_ms{600000};
   // 媒体库工厂使用的有效配置块 JSON（已合并环境变量/命令行覆盖）。
   std::string options_json;
@@ -66,7 +67,7 @@ struct NeteaseConfig {
   //   * 传输层闸门（按真实 HTTP 请求计数）。
   int max_concurrency{4};
   // 同一库任意两次 HTTP 请求「发起时刻」的最小间隔；0 表示不限。
-  // 只作用于真实请求：client 的 TTL 缓存命中不会占间隔。
+  // 只作用于真实请求：领域元数据缓存命中不会占间隔。
   int min_request_interval_ms{0};
   // 可选：透传 realIP，规避地域风控。
   std::string real_ip;

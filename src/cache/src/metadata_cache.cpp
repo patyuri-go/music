@@ -131,7 +131,8 @@ public:
   Result<std::shared_ptr<const Track>>
   get_track(const MetadataCacheKey &key, const MetadataCacheConfig &config,
             std::function<Result<Track>()> fetch,
-            std::function<Result<Track>()> revalidate) override {
+            std::function<Result<Track>(musicd::RequestCancel &)> revalidate)
+      override {
     return get_impl<Track>(Kind::Track, key, config, std::move(fetch),
                            std::move(revalidate));
   }
@@ -139,7 +140,8 @@ public:
   Result<std::shared_ptr<const Album>>
   get_album(const MetadataCacheKey &key, const MetadataCacheConfig &config,
             std::function<Result<Album>()> fetch,
-            std::function<Result<Album>()> revalidate) override {
+            std::function<Result<Album>(musicd::RequestCancel &)> revalidate)
+      override {
     return get_impl<Album>(Kind::Album, key, config, std::move(fetch),
                            std::move(revalidate));
   }
@@ -147,7 +149,8 @@ public:
   Result<std::shared_ptr<const Artist>>
   get_artist(const MetadataCacheKey &key, const MetadataCacheConfig &config,
              std::function<Result<Artist>()> fetch,
-             std::function<Result<Artist>()> revalidate) override {
+             std::function<Result<Artist>(musicd::RequestCancel &)> revalidate)
+      override {
     return get_impl<Artist>(Kind::Artist, key, config, std::move(fetch),
                             std::move(revalidate));
   }
@@ -156,7 +159,8 @@ public:
   get_album_info(const MetadataCacheKey &key,
                  const MetadataCacheConfig &config,
                  std::function<Result<AlbumInfo>()> fetch,
-                 std::function<Result<AlbumInfo>()> revalidate) override {
+                 std::function<Result<AlbumInfo>(musicd::RequestCancel &)>
+                     revalidate) override {
     return get_impl<AlbumInfo>(Kind::AlbumInfo, key, config, std::move(fetch),
                                std::move(revalidate));
   }
@@ -165,7 +169,8 @@ public:
   get_artist_info(const MetadataCacheKey &key,
                   const MetadataCacheConfig &config,
                   std::function<Result<ArtistInfo>()> fetch,
-                  std::function<Result<ArtistInfo>()> revalidate) override {
+                  std::function<Result<ArtistInfo>(musicd::RequestCancel &)>
+                      revalidate) override {
     return get_impl<ArtistInfo>(Kind::ArtistInfo, key, config,
                                 std::move(fetch), std::move(revalidate));
   }
@@ -173,7 +178,8 @@ public:
   Result<std::shared_ptr<const Playlist>>
   get_playlist(const MetadataCacheKey &key, const MetadataCacheConfig &config,
                std::function<Result<Playlist>()> fetch,
-               std::function<Result<Playlist>()> revalidate) override {
+               std::function<Result<Playlist>(musicd::RequestCancel &)>
+                   revalidate) override {
     return get_impl<Playlist>(Kind::Playlist, key, config, std::move(fetch),
                               std::move(revalidate));
   }
@@ -184,7 +190,7 @@ private:
   get_impl(Kind kind, const MetadataCacheKey &key,
            const MetadataCacheConfig &config,
            std::function<Result<T>()> fetch,
-           std::function<Result<T>()> revalidate) {
+           std::function<Result<T>(musicd::RequestCancel &)> revalidate) {
     using Snapshot = std::shared_ptr<const T>;
     using CacheResult = Result<Snapshot>;
 
@@ -251,7 +257,7 @@ private:
             return;
           }
 
-          auto revalidated = revalidate();
+          auto revalidated = revalidate(cancel);
           if (!revalidated.ok()) {
             return;
           }
