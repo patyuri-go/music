@@ -1010,8 +1010,9 @@ void route(const char *method_name,
     res->setStatusCode(drogon::k204NoContent);
     return res;
   };
-  http_server::onPort(g_session.port, drogon::Options, base, preflight);
-  http_server::onPort(g_session.port, drogon::Options, dotted, preflight);
+  // 预检是零成本路由，留在 IO 线程内联执行。
+  http_server::onPortInline(g_session.port, drogon::Options, base, preflight);
+  http_server::onPortInline(g_session.port, drogon::Options, dotted, preflight);
 }
 
 // 异步版本：handler 自己决定何时回调。访问日志挂在回调的最后一步，保证
@@ -1063,8 +1064,9 @@ void route_async(const char *method_name, AsyncHandler handler) {
     res->setStatusCode(drogon::k204NoContent);
     return res;
   };
-  http_server::onPort(g_session.port, drogon::Options, base, preflight);
-  http_server::onPort(g_session.port, drogon::Options, dotted, preflight);
+  // 预检是零成本路由，留在 IO 线程内联执行。
+  http_server::onPortInline(g_session.port, drogon::Options, base, preflight);
+  http_server::onPortInline(g_session.port, drogon::Options, dotted, preflight);
 }
 
 void register_routes() {

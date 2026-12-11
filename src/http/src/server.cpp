@@ -1,10 +1,10 @@
 #include "http/server.h"
 
-#include "api_pool.h"
 #include "core/error.h"
 #include "core/request_cancel.h"
+#include "core/task_pool.h"
 
-#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -57,8 +57,7 @@ std::string decodeComponent(const std::string &in, bool plus_is_space) {
 // ------------------------------------------------------------------ API 池
 
 std::mutex g_pool_mutex;
-std::shared_ptr<http_api_pool::Pool> g_request_pool;
-std::atomic<int> g_request_timeout_ms{30000};
+std::shared_ptr<musicd::ITaskPool> g_request_pool;
 
 constexpr const char *kCancelAttribute = "musicd.request_cancel";
 
@@ -357,13 +356,19 @@ ensureRequestCancel(const RequestPtr &req,
 }
 
 void startRequestPool(int workers, int queue, int request_timeout_ms) {
-  auto fresh = std::make_shared<http_api_pool::Pool>(workers, queue);
-  std::shared_ptr<http_api_pool::Pool> old;
+  musicd::TaskPoolOptions options;
+  options.workers = workers > 0 ? static_cast<std::size_t>(workers) : 1;
+  options.queue_capacity = queue > 0 ? static_cast<std::size_t>(queue) : 1;
+  if (request_timeout_ms > 0) {
+    options.default_work_timeout =
+        std::chrono::milliseconds(request_timeout_ms);
+  }
+  auto fresh = musicd::make_task_pool(options);
+  std::shared_ptr<musicd::ITaskPool> old;
   {
     std::lock_guard<std::mutex> lock(g_pool_mutex);
     old = std::move(g_request_pool);
     g_request_pool = std::move(fresh);
-    g_request_timeout_ms.store(request_timeout_ms);
   }
   if (old) {
     old->stop();
@@ -371,7 +376,7 @@ void startRequestPool(int workers, int queue, int request_timeout_ms) {
 }
 
 void stopRequestPool() {
-  std::shared_ptr<http_api_pool::Pool> old;
+  std::shared_ptr<musicd::ITaskPool> old;
   {
     std::lock_guard<std::mutex> lock(g_pool_mutex);
     old = std::move(g_request_pool);
@@ -392,12 +397,9 @@ void run_blocking(const RequestPtr &req,
     state->connection = req->getConnectionPtr();
   }
 
-  const int timeout_ms = g_request_timeout_ms.load();
-  std::optional<std::int64_t> deadline;
-  if (timeout_ms > 0) {
-    deadline = media_library::monotonic_ms() + timeout_ms;
-  }
-  state->cancel = std::make_shared<media_library::RequestCancel>(deadline);
+  // 提交时只建令牌，不带 deadline：执行预算必须从 worker 真正取到任务时
+  // 起算，排队不消耗预算。预算由任务池在出队执行时 arm。
+  state->cancel = std::make_shared<media_library::RequestCancel>();
   if (req && req->attributes()) {
     // 业务 handler 通过 context_of(req) 取同一个令牌。
     req->attributes()->insert(kCancelAttribute, state->cancel);
@@ -405,7 +407,7 @@ void run_blocking(const RequestPtr &req,
 
   arm_disconnect_timer(state);
 
-  std::shared_ptr<http_api_pool::Pool> pool;
+  std::shared_ptr<musicd::ITaskPool> pool;
   {
     std::lock_guard<std::mutex> lock(g_pool_mutex);
     pool = g_request_pool;
@@ -415,12 +417,9 @@ void run_blocking(const RequestPtr &req,
     return;
   }
 
-  auto job = [state, task = std::move(task)]() mutable {
-    // 任务可能在队列里等到过期：此时不再执行 handler，直接回 Timeout。
-    if (state->cancel->expired() &&
-        state->cancel->cancel(media_library::StopReason::Deadline)) {
-      LOG_WARN << "request deadline exceeded while queued";
-    }
+  auto job = [state, task = std::move(task)](
+                 media_library::RequestCancel &) mutable {
+    // 池出队时已检查过令牌；这里再查一次，覆盖提交后、执行前才断连的窗口。
     if (state->cancel->should_stop()) {
       finish_blocking(state, stop_response(state->cancel->reason()));
       return;
@@ -436,8 +435,10 @@ void run_blocking(const RequestPtr &req,
     finish_blocking(state, std::move(response));
   };
 
-  if (!pool->submit(std::move(job))) {
-    // 队列满：提交者不等待，直接让 HTTP 层回 503 + Retry-After。
+  musicd::WorkOptions work;
+  work.cancel = state->cancel;
+  if (pool->submit(std::move(job), work) != musicd::SubmitOutcome::Accepted) {
+    // 队列满或池已停止：提交者不等待，直接让 HTTP 层回 503 + Retry-After。
     finish_blocking(state, busy_response());
   }
 }

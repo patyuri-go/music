@@ -16,7 +16,7 @@ add_executable(unit_tests
   ./router_test.cpp
   ./registry_test.cpp
   ./request_cancel_test.cpp
-  ./http_api_pool_test.cpp
+  ./task_pool_test.cpp
   ./http_blocking_test.cpp
   ./byte_stream_test.cpp
   ./byte_io_test.cpp

@@ -408,6 +408,7 @@ struct RouteBuilder {
   RouteSpec spec;
   std::vector<drogon::HttpMethod> verbs{drogon::Get};
   bool blocking_route = false;
+  bool inline_route = false;
 
   RouteBuilder(int p, std::string raw)
       : port(p), spec(makeRouteSpec(raw)) {}
@@ -418,21 +419,32 @@ struct RouteBuilder {
   }
 
   // 会等待上游/数据库的 handler 走独立池，不占 Drogon IO 线程。
+  // 现在 onPort* 默认就投池，这个标记只为可读性保留。
   RouteBuilder &blocking() {
     blocking_route = true;
+    return *this;
+  }
+
+  // 零成本路由（静态资源、健康检查、预检）：留在 Drogon IO 线程内联执行。
+  RouteBuilder &inlineIo() {
+    inline_route = true;
     return *this;
   }
 
   template <typename F> void operator()(F f) const {
     for (const drogon::HttpMethod method : verbs) {
       if (spec.regex) {
-        if (blocking_route) {
+        if (inline_route) {
+          http_server::onPortInlineRegex(port, method, spec.pattern, f);
+        } else if (blocking_route) {
           http_server::onPortBlockingRegex(port, method, spec.pattern, f);
         } else {
           http_server::onPortRegex(port, method, spec.pattern, f);
         }
       } else {
-        if (blocking_route) {
+        if (inline_route) {
+          http_server::onPortInline(port, method, spec.pattern, f);
+        } else if (blocking_route) {
           http_server::onPortBlocking(port, method, spec.pattern, f);
         } else {
           http_server::onPort(port, method, spec.pattern, f);
@@ -628,13 +640,13 @@ int main(int argc, char *argv[]) {
     return 1;
   }
 
-  MUSICD_ROUTE(app, "/")([&cfg](const http_server::RequestPtr &req) {
+  MUSICD_ROUTE(app, "/").inlineIo()([&cfg](const http_server::RequestPtr &req) {
     return drogon::HttpResponse::newFileResponse(
         (cfg.static_dir / "index.html").string(), 0, 0, false, "",
         drogon::CT_NONE, "", req);
   });
 
-  MUSICD_ROUTE(app, "/web/<path>")([&cfg](const http_server::RequestPtr &req,
+  MUSICD_ROUTE(app, "/web/<path>").inlineIo()([&cfg](const http_server::RequestPtr &req,
                                         std::string path) {
     auto target = resolveWithin(cfg.static_dir, path);
     if (!target) {
@@ -655,10 +667,10 @@ int main(int argc, char *argv[]) {
   MUSICD_ROUTE(app, "/api/v1/libraries")([](const http_server::RequestPtr &req) {
     return api_v1::libraries(req);
   });
-  MUSICD_ROUTE(app, "/api/v1/providers")([](const http_server::RequestPtr &req) {
+  MUSICD_ROUTE(app, "/api/v1/providers").inlineIo()([](const http_server::RequestPtr &req) {
     return api_v1::provider_health(req);
   });
-  MUSICD_ROUTE(app, "/api/v1/health/providers")([](const http_server::RequestPtr &req) {
+  MUSICD_ROUTE(app, "/api/v1/health/providers").inlineIo()([](const http_server::RequestPtr &req) {
     return api_v1::provider_health(req);
   });
   MUSICD_ROUTE(app, "/api/v1/search").blocking()(

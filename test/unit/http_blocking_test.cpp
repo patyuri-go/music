@@ -1,4 +1,4 @@
-// HTTP 阻塞池的边界行为：池满 503、排队过期 504。
+// HTTP 阻塞池的边界行为：池满 503、排队不计入执行预算。
 //
 // 这里不启动 Drogon：run_blocking 的断连检测依赖真实连接，由集成测试覆盖；
 // 本文件只压「不执行 handler」与最小 JSON 响应这两条契约。
@@ -68,7 +68,7 @@ TEST_F(HttpBlockingTest, PoolFullReturns503WithRetryAfter) {
   second_done.get_future().wait();
 }
 
-TEST_F(HttpBlockingTest, QueuedTaskPastDeadlineReturns504WithoutRunning) {
+TEST_F(HttpBlockingTest, QueuedTaskDoesNotConsumeExecutionBudget) {
   http_server::startRequestPool(1, 1, 50);
 
   std::promise<void> started;
@@ -95,10 +95,10 @@ TEST_F(HttpBlockingTest, QueuedTaskPastDeadlineReturns504WithoutRunning) {
       },
       [&second_ran] {
         second_ran.store(true);
-        return http_server::textResponse(200, "must not run");
+        return http_server::textResponse(200, "ran");
       });
 
-  // 等过整请求预算后再放行第一个任务；worker 取到第二个时已经过期。
+  // 排队时间超过预算不影响第二个任务：执行预算从 worker 取到任务时才算。
   std::this_thread::sleep_for(std::chrono::milliseconds(120));
   release.set_value();
 
@@ -106,12 +106,11 @@ TEST_F(HttpBlockingTest, QueuedTaskPastDeadlineReturns504WithoutRunning) {
   ASSERT_EQ(second_future.wait_for(std::chrono::seconds(2)),
             std::future_status::ready);
   first_done.get_future().wait();
-  EXPECT_FALSE(second_ran.load());
+  EXPECT_TRUE(second_ran.load());
 
   const ResponsePtr response = second_future.get();
   ASSERT_NE(response, nullptr);
-  EXPECT_EQ(response->statusCode(), drogon::k504GatewayTimeout);
-  EXPECT_NE(std::string(response->body()).find("timeout"), std::string::npos);
+  EXPECT_EQ(response->statusCode(), drogon::k200OK);
 }
 
 } // namespace

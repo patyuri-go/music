@@ -125,7 +125,6 @@ target_link_libraries(net
 musicd_component(http http
   ./src/http/src/server.cpp
   ./src/http/src/util.cpp
-  ./src/http/src/api_pool.cpp
 )
 target_link_libraries(http
   PUBLIC musicd::core Drogon::Drogon

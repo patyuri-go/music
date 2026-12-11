@@ -27,7 +27,9 @@
 //      的 callback，可以交给工作线程稍后再回。
 //
 // 绝大多数 handler 写成「同步返回 ResponsePtr」，Drogon 的回调形态由 on()
-// 内部适配；只有需要等待上游网络（如存储服务）的路由才用 onAsync()。
+// 内部适配。on() 默认把 handler 投进任务池执行，不占 Drogon 的 IO 线程；
+// 只有零成本路由（静态资源、健康检查、CORS 预检）才用 onInline() 内联执行，
+// 需要等待上游网络的字节出口用 onAsync()。
 namespace http_server {
 
 using RequestPtr = drogon::HttpRequestPtr;
@@ -150,7 +152,7 @@ ResponsePtr invoke_handler(F &f, const RequestPtr &req, A &&...args) {
   }
 }
 
-// 把同步 handler 投到 http_api_pool：池满立即 503，排队/执行超时 504，
+// 把同步 handler 投到任务池：池满或已停止立即 503，执行超时 504，
 // 客户端断开只取消不再构造业务响应。实现见 http_server.cpp。
 void run_blocking(const RequestPtr &req,
                   std::function<void(const ResponsePtr &)> &&callback,
@@ -265,8 +267,21 @@ void register_async_regex(drogon::HttpMethod method, const std::string &pattern,
 // 注册一条 `{1}`/`{2}` 风格的路径路由。
 // handler 形态：ResponsePtr(const RequestPtr&, Arg1, Arg2, ...)，
 // 参数个数必须与 pattern 里的占位符个数一致（Drogon 会校验）。
+//
+// handler 默认投进任务池执行，不占 Drogon 的 IO 线程；需要就在 IO 线程内联
+// 执行的零成本路由用 onInline()。
 template <typename F>
 void on(drogon::HttpMethod method, const std::string &pattern, F handler) {
+  using args = typename detail::handler_traits<std::decay_t<F>>::args;
+  detail::register_blocking_path<F, args>(
+      method, pattern, std::move(handler),
+      std::make_index_sequence<std::tuple_size<args>::value>{});
+}
+
+// 同 on()，但 handler 直接在 Drogon IO 线程执行。只给不查库/不打上游的
+// 零成本路由用（静态资源、健康检查、CORS 预检）。
+template <typename F>
+void onInline(drogon::HttpMethod method, const std::string &pattern, F handler) {
   using args = typename detail::handler_traits<std::decay_t<F>>::args;
   detail::register_path<F, args>(
       method, pattern, std::move(handler),
@@ -277,32 +292,35 @@ void on(drogon::HttpMethod method, const std::string &pattern, F handler) {
 template <typename F>
 void onRegex(drogon::HttpMethod method, const std::string &pattern, F handler) {
   using args = typename detail::handler_traits<std::decay_t<F>>::args;
-  detail::register_regex<F, args>(
-      method, pattern, std::move(handler),
-      std::make_index_sequence<std::tuple_size<args>::value>{});
-}
-
-// 阻塞注册：handler 形态与 on() 相同，但不在 Drogon IO 线程执行。
-// 只给会等待上游/数据库的 handler 用；纯内存的快速 handler 仍走 on()。
-template <typename F>
-void onBlocking(drogon::HttpMethod method, const std::string &pattern,
-                F handler) {
-  using args = typename detail::handler_traits<std::decay_t<F>>::args;
-  detail::register_blocking_path<F, args>(
-      method, pattern, std::move(handler),
-      std::make_index_sequence<std::tuple_size<args>::value>{});
-}
-
-template <typename F>
-void onBlockingRegex(drogon::HttpMethod method, const std::string &pattern,
-                     F handler) {
-  using args = typename detail::handler_traits<std::decay_t<F>>::args;
   detail::register_blocking_regex<F, args>(
       method, pattern, std::move(handler),
       std::make_index_sequence<std::tuple_size<args>::value>{});
 }
 
-// 取本请求的取消令牌；非阻塞路由没有令牌，返回 nullptr。
+// 同 onRegex()，但在 Drogon IO 线程内联执行。
+template <typename F>
+void onRegexInline(drogon::HttpMethod method, const std::string &pattern,
+                   F handler) {
+  using args = typename detail::handler_traits<std::decay_t<F>>::args;
+  detail::register_regex<F, args>(
+      method, pattern, std::move(handler),
+      std::make_index_sequence<std::tuple_size<args>::value>{});
+}
+
+// 已并入 on()：保留旧名字给显式声明「这条会阻塞」的路由，行为完全一致。
+template <typename F>
+void onBlocking(drogon::HttpMethod method, const std::string &pattern,
+                F handler) {
+  on(method, pattern, std::move(handler));
+}
+
+template <typename F>
+void onBlockingRegex(drogon::HttpMethod method, const std::string &pattern,
+                     F handler) {
+  onRegex(method, pattern, std::move(handler));
+}
+
+// 取本请求的取消令牌；内联执行的路由没有令牌，返回 nullptr。
 std::shared_ptr<media_library::RequestCancel>
 requestCancel(const RequestPtr &req);
 
@@ -315,8 +333,10 @@ std::shared_ptr<media_library::RequestCancel>
 ensureRequestCancel(const RequestPtr &req,
                     std::optional<std::int64_t> deadline_ms = std::nullopt);
 
-// 启动/停止阻塞 API 池。必须在 app().run() 之前启动、之后停止。
-// request_timeout_ms 为 0 表示不设整请求截止时间。
+// 启动/停止 API 任务池。必须在 app().run() 之前启动、之后停止。
+// workers/queue 对应池的执行线程数与等待队列容量；request_timeout_ms 为
+// 单个任务执行窗口的默认预算，0 表示不设预算（只靠断连取消）。
+// 预算在 worker 真正开始执行时才起算，排队时间不计。
 void startRequestPool(int workers, int queue, int request_timeout_ms);
 void stopRequestPool();
 
@@ -362,6 +382,18 @@ template <typename F>
 void onPortRegex(int port, drogon::HttpMethod method, const std::string &pattern,
                  F handler) {
   onRegex(method, portPrefix(port) + pattern, std::move(handler));
+}
+
+template <typename F>
+void onPortInline(int port, drogon::HttpMethod method, const std::string &path,
+                  F handler) {
+  onInline(method, portPrefix(port) + path, std::move(handler));
+}
+
+template <typename F>
+void onPortInlineRegex(int port, drogon::HttpMethod method,
+                       const std::string &pattern, F handler) {
+  onRegexInline(method, portPrefix(port) + pattern, std::move(handler));
 }
 
 template <typename F>
