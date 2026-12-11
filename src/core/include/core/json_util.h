@@ -30,4 +30,8 @@ std::string string_or(const Json::Value &object, const char *key,
 // 紧凑输出（无缩进、UTF-8 原样），用于 HTTP 响应体。
 std::string dump(const Json::Value &value);
 
+// 单个字符串的 JSON 字面量（含引号，UTF-8 原样），用于手工拼装固定排版的
+// JSON 文本。转义规则与 dump() 一致。
+std::string quote(std::string_view text);
+
 } // namespace json_util

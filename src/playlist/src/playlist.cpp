@@ -59,29 +59,46 @@ bool can_own_artwork(media_library::EntityType type) {
   }
 }
 
+// 歌单文件使用固定的可读排版（与
+// playlists/afb2fdfc6bb6d82028bd519ac4fdbd77.json
+// 一致）：两空格缩进、字段按语义顺序、UTF-8 原样、末尾换行。
+// jsoncpp 的 Value 内部按 key 排序，无法输出这种顺序，所以这里手工拼装文本，
+// 字符串转义交给 json_util::quote。
 std::string toJson(const StoredPlaylist &p) {
-  Json::Value w;
-  w["id"] = p.id;
-  w["name"] = p.name;
-  w["description"] = p.description;
+  std::string out;
+  out += "{\n";
+  out += "  \"id\": " + json_util::quote(p.id) + ",\n";
+  out += "  \"name\": " + json_util::quote(p.name) + ",\n";
+  out += "  \"description\": " + json_util::quote(p.description) + ",\n";
   if (!p.artwork_ref.empty()) {
-    w["artwork_ref"] = p.artwork_ref;
+    out += "  \"artwork_ref\": " + json_util::quote(p.artwork_ref) + ",\n";
   }
-  Json::Value songs(Json::arrayValue);
-  for (const StoredSong &s : p.songs) {
-    Json::Value node;
-    node["ref"] = media_library::to_string(s.ref);
-    node["title"] = s.title;
-    node["artist"] = s.artist;
-    node["album"] = s.album;
-    node["album_artist"] = s.album_artist;
-    if (s.duration_ms.has_value()) {
-      node["duration_ms"] = static_cast<Json::Int64>(*s.duration_ms);
+  if (p.songs.empty()) {
+    out += "  \"songs\": []\n";
+  } else {
+    out += "  \"songs\": [\n";
+    for (std::size_t i = 0; i < p.songs.size(); ++i) {
+      const StoredSong &s = p.songs[i];
+      out += "    {\n";
+      out += "      \"ref\": " +
+             json_util::quote(media_library::to_string(s.ref)) + ",\n";
+      out += "      \"title\": " + json_util::quote(s.title) + ",\n";
+      out += "      \"artist\": " + json_util::quote(s.artist) + ",\n";
+      out += "      \"album\": " + json_util::quote(s.album) + ",\n";
+      out += "      \"album_artist\": " + json_util::quote(s.album_artist);
+      if (s.duration_ms.has_value()) {
+        out += ",\n      \"duration_ms\": " + std::to_string(*s.duration_ms);
+      }
+      out += "\n    }";
+      if (i + 1 < p.songs.size()) {
+        out += ",";
+      }
+      out += "\n";
     }
-    songs.append(std::move(node));
+    out += "  ]\n";
   }
-  w["songs"] = std::move(songs);
-  return json_util::dump(w);
+  out += "}\n";
+  return out;
 }
 
 bool saveLocked(const StoredPlaylist &p) {

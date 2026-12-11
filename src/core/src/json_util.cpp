@@ -52,6 +52,13 @@ std::string dump(const Json::Value &value) {
   return Json::writeString(builder, value);
 }
 
+std::string quote(std::string_view text) {
+  Json::StreamWriterBuilder builder;
+  builder["indentation"] = "";
+  builder["emitUTF8"] = true;
+  return Json::writeString(builder, Json::Value(std::string(text)));
+}
+
 std::int64_t int_or(const Json::Value &object, const char *key,
                     std::int64_t fallback) {
   if (!object.isObject() || !object.isMember(key)) {
