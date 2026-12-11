@@ -103,8 +103,9 @@ musicd_component(core core
   ./src/core/src/config.cpp
   ./src/core/src/json_util.cpp
   ./src/core/src/mime.cpp
+  ./src/core/src/task_pool.cpp
 )
-target_link_libraries(core PUBLIC JsonCpp::JsonCpp)
+target_link_libraries(core PUBLIC JsonCpp::JsonCpp Threads::Threads)
 
 musicd_component(io io
   ./src/io/src/file_stream.cpp

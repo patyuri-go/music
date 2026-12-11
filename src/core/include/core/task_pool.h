@@ -82,6 +82,10 @@ public:
   virtual std::size_t capacity() const = 0;
 };
 
+// 创建任务池：按 options 一次拉起固定 worker，并建立有界等待队列。
+// workers 与 queue_capacity 小于 1 时按 1 处理。
+std::shared_ptr<ITaskPool> make_task_pool(const TaskPoolOptions &options);
+
 } // namespace musicd
 
 #endif // CORE_TASK_POOL_H
