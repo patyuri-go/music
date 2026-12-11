@@ -13,6 +13,7 @@
 #include "cache/cache_descriptor.h"
 #include "cache/cache_library.h"
 #include "cache/cache_object.h"
+#include "cache/metadata_cache.h"
 #include "cache/sha256.h"
 #include "content/client.h"
 #include "core/config.h"
