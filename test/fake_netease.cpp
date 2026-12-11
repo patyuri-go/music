@@ -207,6 +207,27 @@ int main() {
       {drogon::Get});
 
   app.registerHandler(
+      "/user/playlist",
+      [](const drogon::HttpRequestPtr &,
+         std::function<void(const drogon::HttpResponsePtr &)> &&callback) {
+        // 列表页需要至少一条用户歌单，单源列表接口才有可验证的数据。
+        Json::Value playlist;
+        playlist["id"] = static_cast<Json::Int64>(
+            std::atoll(fixture::kNeteasePlaylistId.c_str()));
+        playlist["name"] = "fixture user playlist";
+        playlist["trackCount"] = 0;
+        Json::Value root;
+        root["code"] = 200;
+        root["more"] = false;
+        root["playlist"] = Json::Value(Json::arrayValue);
+        root["playlist"].append(std::move(playlist));
+        Json::StreamWriterBuilder writer;
+        writer["indentation"] = "";
+        callback(jsonResponse(Json::writeString(writer, root)));
+      },
+      {drogon::Get});
+
+  app.registerHandler(
       "/playlist/detail",
       [&base](const drogon::HttpRequestPtr &req,
               std::function<void(const drogon::HttpResponsePtr &)> &&callback) {

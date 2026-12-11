@@ -109,6 +109,21 @@ int main(int argc, char **argv) {
   r = test_http::httpRequest(host, port, "GET", "/api/playlists");
   check(r.status == 200, "GET /api/playlists -> 200");
 
+  // 显式 library_id 走总管的单源列表，响应形态与聚合模式区分开。
+  r = test_http::httpRequest(
+      host, port, "GET", "/api/v1/playlists?library_id=netease-main");
+  check(r.status == 200,
+        "GET /api/v1/playlists?library_id=netease-main -> 200（实际 " +
+            std::to_string(r.status) + "）");
+  {
+    auto j = json_util::parseOrNull(r.body);
+    check(!j.isNull() && j["mode"].asString() == "single",
+          "显式 library_id -> mode=single");
+    check(!j.isNull() && j.isMember("value") &&
+              j["value"]["items"].isArray(),
+          "单源列表返回 items 数组");
+  }
+
   r = test_http::httpRequest(host, port, "POST", "/api/playlists/" + pl_id +
                                                    "/songs",
                              "{\"trackId\":" + std::to_string(track_id) + "}");
@@ -190,6 +205,13 @@ int main(int argc, char **argv) {
     check(has(j, "RunTimeTicks") && j["RunTimeTicks"].asInt64() > 0,
           "歌单 RunTimeTicks>0");
   }
+
+  // 首次添加曲目会把封面描述符落到该曲目上，全局歌单因此有封面。
+  r = test_http::httpRequest(
+      host, port, "GET", "/api/v1/playlists/" + pl_ref + "/artwork");
+  check(r.status == 200,
+        "全局歌单添加曲目后 v1 artwork -> 200（实际 " +
+            std::to_string(r.status) + "）");
 
   r = test_http::httpRequest(host, jf_port, "GET",
                              "/Playlists/" + pl_ref + "/Items");

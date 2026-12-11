@@ -540,9 +540,24 @@ void handle_cover_art(const http_server::RequestPtr &req,
     return;
   }
   media_library::ArtworkRef artwork;
-  artwork.owner = ref->entity_type == EntityType::AlbumArtist
-                      ? media_library::as_artist_ref(*ref)
-                      : *ref;
+  if (ref->entity_type == EntityType::Playlist) {
+    // 歌单封面可能落在某首歌或某张专辑上，由歌单总管给出描述符。
+    const auto directory = media_library::playlist_directory_ptr();
+    if (directory == nullptr) {
+      callback(failure_response(Code::NotFound, "cover art not found"));
+      return;
+    }
+    auto resolved = directory->resolve_playlist_artwork(*ref, {});
+    if (!resolved.ok()) {
+      callback(failure_response(Code::NotFound, "cover art not found"));
+      return;
+    }
+    artwork = resolved.value().value;
+  } else {
+    artwork.owner = ref->entity_type == EntityType::AlbumArtist
+                        ? media_library::as_artist_ref(*ref)
+                        : *ref;
+  }
   const int size = integer(req, "size", 0);
   if (size > 0) {
     artwork.width = size;

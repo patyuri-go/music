@@ -37,8 +37,21 @@ public:
   virtual Result<RoutedPage<PlaylistSummary>>
   list_playlists(const PageRequest &page, const CallContext &ctx) = 0;
 
+  // 只列指定库的歌单（单源），语义与 MediaRouter::list_playlists 一致；
+  // library_id 必须非空。
+  virtual Result<Sourced<Page<Playlist>>>
+  list_library_playlists(const std::string &library_id,
+                         const PageRequest &page,
+                         const CallContext &ctx) = 0;
+
   virtual Result<Sourced<Playlist>>
   get_playlist(const PlaylistRef &ref, const CallContext &ctx) = 0;
+
+  // 解析歌单封面描述符。全局歌单先看持久化的 artwork_ref，再按曲目顺序
+  // 回退；库内歌单交给路由层。找不到任何可用封面返回 NotFound。
+  virtual Result<Sourced<ArtworkRef>>
+  resolve_playlist_artwork(const PlaylistRef &ref,
+                           const CallContext &ctx) = 0;
 
   // library_id 为空表示创建全局歌单；否则必须有对应库且该库声明 PlaylistWrite。
   virtual Result<Sourced<Playlist>>

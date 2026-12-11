@@ -36,6 +36,9 @@ struct StoredPlaylist {
   std::string id; // 32 位十六进制，同时是磁盘文件名
   std::string name;
   std::string description;
+  // 封面描述符：序列化的 SourceRef，可为曲目/专辑/艺术家/歌单等。
+  // 只持久化 owner，不保存尺寸或图片字节；为空表示没有显式封面。
+  std::string artwork_ref;
   std::vector<StoredSong> songs;
 };
 

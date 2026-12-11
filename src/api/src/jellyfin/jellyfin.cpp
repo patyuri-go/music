@@ -656,21 +656,35 @@ void handleImage(const http_server::RequestPtr &req, const std::string &idstr,
                  AsyncCallback callback) {
   const bool head_only = req->isHead();
 
-  // 歌单没有独立的封面实体（封面属于专辑），路由器不提供该能力：歌单 id 走到
-  // 下面的 parse_path_ref 后自然 404，不做本地特例实现。
   const auto ref = parse_path_ref(idstr);
   if (!ref.has_value() ||
       (ref->entity_type != media_library::EntityType::Track &&
        ref->entity_type != media_library::EntityType::Album &&
        ref->entity_type != media_library::EntityType::Artist &&
-       ref->entity_type != media_library::EntityType::AlbumArtist)) {
+       ref->entity_type != media_library::EntityType::AlbumArtist &&
+       ref->entity_type != media_library::EntityType::Playlist)) {
     callback(problem_response(404, "not_found"));
     return;
   }
   media_library::ArtworkRef artwork;
-  artwork.owner = ref->entity_type == media_library::EntityType::AlbumArtist
-                      ? media_library::as_artist_ref(*ref)
-                      : *ref;
+  if (ref->entity_type == media_library::EntityType::Playlist) {
+    // 歌单封面由歌单总管解析（全局歌单可能指到某首歌或专辑）。
+    const auto directory = media_library::playlist_directory_ptr();
+    if (directory == nullptr) {
+      callback(problem_response(404, "not_found"));
+      return;
+    }
+    auto resolved = directory->resolve_playlist_artwork(*ref, {});
+    if (!resolved.ok()) {
+      callback(problem_response(404, "not_found"));
+      return;
+    }
+    artwork = resolved.value().value;
+  } else {
+    artwork.owner = ref->entity_type == media_library::EntityType::AlbumArtist
+                        ? media_library::as_artist_ref(*ref)
+                        : *ref;
+  }
   stream_http::serve_artwork_async(req, artwork, head_only,
                                    stream_http::Protocol::Jellyfin,
                                    std::move(callback));

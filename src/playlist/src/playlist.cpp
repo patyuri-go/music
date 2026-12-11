@@ -45,11 +45,28 @@ fs::path filePath(const std::string &id) {
   return dirPath() / (id + ".json");
 }
 
+// 能作为封面描述符的实体类型。歌单本身也可以（例如网易云歌单封面）。
+bool can_own_artwork(media_library::EntityType type) {
+  switch (type) {
+  case media_library::EntityType::Track:
+  case media_library::EntityType::Album:
+  case media_library::EntityType::Artist:
+  case media_library::EntityType::AlbumArtist:
+  case media_library::EntityType::Playlist:
+    return true;
+  default:
+    return false;
+  }
+}
+
 std::string toJson(const StoredPlaylist &p) {
   Json::Value w;
   w["id"] = p.id;
   w["name"] = p.name;
   w["description"] = p.description;
+  if (!p.artwork_ref.empty()) {
+    w["artwork_ref"] = p.artwork_ref;
+  }
   Json::Value songs(Json::arrayValue);
   for (const StoredSong &s : p.songs) {
     Json::Value node;
@@ -94,6 +111,13 @@ bool parseFile(const fs::path &path, StoredPlaylist &out) {
   out.name = root.isMember("name") ? root["name"].asString() : out.id;
   out.description =
       root.isMember("description") ? root["description"].asString() : "";
+  out.artwork_ref.clear();
+  if (root.isMember("artwork_ref") && root["artwork_ref"].isString()) {
+    const auto ref = media_library::parse_ref(root["artwork_ref"].asString());
+    if (ref && can_own_artwork(ref->entity_type)) {
+      out.artwork_ref = media_library::to_string(*ref);
+    }
+  }
   out.songs.clear();
   if (!root.isMember("songs") || !root["songs"].isArray()) {
     return true;
@@ -239,6 +263,10 @@ public:
       return failure(media_library::ErrorCode::NotFound, "playlist not found");
     }
     StoredPlaylist next = it->second;
+    // 首次写入曲目时顺手落下封面描述符：语义是“用本次新增的第一首歌”。
+    if (next.artwork_ref.empty() && !songs.empty()) {
+      next.artwork_ref = media_library::to_string(songs.front().ref);
+    }
     std::size_t at = position.value_or(next.songs.size());
     if (at > next.songs.size()) {
       at = next.songs.size();

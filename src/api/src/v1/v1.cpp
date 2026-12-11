@@ -864,28 +864,23 @@ http_server::ResponsePtr artist_albums(const http_server::RequestPtr &req,
 // ---------------------------------------------------------------------------
 
 http_server::ResponsePtr playlists(const http_server::RequestPtr &req) {
-  // library_id 显式指定 -> 单源（路由器）；不指定 -> 总管跨库汇总。
+  const std::shared_ptr<media_library::IPlaylistDirectory> directory =
+      media_library::playlist_directory_ptr();
+  if (directory == nullptr) {
+    return unavailable();
+  }
+  // library_id 显式指定 -> 单源；不指定 -> 总管跨库汇总。
   if (const std::optional<std::string> library_id = text_param(req, "library_id");
       library_id.has_value() && !library_id->empty()) {
-    const std::shared_ptr<MediaRouter> router =
-        media_library::media_router_ptr();
-    if (router == nullptr) {
-      return unavailable();
-    }
-    Result<Sourced<Page<Playlist>>> result = router->list_playlists(
-        *library_id, page_of(req), context_of(req));
+    Result<Sourced<Page<Playlist>>> result =
+        directory->list_library_playlists(*library_id, page_of(req),
+                                          context_of(req));
     if (!result.ok()) {
       return fail(result.error());
     }
     Json::Value body = sourced_page_json(result.value(), playlist_json);
     body["mode"] = "single";
     return http_util::jsonResponse(200, json_util::dump(body));
-  }
-
-  const std::shared_ptr<media_library::IPlaylistDirectory> directory =
-      media_library::playlist_directory_ptr();
-  if (directory == nullptr) {
-    return unavailable();
   }
   Result<RoutedPage<PlaylistSummary>> result =
       directory->list_playlists(page_of(req), context_of(req));
@@ -921,7 +916,13 @@ http_server::ResponsePtr playlist(const http_server::RequestPtr &req, const std:
 
 void playlist_artwork(const http_server::RequestPtr &req, const std::string &ref,
                       std::function<void(const http_server::ResponsePtr &)> callback) {
-  // 字节出口与曲目一致：owner 是歌单本身，只在该歌单自己的库出图。
+  // 封面描述符由歌单总管给出（全局歌单可能落在某首歌上），字节出口不变。
+  const std::shared_ptr<media_library::IPlaylistDirectory> directory =
+      media_library::playlist_directory_ptr();
+  if (directory == nullptr) {
+    callback(unavailable());
+    return;
+  }
   const std::optional<SourceRef> parsed = parse_ref_param(ref);
   if (!parsed.has_value()) {
     callback(bad_ref());
@@ -931,11 +932,15 @@ void playlist_artwork(const http_server::RequestPtr &req, const std::string &ref
     callback(invalid("expected a playlist reference"));
     return;
   }
-  media_library::ArtworkRef artwork;
-  artwork.owner = *parsed;
+  auto artwork =
+      directory->resolve_playlist_artwork(*parsed, context_of(req));
+  if (!artwork.ok()) {
+    callback(fail(artwork.error()));
+    return;
+  }
   stream_http::serve_artwork_async(
-      req, artwork, req && req->isHead(), stream_http::Protocol::Native,
-      std::move(callback));
+      req, artwork.value().value, req && req->isHead(),
+      stream_http::Protocol::Native, std::move(callback));
 }
 
 // ---------------------------------------------------------------------------

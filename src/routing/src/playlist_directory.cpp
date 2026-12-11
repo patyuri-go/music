@@ -67,6 +67,41 @@ Sourced<PlaylistSummary> sourced_summary(PlaylistSummary value,
   return output;
 }
 
+Sourced<ArtworkRef> sourced_artwork(ArtworkRef value, const PlaylistRef &ref) {
+  Sourced<ArtworkRef> output;
+  output.origin.library_id = ref.library_id;
+  output.origin.ref = ref;
+  output.origin.chain = single_hop(ref.library_id, 0);
+  output.value = std::move(value);
+  return output;
+}
+
+Sourced<Page<Playlist>>
+sourced_playlist_page(Page<Playlist> value, const std::string &library_id,
+                      std::int64_t elapsed_ms) {
+  Sourced<Page<Playlist>> output;
+  output.origin.library_id = library_id;
+  output.origin.ref.library_id = library_id;
+  output.origin.ref.entity_type = EntityType::Playlist;
+  output.origin.chain = single_hop(library_id, elapsed_ms);
+  output.value = std::move(value);
+  return output;
+}
+
+// 可作为封面描述符的实体类型；歌单本身也可以（例如网易云歌单封面）。
+bool can_own_artwork(EntityType type) noexcept {
+  switch (type) {
+  case EntityType::Track:
+  case EntityType::Album:
+  case EntityType::Artist:
+  case EntityType::AlbumArtist:
+  case EntityType::Playlist:
+    return true;
+  default:
+    return false;
+  }
+}
+
 PlaylistSummary summarize(const Playlist &playlist) {
   PlaylistSummary summary;
   summary.ref = playlist.ref;
@@ -225,8 +260,17 @@ public:
   Result<RoutedPage<PlaylistSummary>>
   list_playlists(const PageRequest &page, const CallContext &ctx) override;
 
+  Result<Sourced<Page<Playlist>>>
+  list_library_playlists(const std::string &library_id,
+                         const PageRequest &page,
+                         const CallContext &ctx) override;
+
   Result<Sourced<Playlist>>
   get_playlist(const PlaylistRef &ref, const CallContext &ctx) override;
+
+  Result<Sourced<ArtworkRef>>
+  resolve_playlist_artwork(const PlaylistRef &ref,
+                           const CallContext &ctx) override;
 
   Result<Sourced<Playlist>>
   create_playlist(const std::string &library_id, const std::string &name,
@@ -505,6 +549,103 @@ PlaylistDirectoryImpl::list_playlists(const PageRequest &page,
     output.next_cursor = encode_cursor(state);
   }
   return Result<RoutedPage<PlaylistSummary>>::success(std::move(output));
+}
+
+Result<Sourced<Page<Playlist>>>
+PlaylistDirectoryImpl::list_library_playlists(const std::string &library_id,
+                                              const PageRequest &page,
+                                              const CallContext &ctx) {
+  using R = Result<Sourced<Page<Playlist>>>;
+  if (library_id.empty()) {
+    return R::failure(
+        Error::make(ErrorCode::InvalidRequest, "library id is required"));
+  }
+  if (registry_ == nullptr) {
+    return R::failure(Error::make(ErrorCode::ProviderUnavailable,
+                                  "library registry is not configured"));
+  }
+
+  const std::int64_t started = current_ms();
+  auto lease = registry_->acquire(library_id, CapabilityId::PlaylistRead,
+                                  started, ctx);
+  if (!lease.ok()) {
+    return R::failure(lease.error());
+  }
+  auto reader = lease.value().library()->capability<PlaylistReader>();
+  if (!reader.has_value()) {
+    Error error = Error::make(ErrorCode::Unsupported, "no playlist reader");
+    error.library_id = library_id;
+    lease.value().finish(error);
+    return R::failure(std::move(error));
+  }
+  auto result = reader->get().list_playlists(page, ctx);
+  if (!result.ok()) {
+    lease.value().finish(result.error());
+    return R::failure(result.error());
+  }
+  lease.value().finish(std::nullopt);
+  return R::success(sourced_playlist_page(std::move(result).value(), library_id,
+                                          current_ms() - started));
+}
+
+Result<Sourced<ArtworkRef>>
+PlaylistDirectoryImpl::resolve_playlist_artwork(const PlaylistRef &ref,
+                                                const CallContext &ctx) {
+  if (ref.entity_type != EntityType::Playlist) {
+    return Result<Sourced<ArtworkRef>>::failure(
+        Error::make(ErrorCode::InvalidRequest, "invalid playlist reference"));
+  }
+  if (media_router_ == nullptr) {
+    return Result<Sourced<ArtworkRef>>::failure(Error::make(
+        ErrorCode::ProviderUnavailable, "media router is not configured"));
+  }
+
+  // 库内歌单没有独立封面字段：返回歌单自身描述符，交给既有的单源字节
+  // 解析链路。这样上游错误码（如 503）不会被描述符解析吞成 NotFound。
+  if (!ref.library_id.empty()) {
+    ArtworkRef artwork;
+    artwork.owner = ref;
+    return Result<Sourced<ArtworkRef>>::success(
+        sourced_artwork(std::move(artwork), ref));
+  }
+
+  if (store_ == nullptr) {
+    return Result<Sourced<ArtworkRef>>::failure(Error::make(
+        ErrorCode::ProviderUnavailable, "global playlist storage is not set"));
+  }
+  auto stored = store_->get(ref.entity_id);
+  if (!stored.ok()) {
+    return Result<Sourced<ArtworkRef>>::failure(stored.error());
+  }
+
+  const auto resolve_owner =
+      [&](const SourceRef &owner) -> std::optional<Sourced<ArtworkRef>> {
+    if (owner.library_id.empty() || !can_own_artwork(owner.entity_type)) {
+      return std::nullopt;
+    }
+    auto artwork = media_router_->resolve_artwork(owner, ctx);
+    if (!artwork.ok()) {
+      return std::nullopt;
+    }
+    return std::move(artwork).value();
+  };
+
+  // 先认持久化的描述符；失效再按曲目顺序回退。读取不修改存储。
+  if (!stored.value().artwork_ref.empty()) {
+    const auto parsed = parse_ref(stored.value().artwork_ref);
+    if (parsed) {
+      if (auto artwork = resolve_owner(*parsed)) {
+        return Result<Sourced<ArtworkRef>>::success(std::move(*artwork));
+      }
+    }
+  }
+  for (const playlist::StoredSong &song : stored.value().songs) {
+    if (auto artwork = resolve_owner(song.ref)) {
+      return Result<Sourced<ArtworkRef>>::success(std::move(*artwork));
+    }
+  }
+  return Result<Sourced<ArtworkRef>>::failure(
+      Error::make(ErrorCode::NotFound, "playlist artwork not found"));
 }
 
 Result<Sourced<Playlist>>
