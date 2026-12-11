@@ -341,7 +341,8 @@ private:
     return result;
   }
 
-  Result<Playlist> load_global(const std::string &id);
+  Result<Playlist> load_global(const std::string &id, const CallContext &ctx,
+                                bool hydrate_metadata);
 
   std::shared_ptr<LibraryRegistry> registry_;
   std::shared_ptr<playlist::IPlaylistStore> store_;
@@ -433,7 +434,9 @@ resolve_tracks(const std::shared_ptr<LibraryRegistry> &registry,
 
 } // namespace
 
-Result<Playlist> PlaylistDirectoryImpl::load_global(const std::string &id) {
+Result<Playlist> PlaylistDirectoryImpl::load_global(const std::string &id,
+                                                  const CallContext &ctx,
+                                                  bool hydrate_metadata) {
   if (store_ == nullptr) {
     return Result<Playlist>::failure(Error::make(
         ErrorCode::ProviderUnavailable, "global playlist storage is not set"));
@@ -448,16 +451,25 @@ Result<Playlist> PlaylistDirectoryImpl::load_global(const std::string &id) {
   out.description = stored.value().description;
   out.tracks.reserve(stored.value().songs.size());
   for (const playlist::StoredSong &song : stored.value().songs) {
-    Track track = stored_track(song);
-    // 封面不落盘：按曲目引用尽力解析，失败就留空，不让整个歌单失败。
-    if (media_router_ != nullptr && !track.ref.entity_id.empty() &&
-        !track.ref.library_id.empty()) {
-      auto artwork = media_router_->resolve_artwork(track.ref, {});
-      if (artwork.ok()) {
-        track.artwork = artwork.value().value;
+    if (hydrate_metadata && ctx.stopped()) {
+      return Result<Playlist>::failure(ctx.stop_error());
+    }
+    // 歌单只保存曲目快照；读歌单时按曲目引用补全实时元数据（含 album /
+    // artist ref 和封面 owner），查询失败时退回快照，不让整个歌单失败。
+    // 写操作返回的播放列表只用于回执，按快照拼装即可，避免一次写请求
+    // 触发整单元数据查询。
+    if (hydrate_metadata && media_router_ != nullptr &&
+        !song.ref.entity_id.empty() && !song.ref.library_id.empty()) {
+      auto got = media_router_->get_track(song.ref, ctx);
+      if (ctx.stopped()) {
+        return Result<Playlist>::failure(ctx.stop_error());
+      }
+      if (got.ok()) {
+        out.tracks.push_back(got.value().value);
+        continue;
       }
     }
-    out.tracks.push_back(std::move(track));
+    out.tracks.push_back(stored_track(song));
   }
   return Result<Playlist>::success(std::move(out));
 }
@@ -717,7 +729,7 @@ PlaylistDirectoryImpl::get_playlist(const PlaylistRef &ref,
         Error::make(ErrorCode::InvalidRequest, "invalid playlist reference"));
   }
   if (ref.library_id.empty()) {
-    auto loaded = load_global(ref.entity_id);
+    auto loaded = load_global(ref.entity_id, ctx, true);
     if (!loaded.ok()) {
       return Result<Sourced<Playlist>>::failure(loaded.error());
     }
@@ -845,7 +857,7 @@ PlaylistDirectoryImpl::add_tracks(const PlaylistRef &ref,
     if (!added.ok()) {
       return Result<Sourced<Playlist>>::failure(added.error());
     }
-    auto loaded = load_global(added.value().id);
+    auto loaded = load_global(added.value().id, ctx, false);
     if (!loaded.ok()) {
       return Result<Sourced<Playlist>>::failure(loaded.error());
     }
@@ -873,7 +885,7 @@ PlaylistDirectoryImpl::remove_tracks(const PlaylistRef &ref,
     if (!removed.ok()) {
       return Result<Sourced<Playlist>>::failure(removed.error());
     }
-    auto loaded = load_global(removed.value().id);
+    auto loaded = load_global(removed.value().id, ctx, false);
     if (!loaded.ok()) {
       return Result<Sourced<Playlist>>::failure(loaded.error());
     }
@@ -900,7 +912,7 @@ PlaylistDirectoryImpl::move_track(const PlaylistRef &ref, std::size_t from,
     if (!moved.ok()) {
       return Result<Sourced<Playlist>>::failure(moved.error());
     }
-    auto loaded = load_global(moved.value().id);
+    auto loaded = load_global(moved.value().id, ctx, false);
     if (!loaded.ok()) {
       return Result<Sourced<Playlist>>::failure(loaded.error());
     }
@@ -979,7 +991,7 @@ PlaylistDirectoryImpl::update_playlist(const PlaylistRef &ref,
   if (!updated.ok()) {
     return Result<Sourced<Playlist>>::failure(updated.error());
   }
-  auto loaded = load_global(updated.value().id);
+  auto loaded = load_global(updated.value().id, ctx, false);
   if (!loaded.ok()) {
     return Result<Sourced<Playlist>>::failure(loaded.error());
   }
