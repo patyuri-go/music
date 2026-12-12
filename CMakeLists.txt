@@ -102,6 +102,7 @@ endfunction()
 musicd_component(core core
   ./src/core/src/config.cpp
   ./src/core/src/config_store.cpp
+  ./src/core/src/config_file.cpp
   ./src/core/src/json_util.cpp
   ./src/core/src/mime.cpp
   ./src/core/src/task_pool.cpp
@@ -189,6 +190,7 @@ target_link_libraries(playlist
 
 musicd_component(providers_netease_api providers/netease/api
   ./src/providers/netease/api/src/transport.cpp
+  ./src/providers/netease/api/src/cookie.cpp
   ./src/providers/netease/api/src/ids.cpp
   ./src/providers/netease/api/src/client.cpp
 )

@@ -142,8 +142,7 @@ private:
                  const PlaylistRef &ref, const CallContext &ctx) const;
 
   // 登录态快照：只用于把 fee==1 翻译成 playable/restriction。
-  std::optional<api_enhanced::NeteaseLoginStatus> login_snapshot() const;
-  bool member_active() const;
+
 
   // 按 owner 类型取封面 URL：专辑/艺术家一次请求，曲目走 song/detail。
   // 上游失败原样上报；没有封面（或实体不支持）返回 NotFound。
@@ -163,7 +162,7 @@ private:
 
   mutable std::mutex mutex_;
   HealthSnapshot health_;
-  std::optional<api_enhanced::NeteaseLoginStatus> login_;
+
 };
 
 // 构造网易云库：建 transport + client，探测登录状态并落入初始健康。

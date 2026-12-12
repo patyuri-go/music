@@ -4,10 +4,20 @@
 #include "core/config.h"
 #include "core/error.h"
 
+#include <functional>
 #include <memory>
 #include <vector>
 
 namespace config {
+
+// 配置持久化接口。save() 只负责把快照交给实现；磁盘错误由实现异步记录，
+// 不阻塞触发方。没有配置持久化器时，ConfigStore 返回 Unsupported。
+class IConfigPersister {
+public:
+  virtual ~IConfigPersister() = default;
+
+  virtual musicd::Status save(std::shared_ptr<const Config> config) = 0;
+};
 
 // 配置读接口。
 //
@@ -101,23 +111,49 @@ public:
   apply(const std::vector<LibraryPriorityConfig> &next) = 0;
 };
 
-// 内存配置存储的接口束。五个指针指向同一个底层实现，共享同一份快照；
+// 网易云库配置的节级视图。目标始终是当前唯一启用的 netease 库；没有启用
+// 的网易云库时 get/update/save 统一返回 NotFound。
+//
+// 契约：
+//   - get() 返回当前配置副本；
+//   - update() 在锁内复制整份配置、应用回调、校验并原子替换。回调不得修改
+//     id / enabled，否则返回 InvalidRequest；返回 true 表示有字段真的变化；
+//   - update() 成功后同步重建该库的 options_json；
+//   - save() 通过注入的 IConfigPersister 持久化当前快照；未注入时返回
+//     Unsupported。save() 不自动调用，由需要持久化的调用方显式触发。
+class INeteaseConfig {
+public:
+  virtual ~INeteaseConfig() = default;
+
+  virtual musicd::Result<NeteaseConfig> get() const = 0;
+
+  virtual musicd::Result<bool>
+  update(std::function<void(NeteaseConfig &)> mutate) = 0;
+
+  virtual musicd::Status save() const = 0;
+};
+
+// 内存配置存储的接口束。六个指针指向同一个底层实现，共享同一份快照；
 // 调用方按需取用，不要假设它们各自独立。
 //
-// 实现类型对调用方不可见。store 不负责持久化，也不读写 config::get() 或
-// config.json，适合作为运行期状态由组合根持有。
+// 实现类型对调用方不可见。store 自身不读写 config::get()；持久化通过注入
+// 的 IConfigPersister 完成，适合作为运行期状态由组合根持有。
 struct ConfigStore {
   std::shared_ptr<IConfigReader> reader;
   std::shared_ptr<IConfigWriter> writer;
   std::shared_ptr<IPlaylistConfig> playlist;
   std::shared_ptr<ILibrariesConfig> libraries;
   std::shared_ptr<ILibraryPriorityConfig> priority;
+  std::shared_ptr<INeteaseConfig> netease;
 };
 
 // 创建内存配置存储。initial.libraries 必须非空，且 libraries /
 // library_priority / playlist_cache 三节必须通过校验；否则抛
-// std::invalid_argument。
-ConfigStore make_config_store(Config initial);
+// std::invalid_argument。persister 可为空，此时 netease->save() 返回
+// Unsupported。
+ConfigStore
+make_config_store(Config initial,
+                  std::shared_ptr<IConfigPersister> persister = nullptr);
 
 } // namespace config
 

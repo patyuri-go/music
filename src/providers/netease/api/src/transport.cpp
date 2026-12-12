@@ -92,12 +92,12 @@ public:
       : client_(std::move(client)), path_prefix_(std::move(path_prefix)),
         timeout_ms_(timeout_ms) {}
 
-  media_library::Result<std::string> get(
+  media_library::Result<NeteaseResponse> get(
       const std::string &path,
       const std::vector<std::pair<std::string, std::string>> &query,
       const media_library::CallContext &ctx) override {
     if (ctx.stopped()) {
-      return media_library::Result<std::string>::failure(ctx.stop_error());
+      return media_library::Result<NeteaseResponse>::failure(ctx.stop_error());
     }
 
     std::int64_t timeout_ms = timeout_ms_ > 0 ? timeout_ms_ : 0;
@@ -106,7 +106,7 @@ public:
       const std::int64_t left = *deadline - monotonic_ms();
       if (left <= 0) {
         ctx.stopped();
-        return media_library::Result<std::string>::failure(ctx.stop_error());
+        return media_library::Result<NeteaseResponse>::failure(ctx.stop_error());
       }
       // 单次上游超时与整请求预算取较早者：不能拿 30s 去赌只剩 2s 的预算。
       if (timeout_ms <= 0 || left < timeout_ms) {
@@ -123,13 +123,14 @@ public:
     const http_client::Response response =
         client_->request("GET", target, {}, std::string(), cancelled, timeout_ms);
     if (response.status == 0 && ctx.stopped()) {
-      return media_library::Result<std::string>::failure(ctx.stop_error());
+      return media_library::Result<NeteaseResponse>::failure(ctx.stop_error());
     }
     if (response.status != 200) {
-      return media_library::Result<std::string>::failure(
+      return media_library::Result<NeteaseResponse>::failure(
           http_error(response.status, path));
     }
-    return media_library::Result<std::string>::success(response.body);
+    return media_library::Result<NeteaseResponse>::success(
+        NeteaseResponse{response.body, response.set_cookie});
   }
 
 private:
@@ -148,22 +149,24 @@ public:
         max_concurrency_(max_concurrency > 0 ? max_concurrency : 0),
         min_interval_ms_(min_interval_ms > 0 ? min_interval_ms : 0) {}
 
-  media_library::Result<std::string> get(
+  media_library::Result<NeteaseResponse> get(
       const std::string &path,
       const std::vector<std::pair<std::string, std::string>> &query,
       const media_library::CallContext &ctx) override {
     if (!inner_) {
-      return media_library::Result<std::string>::failure(media_library::Error::make(
-          media_library::ErrorCode::ProviderUnavailable,
-          "netease transport is not configured"));
+      return media_library::Result<NeteaseResponse>::failure(
+          media_library::Error::make(
+              media_library::ErrorCode::ProviderUnavailable,
+              "netease transport is not configured"));
     }
 
     // 两道闸门都按「真实请求」计数，所以必须在 inner_->get() 之外持锁。
     // 先等名额再等间隔：占着名额干等间隔会无谓压低并行度。
     if (!acquire_slot(ctx)) {
-      return media_library::Result<std::string>::failure(ctx.stop_error());
+      return media_library::Result<NeteaseResponse>::failure(ctx.stop_error());
     }
-    media_library::Result<std::string> result = inner_->get(path, query, ctx);
+    media_library::Result<NeteaseResponse> result =
+        inner_->get(path, query, ctx);
     release_slot();
     return result;
   }

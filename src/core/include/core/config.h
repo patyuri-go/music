@@ -215,6 +215,9 @@ struct Config {
 const Config &get();
 const Config &load(const std::string &file = "config.json");
 
+// 生成工厂使用的有效配置块 JSON。调用前应先同步 options.id / options.enabled。
+std::string library_options_json(const LibraryConfig &library);
+
 // 命令行覆盖：在 load() 之后调用，修改已加载的配置。
 void setPort(int port);
 void setJellyfinPort(int port);

@@ -32,14 +32,20 @@ struct NeteaseTransportOptions {
   std::string real_ip;
 };
 
+// 一次上游响应：body 给 JSON 解析，set_cookie 给客户端合并并回写配置。
+// 只有 HTTP 200 的 set_cookie 会被保留。
+struct NeteaseResponse {
+  std::string body;
+  std::vector<std::string> set_cookie;
+};
+
 class NeteaseTransport {
 public:
   virtual ~NeteaseTransport() = default;
 
   // path 形如 "/cloudsearch"（不含 query）。query 由本层负责 urlencode 并追加
   // timestamp（绕开 api-enhanced 的 2 分钟同 URL 缓存）。
-  // 返回 api-enhanced 的原始 JSON 文本。
-  virtual media_library::Result<std::string> get(
+  virtual media_library::Result<NeteaseResponse> get(
       const std::string &path,
       const std::vector<std::pair<std::string, std::string>> &query,
       const media_library::CallContext &ctx) = 0;
@@ -77,6 +83,7 @@ public:
     bool ok{true};
     std::string body;
     media_library::ErrorCode code{media_library::ErrorCode::ProviderUnavailable};
+    std::vector<std::string> set_cookie;
   };
 
   void set_reply(const std::string &path, Reply reply) {
@@ -92,7 +99,7 @@ public:
     return it == counts_.end() ? 0 : it->second;
   }
 
-  media_library::Result<std::string> get(
+  media_library::Result<NeteaseResponse> get(
       const std::string &path,
       const std::vector<std::pair<std::string, std::string>> &query,
       const media_library::CallContext &ctx) override {
@@ -104,14 +111,15 @@ public:
     if (it == replies_.end()) {
       media_library::Error error = media_library::Error::make(
           media_library::ErrorCode::NotFound, "fake transport has no reply");
-      return media_library::Result<std::string>::failure(std::move(error));
+      return media_library::Result<NeteaseResponse>::failure(std::move(error));
     }
     if (!it->second.ok) {
       media_library::Error error =
           media_library::Error::make(it->second.code, "fake transport failure");
-      return media_library::Result<std::string>::failure(std::move(error));
+      return media_library::Result<NeteaseResponse>::failure(std::move(error));
     }
-    return media_library::Result<std::string>::success(it->second.body);
+    return media_library::Result<NeteaseResponse>::success(
+        NeteaseResponse{it->second.body, it->second.set_cookie});
   }
 
 private:

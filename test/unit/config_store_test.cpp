@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -222,4 +223,100 @@ TEST(ConfigStoreTest, ConcurrentSnapshotAndApply) {
     reader.join();
   }
   EXPECT_FALSE(failed.load());
+}
+
+namespace {
+
+class RecordingPersister final : public config::IConfigPersister {
+public:
+  musicd::Status save(std::shared_ptr<const config::Config> config) override {
+    ++calls;
+    last = std::move(config);
+    return musicd::Status::success();
+  }
+
+  int calls = 0;
+  std::shared_ptr<const config::Config> last;
+};
+
+} // namespace
+
+TEST(NeteaseConfigTest, GetTargetsEnabledLibrary) {
+  auto store = config::make_config_store(two_library_config());
+
+  auto result = store.netease->get();
+  ASSERT_TRUE(result.ok());
+  EXPECT_EQ(result.value().id, "netease-main");
+  EXPECT_TRUE(result.value().enabled);
+  EXPECT_NE(result.value().options_json.find("\"type\":\"netease\""),
+            std::string::npos);
+}
+
+TEST(NeteaseConfigTest, GetAndSaveReturnNotFoundWithoutEnabledLibrary) {
+  auto store = config::make_config_store(base_config());
+
+  auto got = store.netease->get();
+  ASSERT_FALSE(got.ok());
+  EXPECT_EQ(got.error().code, musicd::ErrorCode::NotFound);
+
+  auto saved = store.netease->save();
+  ASSERT_FALSE(saved.ok());
+  EXPECT_EQ(saved.error().code, musicd::ErrorCode::NotFound);
+}
+
+TEST(NeteaseConfigTest, SaveWithoutPersisterIsUnsupported) {
+  auto store = config::make_config_store(two_library_config());
+  auto saved = store.netease->save();
+  ASSERT_FALSE(saved.ok());
+  EXPECT_EQ(saved.error().code, musicd::ErrorCode::Unsupported);
+}
+
+TEST(NeteaseConfigTest, UpdateChangesCookieAndRegeneratesOptionsJson) {
+  auto persister = std::make_shared<RecordingPersister>();
+  auto store = config::make_config_store(two_library_config(), persister);
+
+  auto changed = store.netease->update(
+      [](config::NeteaseConfig &config) { config.cookie = "MUSIC_U=abc"; });
+  ASSERT_TRUE(changed.ok());
+  EXPECT_TRUE(changed.value());
+  EXPECT_EQ(store.netease->get().value().cookie, "MUSIC_U=abc");
+  EXPECT_NE(store.netease->get().value().options_json.find(
+                "\"cookie\":\"MUSIC_U=abc\""),
+            std::string::npos);
+
+  ASSERT_TRUE(store.netease->save().ok());
+  ASSERT_EQ(persister->calls, 1);
+  ASSERT_NE(persister->last, nullptr);
+  const auto &snapshot = *persister->last;
+  ASSERT_EQ(snapshot.libraries.size(), 2u);
+  const auto &netease = std::get<config::NeteaseConfig>(
+      snapshot.libraries[1].options);
+  EXPECT_EQ(netease.cookie, "MUSIC_U=abc");
+  EXPECT_NE(netease.options_json.find("\"cookie\":\"MUSIC_U=abc\""),
+            std::string::npos);
+}
+
+TEST(NeteaseConfigTest, UpdateWithoutChangeReturnsFalseAndDoesNotSave) {
+  auto persister = std::make_shared<RecordingPersister>();
+  auto store = config::make_config_store(two_library_config(), persister);
+
+  auto changed = store.netease->update([](config::NeteaseConfig &) {});
+  ASSERT_TRUE(changed.ok());
+  EXPECT_FALSE(changed.value());
+  EXPECT_EQ(persister->calls, 0);
+}
+
+TEST(NeteaseConfigTest, UpdateRejectsIdentityChanges) {
+  auto store = config::make_config_store(two_library_config());
+
+  auto changed = store.netease->update(
+      [](config::NeteaseConfig &config) { config.id = "other"; });
+  ASSERT_FALSE(changed.ok());
+  EXPECT_EQ(changed.error().code, musicd::ErrorCode::InvalidRequest);
+
+  changed = store.netease->update(
+      [](config::NeteaseConfig &config) { config.enabled = false; });
+  ASSERT_FALSE(changed.ok());
+  EXPECT_EQ(changed.error().code, musicd::ErrorCode::InvalidRequest);
+  EXPECT_TRUE(store.netease->get().value().enabled);
 }

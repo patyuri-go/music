@@ -71,18 +71,27 @@ void setCommonOptions(CURL *handle, const Url &base) {
   }
 }
 
+struct HeaderSink {
+  std::map<std::string, std::string> headers;
+  std::vector<std::string> set_cookie;
+};
+
 std::size_t header_cb(char *buffer, std::size_t size, std::size_t count,
                       void *user) {
   const std::size_t total = size * count;
-  auto *headers = static_cast<std::map<std::string, std::string> *>(user);
+  auto *sink = static_cast<HeaderSink *>(user);
   std::string line(buffer, total);
   while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) {
     line.pop_back();
   }
   const std::size_t colon = line.find(':');
   if (colon != std::string::npos) {
-    (*headers)[lower(trim(line.substr(0, colon)))] =
-        trim(line.substr(colon + 1));
+    const std::string key = lower(trim(line.substr(0, colon)));
+    const std::string value = trim(line.substr(colon + 1));
+    sink->headers[key] = value;
+    if (key == "set-cookie") {
+      sink->set_cookie.push_back(value);
+    }
   }
   return total;
 }
@@ -340,9 +349,10 @@ Response Client::request(const std::string &method, const std::string &path,
     curl_easy_setopt(handle, CURLOPT_POSTFIELDSIZE,
                      static_cast<long>(body.size()));
   }
+  HeaderSink header_sink;
   curl_easy_setopt(handle, CURLOPT_HTTPHEADER, headers);
   curl_easy_setopt(handle, CURLOPT_HEADERFUNCTION, header_cb);
-  curl_easy_setopt(handle, CURLOPT_HEADERDATA, &out.headers);
+  curl_easy_setopt(handle, CURLOPT_HEADERDATA, &header_sink);
   curl_easy_setopt(handle, CURLOPT_WRITEFUNCTION, append_cb);
   curl_easy_setopt(handle, CURLOPT_WRITEDATA, &out.body);
   setCommonOptions(handle, base_);
@@ -364,6 +374,8 @@ Response Client::request(const std::string &method, const std::string &path,
     curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &status);
     out.status = status;
   }
+  out.headers = std::move(header_sink.headers);
+  out.set_cookie = std::move(header_sink.set_cookie);
   if (headers != nullptr) {
     curl_slist_free_all(headers);
   }

@@ -14,6 +14,8 @@ struct Response {
   long status = 0;
   std::string body;
   std::map<std::string, std::string> headers;
+  // 多条 Set-Cookie 不能进 map：同名 key 会互相覆盖。按服务端顺序保留原文。
+  std::vector<std::string> set_cookie;
   std::string header(const std::string &key) const;
 };
 

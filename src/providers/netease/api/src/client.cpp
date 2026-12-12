@@ -2,11 +2,14 @@
 
 #include <json/json.h>
 
+#include "core/config_store.h"
 #include "core/json_util.h"
+#include "providers/netease/api/cookie.h"
 
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
+#include <iostream>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -15,6 +18,11 @@
 
 namespace api_enhanced {
 namespace {
+
+bool carries_cookie(const std::string &path) {
+  return path == "/song/url/v1" || path == "/cloudsearch" ||
+         path == "/login/status";
+}
 
 media_library::Error invalid_json(const std::string &path) {
   return media_library::Error::make(
@@ -328,14 +336,41 @@ NeteaseClient::get_json(const std::string &path,
   }
 
   // 凭据与 realIP 由本层注入，transport 只管拼 URL 发请求。
-  if (!options_.cookie.empty()) {
-    query.emplace_back("cookie", options_.cookie);
+  // 只有白名单端点携带 cookie；每次请求都从配置接口取最新值，保证
+  // Set-Cookie 更新后立即生效。
+  std::string cookie = options_.cookie;
+  if (options_.netease_config != nullptr) {
+    const auto current = options_.netease_config->get();
+    if (current.ok()) {
+      cookie = current.value().cookie;
+    }
+  }
+  if (carries_cookie(path) && !cookie.empty()) {
+    query.emplace_back("cookie", cookie);
   }
   if (!options_.real_ip.empty()) {
     query.emplace_back("realIP", options_.real_ip);
   }
 
-  return transport_->get(path, query, ctx);
+  auto response = transport_->get(path, query, ctx);
+  if (!response.ok()) {
+    return media_library::Result<std::string>::failure(response.error());
+  }
+  const NeteaseResponse &payload = response.value();
+  if (carries_cookie(path) && !payload.set_cookie.empty() &&
+      options_.netease_config != nullptr) {
+    const std::string merged = merge_cookie(cookie, payload.set_cookie);
+    auto updated = options_.netease_config->update(
+        [&merged](config::NeteaseConfig &config) { config.cookie = merged; });
+    if (updated.ok() && updated.value()) {
+      const auto saved = options_.netease_config->save();
+      if (!saved.ok()) {
+        std::cerr << "[netease] cookie 保存失败: " << saved.error().message
+                  << "\n";
+      }
+    }
+  }
+  return media_library::Result<std::string>::success(payload.body);
 }
 
 media_library::Result<NeteaseLoginStatus>

@@ -49,11 +49,11 @@ TEST(HttpTransportInjection, FactoryUsesInjectedTransport) {
   auto transport = api_enhanced::make_http_transport(options, fake);
   ASSERT_NE(transport, nullptr);
 
-  const media_library::Result<std::string> result =
+  const media_library::Result<api_enhanced::NeteaseResponse> result =
       transport->get("/login/status", {}, media_library::CallContext{});
 
   ASSERT_TRUE(result.ok()) << result.error().message;
-  EXPECT_EQ(result.value(), R"({"code":200})");
+  EXPECT_EQ(result.value().body, R"({"code":200})");
   EXPECT_EQ(fake->calls, 1);
   EXPECT_EQ(fake->last_method, "GET");
   // 路径前缀来自 api_base，query 由 transport 负责拼。
@@ -70,9 +70,10 @@ TEST(HttpTransportInjection, InjectedTransportAllowsEmptyApiBase) {
   auto transport = api_enhanced::make_http_transport(options, fake);
   ASSERT_NE(transport, nullptr);
 
-  const media_library::Result<std::string> result =
+  const media_library::Result<api_enhanced::NeteaseResponse> result =
       transport->get("/login/status", {}, media_library::CallContext{});
   ASSERT_TRUE(result.ok()) << result.error().message;
+  EXPECT_EQ(result.value().body, R"({"code":200})");
   EXPECT_EQ(fake->last_path.rfind("/login/status?", 0), 0u)
       << fake->last_path;
 }

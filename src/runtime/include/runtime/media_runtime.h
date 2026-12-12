@@ -17,6 +17,10 @@
 #include <string>
 #include <vector>
 
+namespace config {
+class INeteaseConfig;
+}
+
 namespace media_library {
 
 // 一个待创建的库。组合根的注册路径只认这个结构，不认识具体库类型。
@@ -59,6 +63,9 @@ struct MediaRuntimeOptions {
   std::vector<LibrarySetup> libraries;
   std::vector<PriorityOrder> orders;
   CacheLibraryOptions cache;
+  // 网易云运行期配置接口。为空时客户端退回 options_json 里的 cookie，
+  // 方便测试和离线路由。
+  std::shared_ptr<config::INeteaseConfig> netease_config;
 };
 
 // 把配置层的媒体库清单与方面优先级转换为运行期装配参数。

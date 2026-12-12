@@ -1,4 +1,5 @@
 #include "core/config.h"
+#include "core/config_file.h"
 #include "core/config_store.h"
 #include <json/json.h>
 
@@ -538,7 +539,9 @@ int main(int argc, char *argv[]) {
 
   config::ConfigStore config_store;
   try {
-    config_store = config::make_config_store(cfg);
+    auto persister =
+        std::make_shared<config::FileConfigPersister>(config_file);
+    config_store = config::make_config_store(cfg, std::move(persister));
   } catch (const std::exception &e) {
     std::cerr << "[fatal] 配置存储初始化失败: " << e.what() << std::endl;
     return 1;
@@ -627,6 +630,7 @@ int main(int argc, char *argv[]) {
   }
   media_library::MediaRuntimeOptions runtime_options =
       std::move(built).value();
+  runtime_options.netease_config = config_store.netease;
 
   std::unique_ptr<media_library::MediaRuntime> media_runtime;
   try {

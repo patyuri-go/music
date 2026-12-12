@@ -33,6 +33,9 @@ add_executable(unit_tests
   ./http_transport_injection_test.cpp
   ./metadata_cache_test.cpp
   ./config_store_test.cpp
+  ./config_file_test.cpp
+  ./cookie_test.cpp
+  ./netease_cookie_test.cpp
   ./media_runtime_options_test.cpp
   ./component_headers_test.cpp
 )

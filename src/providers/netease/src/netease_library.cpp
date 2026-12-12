@@ -303,24 +303,11 @@ void NeteaseLibrary::close() noexcept {
   std::lock_guard<std::mutex> lock(mutex_);
   client_.reset();
   metadata_cache_.reset();
-  login_.reset();
 }
 
 HealthSnapshot NeteaseLibrary::health() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return health_;
-}
-
-std::optional<api_enhanced::NeteaseLoginStatus>
-NeteaseLibrary::login_snapshot() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return login_;
-}
-
-bool NeteaseLibrary::member_active() const {
-  const auto login = login_snapshot();
-  // vipType：0 普通用户；>0 是音乐包/畅听包等付费身份。
-  return login.has_value() && login->authenticated && login->vip_type > 0;
 }
 
 void NeteaseLibrary::probe_health(const CallContext &ctx) {
@@ -331,7 +318,6 @@ void NeteaseLibrary::probe_health(const CallContext &ctx) {
     client = client_;
   }
 
-  std::optional<api_enhanced::NeteaseLoginStatus> login;
   // 探测失败不是构造失败：把库标成不可用后照常注册，列表里仍能看到它。
   if (client == nullptr) {
     health.state = HealthState::Unavailable;
@@ -341,21 +327,17 @@ void NeteaseLibrary::probe_health(const CallContext &ctx) {
     if (!status.ok()) {
       health.state = HealthState::Unavailable;
       health.reason = status.error().code;
+    } else if (status.value().authenticated) {
+      health.state = HealthState::Ok;
     } else {
-      login = status.value();
-      if (status.value().authenticated) {
-        health.state = HealthState::Ok;
-      } else {
-        // 匿名也能搜索、拿公开歌单、播免费曲，所以不是故障。
-        health.state = HealthState::Unauthenticated;
-        health.reason = ErrorCode::AuthRequired;
-      }
+      // 匿名也能搜索、拿公开歌单、播免费曲，所以不是故障。
+      health.state = HealthState::Unauthenticated;
+      health.reason = ErrorCode::AuthRequired;
     }
   }
 
   std::lock_guard<std::mutex> lock(mutex_);
   health_ = health;
-  login_ = std::move(login);
 }
 
 Track NeteaseLibrary::track_from_song(
@@ -406,16 +388,12 @@ Track NeteaseLibrary::track_from_song(
   // 歌词按需拉取，这里只声明「有」。
   track.lyrics_available = true;
 
-  // §4.6：限制是限制，故障是故障。只有 fee==4（需购买专辑）与
-  // fee==1 且非会员才是「不可播」。
+  // §4.6：限制是限制，故障是故障。只有 fee==4（需购买专辑）是「不可播」；
+  // 会员门槛交给上游直链结果，客户端不再根据本地会员状态拒绝。
   if (song.fee == 4) {
     track.playable = false;
     track.restrictions.push_back(
         Restriction{RestrictionCode::CopyrightUnavailable, "需购买专辑"});
-  } else if (song.fee == 1 && !member_active()) {
-    track.playable = false;
-    track.restrictions.push_back(
-        Restriction{RestrictionCode::VipRequired, "需要会员"});
   }
   return track;
 }
@@ -1117,14 +1095,6 @@ NeteaseLibrary::resolve_playback(const TrackRef &ref, StreamIntent intent,
     error.restriction = url.value().fee == 1
                             ? RestrictionCode::VipRequired
                             : RestrictionCode::CopyrightUnavailable;
-    return R::failure(std::move(error));
-  }
-
-  // §4.6：VIP 曲 + 非会员 = 不可播；试听直链仍按拒绝处理。
-  if (url.value().free_trial && url.value().fee == 1 && !member_active()) {
-    Error error = Error::make(ErrorCode::PermissionDenied,
-                              "netease track requires a vip membership");
-    error.restriction = RestrictionCode::VipRequired;
     return R::failure(std::move(error));
   }
 

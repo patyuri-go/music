@@ -167,7 +167,7 @@ public:
       std::shared_ptr<api_enhanced::NeteaseTransport> inner)
       : inner_(std::move(inner)) {}
 
-  media_library::Result<std::string>
+  media_library::Result<api_enhanced::NeteaseResponse>
   get(const std::string &path,
       const std::vector<std::pair<std::string, std::string>> &query,
       const media_library::CallContext &ctx) override {

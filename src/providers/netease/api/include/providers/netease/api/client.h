@@ -11,11 +11,18 @@
 #include <string>
 #include <vector>
 
+namespace config {
+class INeteaseConfig;
+} // namespace config
+
 namespace api_enhanced {
 
 struct NeteaseClientOptions {
   // 明文凭据：随每次请求透传，绝不写日志、错误或响应。
   std::string cookie;
+  // 非空时每次白名单请求从这里读最新 cookie；cookie 字段仅作为测试/live
+  // 场景的 fallback。
+  std::shared_ptr<config::INeteaseConfig> netease_config;
   // 可选：透传 realIP。
   std::string real_ip;
   std::string default_level{"exhigh"};

@@ -88,8 +88,9 @@ create_local_library(const LibrarySpec &spec,
 }
 
 Result<std::shared_ptr<Library>>
-create_netease_library(const LibrarySpec &spec,
-                       std::shared_ptr<IMetadataCache> metadata_cache) {
+create_netease_library(
+    const LibrarySpec &spec, std::shared_ptr<IMetadataCache> metadata_cache,
+    std::shared_ptr<config::INeteaseConfig> netease_config) {
   const auto parsed = json_util::parse(spec.options_json);
   if (!parsed.has_value() || !parsed->isObject()) {
     return Result<std::shared_ptr<Library>>::failure(Error::make(
@@ -111,6 +112,7 @@ create_netease_library(const LibrarySpec &spec,
   transport.real_ip = json_util::string_or(options, "real_ip", {});
 
   api_enhanced::NeteaseClientOptions client;
+  client.netease_config = std::move(netease_config);
   client.cookie = json_util::string_or(options, "cookie", {});
   client.real_ip = json_util::string_or(options, "real_ip", {});
   client.default_level = json_util::string_or(
@@ -274,14 +276,16 @@ MediaRuntime::MediaRuntime(const MediaRuntimeOptions &options) {
   next->registry = make_library_registry();
 
   const std::shared_ptr<IMetadataCache> metadata_cache = next->metadata_cache;
+  const std::shared_ptr<config::INeteaseConfig> netease_config =
+      options.netease_config;
   const std::map<PlatformKind, LibraryFactory> factories = {
       {PlatformKind::Local,
        [metadata_cache](const LibrarySpec &spec) {
          return create_local_library(spec, metadata_cache);
        }},
       {PlatformKind::NetEase,
-       [metadata_cache](const LibrarySpec &spec) {
-         return create_netease_library(spec, metadata_cache);
+       [metadata_cache, netease_config](const LibrarySpec &spec) {
+         return create_netease_library(spec, metadata_cache, netease_config);
        }},
   };
 

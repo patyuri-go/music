@@ -164,19 +164,49 @@ musicd::Status validate_playlist_cache(const PlaylistCacheConfig &config) {
   return musicd::Status::success();
 }
 
-// 让每个库的 options.id 与 LibraryConfig::id 保持一致，并让 netease 的
-// options.enabled 跟随 LibraryConfig::enabled。配置镜像已删除。
+// 让每个库的 options.id 与 LibraryConfig::id 保持一致，让 netease 的
+// options.enabled 跟随 LibraryConfig::enabled，并重建工厂用的 options_json。
 void sync_library_options(Config &config) {
   for (auto &library : config.libraries) {
     if (library.type == "local") {
       auto &options = std::get<LocalLibraryConfig>(library.options);
       options.id = library.id;
+      options.options_json = library_options_json(library);
     } else {
       auto &options = std::get<NeteaseConfig>(library.options);
       options.id = library.id;
       options.enabled = library.enabled;
+      options.options_json = library_options_json(library);
     }
   }
+}
+
+bool same_netease(const NeteaseConfig &a, const NeteaseConfig &b) {
+  return a.id == b.id && a.enabled == b.enabled && a.api_base == b.api_base &&
+         a.cookie == b.cookie && a.default_level == b.default_level &&
+         a.uid == b.uid && a.timeout_ms == b.timeout_ms &&
+         a.metadata_ttl_ms == b.metadata_ttl_ms &&
+         a.max_concurrency == b.max_concurrency &&
+         a.min_request_interval_ms == b.min_request_interval_ms &&
+         a.real_ip == b.real_ip;
+}
+
+NeteaseConfig *enabled_netease(Config &config) {
+  for (auto &library : config.libraries) {
+    if (library.type == "netease" && library.enabled) {
+      return &std::get<NeteaseConfig>(library.options);
+    }
+  }
+  return nullptr;
+}
+
+const NeteaseConfig *enabled_netease(const Config &config) {
+  for (const auto &library : config.libraries) {
+    if (library.type == "netease" && library.enabled) {
+      return &std::get<NeteaseConfig>(library.options);
+    }
+  }
+  return nullptr;
 }
 
 // 删掉优先级里指向已不存在库的 id，其余顺序保持不变。
@@ -202,9 +232,11 @@ class InMemoryConfigStore final : public IConfigReader,
                                   public IConfigWriter,
                                   public IPlaylistConfig,
                                   public ILibrariesConfig,
-                                  public ILibraryPriorityConfig {
+                                  public ILibraryPriorityConfig,
+                                  public INeteaseConfig {
 public:
-  explicit InMemoryConfigStore(Config initial);
+  InMemoryConfigStore(Config initial,
+                      std::shared_ptr<IConfigPersister> persister);
 
   std::shared_ptr<const Config> snapshot() const override;
   musicd::Status apply(Config next) override;
@@ -218,12 +250,20 @@ public:
   std::vector<LibraryPriorityConfig> library_priority() const override;
   musicd::Status apply(const std::vector<LibraryPriorityConfig> &next) override;
 
+  musicd::Result<NeteaseConfig> get() const override;
+  musicd::Result<bool>
+  update(std::function<void(NeteaseConfig &)> mutate) override;
+  musicd::Status save() const override;
+
 private:
   mutable std::mutex mutex_;
   std::shared_ptr<const Config> current_;
+  std::shared_ptr<IConfigPersister> persister_;
 };
 
-InMemoryConfigStore::InMemoryConfigStore(Config initial) {
+InMemoryConfigStore::InMemoryConfigStore(
+    Config initial, std::shared_ptr<IConfigPersister> persister)
+    : persister_(std::move(persister)) {
   auto status = validate_libraries(initial.libraries);
   if (!status.ok()) {
     throw std::invalid_argument(status.error().message);
@@ -323,11 +363,94 @@ InMemoryConfigStore::apply(const std::vector<LibraryPriorityConfig> &next) {
   return musicd::Status::success();
 }
 
+musicd::Result<NeteaseConfig> InMemoryConfigStore::get() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const NeteaseConfig *config = enabled_netease(*current_);
+  if (config == nullptr) {
+    return musicd::Result<NeteaseConfig>::failure(musicd::Error::make(
+        musicd::ErrorCode::NotFound, "没有启用的网易云媒体库"));
+  }
+  return musicd::Result<NeteaseConfig>::success(*config);
+}
+
+musicd::Result<bool>
+InMemoryConfigStore::update(std::function<void(NeteaseConfig &)> mutate) {
+  if (!mutate) {
+    return musicd::Result<bool>::failure(musicd::Error::make(
+        musicd::ErrorCode::InvalidRequest, "网易云配置更新回调不能为空"));
+  }
+
+  std::lock_guard<std::mutex> lock(mutex_);
+  Config next = *current_;
+  NeteaseConfig *config = enabled_netease(next);
+  if (config == nullptr) {
+    return musicd::Result<bool>::failure(musicd::Error::make(
+        musicd::ErrorCode::NotFound, "没有启用的网易云媒体库"));
+  }
+
+  NeteaseConfig before = *config;
+  try {
+    mutate(*config);
+  } catch (const std::exception &error) {
+    return musicd::Result<bool>::failure(musicd::Error::make(
+        musicd::ErrorCode::Internal,
+        std::string("网易云配置更新失败: ") + error.what()));
+  } catch (...) {
+    return musicd::Result<bool>::failure(musicd::Error::make(
+        musicd::ErrorCode::Internal, "网易云配置更新失败"));
+  }
+
+  if (config->id != before.id || config->enabled != before.enabled) {
+    return musicd::Result<bool>::failure(musicd::Error::make(
+        musicd::ErrorCode::InvalidRequest,
+        "网易云配置更新不允许修改 id / enabled"));
+  }
+  if (same_netease(before, *config)) {
+    return musicd::Result<bool>::success(false);
+  }
+
+  auto status = validate_libraries(next.libraries);
+  if (!status.ok()) {
+    return musicd::Result<bool>::failure(status.error());
+  }
+  status = validate_priority(next.library_priority, next.libraries);
+  if (!status.ok()) {
+    return musicd::Result<bool>::failure(status.error());
+  }
+  status = validate_playlist_cache(next.playlist_cache);
+  if (!status.ok()) {
+    return musicd::Result<bool>::failure(status.error());
+  }
+
+  sync_library_options(next);
+  current_ = std::make_shared<const Config>(std::move(next));
+  return musicd::Result<bool>::success(true);
+}
+
+musicd::Status InMemoryConfigStore::save() const {
+  std::shared_ptr<const Config> snapshot;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (enabled_netease(*current_) == nullptr) {
+      return musicd::Status::failure(musicd::Error::make(
+          musicd::ErrorCode::NotFound, "没有启用的网易云媒体库"));
+    }
+    if (persister_ == nullptr) {
+      return musicd::Status::failure(musicd::Error::make(
+          musicd::ErrorCode::Unsupported, "没有配置持久化器"));
+    }
+    snapshot = current_;
+  }
+  return persister_->save(std::move(snapshot));
+}
+
 } // namespace
 
-ConfigStore make_config_store(Config initial) {
-  auto impl = std::make_shared<InMemoryConfigStore>(std::move(initial));
-  return ConfigStore{impl, impl, impl, impl, impl};
+ConfigStore make_config_store(Config initial,
+                              std::shared_ptr<IConfigPersister> persister) {
+  auto impl = std::make_shared<InMemoryConfigStore>(std::move(initial),
+                                                    std::move(persister));
+  return ConfigStore{impl, impl, impl, impl, impl, impl};
 }
 
 } // namespace config

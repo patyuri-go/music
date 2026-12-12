@@ -125,6 +125,13 @@ std::string netease_options_json(const NeteaseConfig &cfg) {
 
 } // namespace
 
+std::string library_options_json(const LibraryConfig &library) {
+  if (library.type == "local") {
+    return local_options_json(std::get<LocalLibraryConfig>(library.options));
+  }
+  return netease_options_json(std::get<NeteaseConfig>(library.options));
+}
+
 const Config &get() {
   if (!g_loaded) {
     load();
@@ -764,12 +771,12 @@ const Config &load(const std::string &file) {
     if (library.type == "local") {
       auto &options = std::get<LocalLibraryConfig>(library.options);
       options.id = library.id;
-      options.options_json = local_options_json(options);
+      options.options_json = library_options_json(library);
     } else {
       auto &options = std::get<NeteaseConfig>(library.options);
       options.id = library.id;
       options.enabled = library.enabled;
-      options.options_json = netease_options_json(options);
+      options.options_json = library_options_json(library);
     }
   }
 
