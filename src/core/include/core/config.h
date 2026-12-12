@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace config {
@@ -96,6 +97,18 @@ struct LibraryPriorityConfig {
   std::vector<std::string> library_ids;
 };
 
+// 单个媒体库的配置。type 决定 options 的活动成员：
+// "local" -> LocalLibraryConfig，"netease" -> NeteaseConfig。
+// id 在整份配置内唯一；enabled=false 表示保留配置但不参与运行。
+struct LibraryConfig {
+  std::string type;
+  std::string id;
+  bool enabled{true};
+  std::variant<LocalLibraryConfig, NeteaseConfig> options;
+};
+
+using LibrariesConfig = std::vector<LibraryConfig>;
+
 // 本地 SQLite 主库。
 
 
@@ -173,6 +186,9 @@ struct Config {
   ImageCacheConfig image_cache;
   HttpStreamConfig http_stream;
   HttpApiPoolConfig http_api_pool;
+  // 媒体库配置的唯一权威来源。以下 local / netease 是迁移期兼容镜像，
+  // 由 load() 从 libraries 同步生成；新代码只读写 libraries。
+  LibrariesConfig libraries;
   LocalLibraryConfig local;
   NeteaseConfig netease;
   // 每个方面一条顺序；数组顺序无意义。未配置的方面走内建顺序。
