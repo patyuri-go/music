@@ -105,7 +105,11 @@ struct LibraryPriorityConfig {
 struct LibraryConfig {
   std::string type;
   std::string id;
+  // 必填非空；用于界面与日志展示。
+  std::string display_name;
   bool enabled{true};
+  // 0 表示使用平台默认值：local 100、netease 50。
+  int priority{0};
   std::variant<LocalLibraryConfig, NeteaseConfig> options;
 };
 
@@ -201,11 +205,8 @@ struct Config {
   ImageCacheConfig image_cache;
   HttpStreamConfig http_stream;
   HttpApiPoolConfig http_api_pool;
-  // 媒体库配置的唯一权威来源。以下 local / netease 是迁移期兼容镜像，
-  // 由 load() 从 libraries 同步生成；新代码只读写 libraries。
+  // 媒体库配置的唯一权威来源。
   LibrariesConfig libraries;
-  LocalLibraryConfig local;
-  NeteaseConfig netease;
   PlaylistCacheConfig playlist_cache;
   // 每个方面一条顺序；数组顺序无意义。未配置的方面走内建顺序。
   std::vector<LibraryPriorityConfig> library_priority;
@@ -218,12 +219,6 @@ const Config &load(const std::string &file = "config.json");
 void setPort(int port);
 void setJellyfinPort(int port);
 void setJellyfinEnabled(bool enabled);
-
-// 网易云命令行覆盖。优先级：CLI > config.json > 环境变量 > 默认值。
-void setNeteaseEnabled(bool enabled);
-void setNeteaseApi(std::string api_base);
-void setNeteaseCookie(std::string cookie);
-void setNeteaseUid(std::string uid);
 
 } // namespace config
 

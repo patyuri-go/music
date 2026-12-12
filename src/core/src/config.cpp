@@ -8,6 +8,7 @@
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_set>
 #include <utility>
 
 namespace config {
@@ -74,11 +75,6 @@ std::vector<std::string> toIdVector(const std::string &text) {
   return out;
 }
 
-bool known_aspect(const std::string &aspect) {
-  return aspect == "metadata" || aspect == "lyrics" || aspect == "stream" ||
-         aspect == "artwork" || aspect == "search";
-}
-
 void check_library_id(const std::string &id, const std::string &what) {
   if (id.empty()) {
     throw std::runtime_error(what + " 的 id 不能为空");
@@ -127,10 +123,6 @@ std::string netease_options_json(const NeteaseConfig &cfg) {
   return json_util::dump(json);
 }
 
-void refresh_netease_options_json(NeteaseConfig &cfg) {
-  cfg.options_json = netease_options_json(cfg);
-}
-
 } // namespace
 
 const Config &get() {
@@ -143,43 +135,6 @@ const Config &get() {
 const Config &load(const std::string &file) {
   Config loaded;
 
-  // 网易云：环境变量是最低优先级的一层，先落默认值，随后被 config.json 覆盖，
-  // 最后被命令行覆盖（见 setNetease*）。这样优先级天然是 CLI > 文件 > 环境变量。
-  if (const std::string value = envValue("NETEASE_ENABLED"); !value.empty()) {
-    loaded.netease.enabled = toBool(value, "NETEASE_ENABLED");
-  }
-  if (const std::string value = envValue("NETEASE_API_BASE"); !value.empty()) {
-    loaded.netease.api_base = value;
-  }
-  if (const std::string value = envValue("NETEASE_COOKIE"); !value.empty()) {
-    loaded.netease.cookie = value;
-  }
-  if (const std::string value = envValue("NETEASE_DEFAULT_LEVEL");
-      !value.empty()) {
-    loaded.netease.default_level = value;
-  }
-  if (const std::string value = envValue("NETEASE_UID"); !value.empty()) {
-    loaded.netease.uid = value;
-  }
-  if (const std::string value = envValue("NETEASE_TIMEOUT_MS"); !value.empty()) {
-    loaded.netease.timeout_ms = toInt(value, "NETEASE_TIMEOUT_MS");
-  }
-  if (const std::string value = envValue("NETEASE_METADATA_TTL_MS");
-      !value.empty()) {
-    loaded.netease.metadata_ttl_ms = toInt(value, "NETEASE_METADATA_TTL_MS");
-  }
-  if (const std::string value = envValue("NETEASE_MAX_CONCURRENCY");
-      !value.empty()) {
-    loaded.netease.max_concurrency = toInt(value, "NETEASE_MAX_CONCURRENCY");
-  }
-  if (const std::string value = envValue("NETEASE_MIN_REQUEST_INTERVAL_MS");
-      !value.empty()) {
-    loaded.netease.min_request_interval_ms =
-        toInt(value, "NETEASE_MIN_REQUEST_INTERVAL_MS");
-  }
-  if (const std::string value = envValue("NETEASE_REAL_IP"); !value.empty()) {
-    loaded.netease.real_ip = value;
-  }
 
   std::ifstream input(file);
   if (input.is_open()) {
@@ -357,121 +312,154 @@ const Config &load(const std::string &file) {
       }
     }
 
-    // 媒体库：本地库只允许一个；网易云库最多一个；出现未知 type 直接报错。
-    if (json.isMember("libraries")) {
-      const auto &libs = json["libraries"];
-      if (!libs.isArray()) {
-        throw std::runtime_error("libraries 必须是数组");
+    // 媒体库：libraries 是唯一权威来源，必须恰好包含一个 local 库。
+    if (!json.isMember("libraries")) {
+      throw std::runtime_error("配置缺少 libraries");
+    }
+    const auto &libs = json["libraries"];
+    if (!libs.isArray()) {
+      throw std::runtime_error("libraries 必须是数组");
+    }
+    loaded.libraries.clear();
+    int local_count = 0;
+    int enabled_count = 0;
+    int enabled_netease_count = 0;
+    for (const auto &item : libs) {
+      if (!item.isObject()) {
+        throw std::runtime_error("libraries 的每一项必须是对象");
       }
-      int local_count = 0;
-      int netease_count = 0;
-      for (const auto &item : libs) {
-        if (!item.isObject()) {
-          throw std::runtime_error("libraries 的每一项必须是对象");
-        }
-        const std::string type =
-            item.isMember("type") ? std::string(item["type"].asString()) : std::string{};
-        const std::string id =
-            item.isMember("id") ? std::string(item["id"].asString()) : std::string{};
-        if (type == "local") {
-          if (++local_count > 1) {
-            throw std::runtime_error("libraries 只允许一个 type=local 的本地库");
-          }
-          if (!id.empty()) {
-            loaded.local.id = id;
-          }
-          if (item.isMember("follow_symlinks")) {
-            loaded.local.follow_symlinks = item["follow_symlinks"].asBool();
-          }
-          if (item.isMember("storage_host")) {
-            loaded.local.storage_host = item["storage_host"].asString();
-          }
-          if (item.isMember("storage_port")) {
-            loaded.local.storage_port =
-                static_cast<int>(item["storage_port"].asInt64());
-          }
-          if (item.isMember("storage_scheme")) {
-            loaded.local.storage_scheme = item["storage_scheme"].asString();
-          }
-          if (item.isMember("storage_token")) {
-            loaded.local.storage_token = item["storage_token"].asString();
-          }
-          if (item.isMember("storage_timeout_ms")) {
-            loaded.local.storage_timeout_ms =
-                static_cast<int>(item["storage_timeout_ms"].asInt64());
-          }
-          if (item.isMember("storage_max_concurrent")) {
-            loaded.local.storage_max_concurrent =
-                static_cast<int>(item["storage_max_concurrent"].asInt64());
-          }
-          if (item.isMember("storage_workers")) {
-            loaded.local.storage_workers =
-                static_cast<int>(item["storage_workers"].asInt64());
-          }
-          if (item.isMember("playlist_dir")) {
-            loaded.local.playlist_dir = item["playlist_dir"].asString();
-          }
-          if (item.isMember("metadata_ttl_ms")) {
-            loaded.local.metadata_ttl_ms =
-                static_cast<int>(item["metadata_ttl_ms"].asInt64());
-          }
-        } else if (type == "netease") {
-          if (++netease_count > 1) {
-            throw std::runtime_error("libraries 最多允许一个 type=netease 的库");
-          }
-          // 出现在 libraries 里即视为启用，除非显式 enabled=false。
-          loaded.netease.enabled = true;
-          if (!id.empty()) {
-            loaded.netease.id = id;
-          }
-          if (item.isMember("enabled")) {
-            loaded.netease.enabled = item["enabled"].asBool();
-          }
-          if (item.isMember("api_base")) {
-            loaded.netease.api_base = item["api_base"].asString();
-          }
-          if (item.isMember("cookie")) {
-            loaded.netease.cookie = item["cookie"].asString();
-          }
-          if (item.isMember("default_level")) {
-            loaded.netease.default_level = item["default_level"].asString();
-          }
-          if (item.isMember("uid")) {
-            const auto &uid = item["uid"];
-            // uid 在 JSON 里可能是数字或字符串，两种都接受。
-            if (uid.isNumeric()) {
-              loaded.netease.uid = std::to_string(uid.asInt64());
-            } else if (uid.isString()) {
-              loaded.netease.uid = uid.asString();
-            }
-          }
-          if (item.isMember("timeout_ms")) {
-            loaded.netease.timeout_ms =
-                static_cast<int>(item["timeout_ms"].asInt64());
-          }
-          if (item.isMember("metadata_ttl_ms")) {
-            loaded.netease.metadata_ttl_ms =
-                static_cast<int>(item["metadata_ttl_ms"].asInt64());
-          }
-          if (item.isMember("max_concurrency")) {
-            loaded.netease.max_concurrency =
-                static_cast<int>(item["max_concurrency"].asInt64());
-          }
-          if (item.isMember("min_request_interval_ms")) {
-            loaded.netease.min_request_interval_ms =
-                static_cast<int>(item["min_request_interval_ms"].asInt64());
-          }
-          if (item.isMember("real_ip")) {
-            loaded.netease.real_ip = item["real_ip"].asString();
-          }
-        } else {
-          throw std::runtime_error("libraries 存在未知 type: " + type +
-                                   "（只支持 local / netease）");
+      const std::string type =
+          item.isMember("type") ? item["type"].asString() : std::string{};
+      const std::string id =
+          item.isMember("id") ? item["id"].asString() : std::string{};
+      const std::string display_name =
+          item.isMember("display_name") ? item["display_name"].asString()
+                                        : std::string{};
+      if (type.empty()) {
+        throw std::runtime_error("libraries 项缺少 type");
+      }
+      if (id.empty()) {
+        throw std::runtime_error("libraries 项缺少 id");
+      }
+      if (display_name.empty()) {
+        throw std::runtime_error("libraries 项缺少 display_name: " + id);
+      }
+      check_library_id(id, "libraries 项");
+
+      LibraryConfig library;
+      library.type = type;
+      library.id = id;
+      library.display_name = display_name;
+      library.enabled =
+          item.isMember("enabled") ? item["enabled"].asBool() : true;
+      library.priority = item.isMember("priority")
+                             ? static_cast<int>(item["priority"].asInt64())
+                             : 0;
+      if (library.enabled) {
+        ++enabled_count;
+        if (type == "netease") {
+          ++enabled_netease_count;
         }
       }
-      if (local_count == 0) {
-        throw std::runtime_error("libraries 必须包含一个 type=local 的本地库");
+
+      if (type == "local") {
+        ++local_count;
+        if (local_count > 1) {
+          throw std::runtime_error("libraries 只允许一个 type=local 的本地库");
+        }
+        LocalLibraryConfig options;
+        options.id = id;
+        if (item.isMember("follow_symlinks")) {
+          options.follow_symlinks = item["follow_symlinks"].asBool();
+        }
+        if (item.isMember("storage_host")) {
+          options.storage_host = item["storage_host"].asString();
+        }
+        if (item.isMember("storage_port")) {
+          options.storage_port =
+              static_cast<int>(item["storage_port"].asInt64());
+        }
+        if (item.isMember("storage_scheme")) {
+          options.storage_scheme = item["storage_scheme"].asString();
+        }
+        if (item.isMember("storage_token")) {
+          options.storage_token = item["storage_token"].asString();
+        }
+        if (item.isMember("storage_timeout_ms")) {
+          options.storage_timeout_ms =
+              static_cast<int>(item["storage_timeout_ms"].asInt64());
+        }
+        if (item.isMember("storage_max_concurrent")) {
+          options.storage_max_concurrent =
+              static_cast<int>(item["storage_max_concurrent"].asInt64());
+        }
+        if (item.isMember("storage_workers")) {
+          options.storage_workers =
+              static_cast<int>(item["storage_workers"].asInt64());
+        }
+        if (item.isMember("playlist_dir")) {
+          options.playlist_dir = item["playlist_dir"].asString();
+        }
+        if (item.isMember("metadata_ttl_ms")) {
+          options.metadata_ttl_ms =
+              static_cast<int>(item["metadata_ttl_ms"].asInt64());
+        }
+        library.options = std::move(options);
+      } else if (type == "netease") {
+        NeteaseConfig options;
+        options.id = id;
+        options.enabled = library.enabled;
+        if (item.isMember("api_base")) {
+          options.api_base = item["api_base"].asString();
+        }
+        if (item.isMember("cookie")) {
+          options.cookie = item["cookie"].asString();
+        }
+        if (item.isMember("default_level")) {
+          options.default_level = item["default_level"].asString();
+        }
+        if (item.isMember("uid")) {
+          const auto &uid = item["uid"];
+          if (uid.isNumeric()) {
+            options.uid = std::to_string(uid.asInt64());
+          } else if (uid.isString()) {
+            options.uid = uid.asString();
+          }
+        }
+        if (item.isMember("timeout_ms")) {
+          options.timeout_ms =
+              static_cast<int>(item["timeout_ms"].asInt64());
+        }
+        if (item.isMember("metadata_ttl_ms")) {
+          options.metadata_ttl_ms =
+              static_cast<int>(item["metadata_ttl_ms"].asInt64());
+        }
+        if (item.isMember("max_concurrency")) {
+          options.max_concurrency =
+              static_cast<int>(item["max_concurrency"].asInt64());
+        }
+        if (item.isMember("min_request_interval_ms")) {
+          options.min_request_interval_ms =
+              static_cast<int>(item["min_request_interval_ms"].asInt64());
+        }
+        if (item.isMember("real_ip")) {
+          options.real_ip = item["real_ip"].asString();
+        }
+        library.options = std::move(options);
+      } else {
+        throw std::runtime_error("libraries 存在未知 type: " + type +
+                                 "（只支持 local / netease）");
       }
+      loaded.libraries.push_back(std::move(library));
+    }
+    if (local_count != 1) {
+      throw std::runtime_error("libraries 必须恰好包含一个 type=local 的库");
+    }
+    if (enabled_count == 0) {
+      throw std::runtime_error("libraries 至少需要一个启用的库");
+    }
+    if (enabled_netease_count > 1) {
+      throw std::runtime_error("libraries 最多只能启用一个 netease 库");
     }
 
     // 方面优先级：[{ "aspect": "metadata", "priority": ["local-main", ...] }]
@@ -525,10 +513,6 @@ const Config &load(const std::string &file) {
   if (!pageSize.empty()) {
     loaded.page_size = toInt(pageSize, "MUSIC_PAGE_SIZE");
   }
-  const std::string follow = envValue("MUSIC_FOLLOW_SYMLINKS");
-  if (!follow.empty()) {
-    loaded.local.follow_symlinks = toBool(follow, "MUSIC_FOLLOW_SYMLINKS");
-  }
   const std::string transcode = envValue("MUSIC_TRANSCODE");
   if (!transcode.empty()) {
     loaded.transcode_enabled = toBool(transcode, "MUSIC_TRANSCODE");
@@ -562,11 +546,6 @@ const Config &load(const std::string &file) {
   if (std::getenv("MUSIC_SUBSONIC_CORS_ALLOW_ORIGIN") != nullptr) {
     loaded.subsonic.cors_allow_origin = scCors;
   }
-  const std::string playlistDir = envValue("MUSIC_PLAYLIST_DIR");
-  if (!playlistDir.empty()) {
-    loaded.local.playlist_dir = playlistDir;
-  }
-
   if (loaded.port <= 0 || loaded.port > 65535) {
     throw std::runtime_error("main_port 超出范围 (1-65535): " +
                              std::to_string(loaded.port));
@@ -597,40 +576,45 @@ const Config &load(const std::string &file) {
     throw std::runtime_error("page_size 必须为正数: " +
                              std::to_string(loaded.page_size));
   }
-  check_library_id(loaded.local.id, "本地库");
-  if (loaded.local.metadata_ttl_ms < 0) {
-    throw std::runtime_error("本地库 metadata_ttl_ms 不能为负数");
-  }
-  if (loaded.local.storage_host.empty() ||
-      loaded.local.storage_host.find('/') != std::string::npos ||
-      loaded.local.storage_host.find(':') != std::string::npos) {
-    throw std::runtime_error(
-        "本地库 storage_host 必须是裸主机名/IP（不带 scheme、端口、路径）: " +
-        loaded.local.storage_host);
-  }
-  if (loaded.local.storage_port <= 0 || loaded.local.storage_port > 65535) {
-    throw std::runtime_error("本地库 storage_port 超出范围 (1-65535): " +
-                             std::to_string(loaded.local.storage_port));
-  }
-  if (loaded.local.storage_scheme != "http" &&
-      loaded.local.storage_scheme != "https") {
-    throw std::runtime_error("本地库 storage_scheme 只能是 http 或 https: " +
-                             loaded.local.storage_scheme);
-  }
-  if (loaded.local.storage_timeout_ms <= 0) {
-    throw std::runtime_error("本地库 storage_timeout_ms 必须为正数: " +
-                             std::to_string(loaded.local.storage_timeout_ms));
-  }
-  if (loaded.local.storage_max_concurrent < 1 ||
-      loaded.local.storage_max_concurrent > 128) {
-    throw std::runtime_error(
-        "本地库 storage_max_concurrent 超出范围 (1-128): " +
-        std::to_string(loaded.local.storage_max_concurrent));
-  }
-  if (loaded.local.storage_workers < 1 ||
-      loaded.local.storage_workers > 64) {
-    throw std::runtime_error("本地库 storage_workers 超出范围 (1-64): " +
-                             std::to_string(loaded.local.storage_workers));
+  for (const auto &library : loaded.libraries) {
+    if (library.type != "local") {
+      continue;
+    }
+    const auto &local = std::get<LocalLibraryConfig>(library.options);
+    const std::string what = "本地库(" + library.id + ")";
+    check_library_id(local.id, what);
+    if (local.metadata_ttl_ms < 0) {
+      throw std::runtime_error(what + " metadata_ttl_ms 不能为负数");
+    }
+    if (local.storage_host.empty() ||
+        local.storage_host.find('/') != std::string::npos ||
+        local.storage_host.find(':') != std::string::npos) {
+      throw std::runtime_error(
+          what + " storage_host 必须是裸主机名/IP（不带 scheme、端口、路径）: " +
+          local.storage_host);
+    }
+    if (local.storage_port <= 0 || local.storage_port > 65535) {
+      throw std::runtime_error(what + " storage_port 超出范围 (1-65535): " +
+                               std::to_string(local.storage_port));
+    }
+    if (local.storage_scheme != "http" && local.storage_scheme != "https") {
+      throw std::runtime_error(what + " storage_scheme 只能是 http 或 https: " +
+                               local.storage_scheme);
+    }
+    if (local.storage_timeout_ms <= 0) {
+      throw std::runtime_error(what + " storage_timeout_ms 必须为正数: " +
+                               std::to_string(local.storage_timeout_ms));
+    }
+    if (local.storage_max_concurrent < 1 ||
+        local.storage_max_concurrent > 128) {
+      throw std::runtime_error(
+          what + " storage_max_concurrent 超出范围 (1-128): " +
+          std::to_string(local.storage_max_concurrent));
+    }
+    if (local.storage_workers < 1 || local.storage_workers > 64) {
+      throw std::runtime_error(what + " storage_workers 超出范围 (1-64): " +
+                               std::to_string(local.storage_workers));
+    }
   }
   if (loaded.image_cache.dir.empty()) {
     throw std::runtime_error("image_cache.dir 不能为空");
@@ -708,82 +692,86 @@ const Config &load(const std::string &file) {
         "http_api_pool.request_queue 超出范围 (1-10000): " +
         std::to_string(loaded.http_api_pool.request_queue));
   }
-  if (loaded.netease.id != kNeteaseLibraryId) {
-    throw std::runtime_error(
-        std::string("netease 库 id 必须是 ") + kNeteaseLibraryId +
-        "（实体引用由 api-enhanced 生成）: " + loaded.netease.id);
-  }
-  if (loaded.netease.timeout_ms <= 0) {
-    throw std::runtime_error("netease.timeout_ms 必须为正数: " +
-                             std::to_string(loaded.netease.timeout_ms));
-  }
-  if (loaded.netease.metadata_ttl_ms < 0) {
-    throw std::runtime_error("netease.metadata_ttl_ms 不能为负数");
-  }
-  if (loaded.netease.max_concurrency < 1 ||
-      loaded.netease.max_concurrency > 64) {
-    throw std::runtime_error("netease.max_concurrency 超出范围 (1-64): " +
-                             std::to_string(loaded.netease.max_concurrency));
-  }
-  if (loaded.netease.min_request_interval_ms < 0) {
-    throw std::runtime_error("netease.min_request_interval_ms 不能为负数");
-  }
-  if (loaded.netease.min_request_interval_ms > 60000) {
-    throw std::runtime_error(
-        "netease.min_request_interval_ms 超出范围 (0-60000): " +
-        std::to_string(loaded.netease.min_request_interval_ms));
-  }
-  if (loaded.netease.enabled && loaded.netease.api_base.empty()) {
-    throw std::runtime_error("netease.api_base 不能为空");
-  }
-  if (loaded.netease.enabled) {
-    const std::string &base = loaded.netease.api_base;
-    const bool http = base.rfind("http://", 0) == 0;
-    const bool https = base.rfind("https://", 0) == 0;
-    if (!http && !https) {
-      throw std::runtime_error("netease.api_base 必须是 http(s) URL: " + base);
+  for (const auto &library : loaded.libraries) {
+    if (library.type != "netease") {
+      continue;
+    }
+    const auto &netease = std::get<NeteaseConfig>(library.options);
+    const std::string what = "网易云库(" + library.id + ")";
+    if (netease.enabled && library.id != kNeteaseLibraryId) {
+      throw std::runtime_error(what + " 启用时 id 必须是 " + kNeteaseLibraryId);
+    }
+    if (netease.timeout_ms <= 0) {
+      throw std::runtime_error(what + " timeout_ms 必须为正数: " +
+                               std::to_string(netease.timeout_ms));
+    }
+    if (netease.metadata_ttl_ms < 0) {
+      throw std::runtime_error(what + " metadata_ttl_ms 不能为负数");
+    }
+    if (netease.max_concurrency < 1 || netease.max_concurrency > 64) {
+      throw std::runtime_error(what + " max_concurrency 超出范围 (1-64): " +
+                               std::to_string(netease.max_concurrency));
+    }
+    if (netease.min_request_interval_ms < 0) {
+      throw std::runtime_error(what + " min_request_interval_ms 不能为负数");
+    }
+    if (netease.min_request_interval_ms > 60000) {
+      throw std::runtime_error(
+          what + " min_request_interval_ms 超出范围 (0-60000): " +
+          std::to_string(netease.min_request_interval_ms));
+    }
+    if (netease.enabled && netease.api_base.empty()) {
+      throw std::runtime_error(what + " api_base 不能为空");
+    }
+    if (netease.enabled) {
+      const std::string &base = netease.api_base;
+      const bool http = base.rfind("http://", 0) == 0;
+      const bool https = base.rfind("https://", 0) == 0;
+      if (!http && !https) {
+        throw std::runtime_error(what + " api_base 必须是 http(s) URL: " + base);
+      }
     }
   }
 
-  // 优先级：aspect 必须已知且不重复；同一条里不允许空项与重复项——
-  // 重复会让同一库落进两个 tier，排序结果取决于遍历顺序，属于静默错乱。
+  // 优先级：aspect 非空且不重复；library_ids 必须引用已配置的库，
+  // 允许引用 disabled 的库。未知 aspect 允许，空 library_ids 允许。
   {
-    std::vector<std::string> seen_aspects;
+    std::unordered_set<std::string> library_ids;
+    for (const auto &library : loaded.libraries) {
+      library_ids.insert(library.id);
+    }
+    std::unordered_set<std::string> seen_aspects;
     for (const LibraryPriorityConfig &entry : loaded.library_priority) {
-      if (!known_aspect(entry.aspect)) {
-        throw std::runtime_error(
-            "library_priority.aspect 未知: " + entry.aspect +
-            "（支持 metadata / lyrics / stream / artwork / search）");
+      if (entry.aspect.empty()) {
+        throw std::runtime_error("library_priority.aspect 不能为空");
       }
-      for (const std::string &other : seen_aspects) {
-        if (other == entry.aspect) {
-          throw std::runtime_error("library_priority.aspect 重复: " +
-                                   entry.aspect);
-        }
+      if (!seen_aspects.insert(entry.aspect).second) {
+        throw std::runtime_error("library_priority.aspect 重复: " +
+                                 entry.aspect);
       }
-      seen_aspects.push_back(entry.aspect);
-
-      std::vector<std::string> seen;
-      seen.reserve(entry.library_ids.size());
       for (const std::string &id : entry.library_ids) {
-        if (id.empty()) {
-          throw std::runtime_error("library_priority 不能包含空 library_id");
+        if (library_ids.count(id) == 0) {
+          throw std::runtime_error(
+              "library_priority(" + entry.aspect +
+              ") 引用了不存在的库: " + id);
         }
-        for (const std::string &other : seen) {
-          if (other == id) {
-            throw std::runtime_error(
-                "library_priority(" + entry.aspect + ") 出现重复的 library_id: " +
-                id);
-          }
-        }
-        seen.push_back(id);
       }
     }
   }
 
   // 工厂用的配置块在全部覆盖与校验之后生成，保证 options_json 是最终生效值。
-  loaded.local.options_json = local_options_json(loaded.local);
-  refresh_netease_options_json(loaded.netease);
+  for (auto &library : loaded.libraries) {
+    if (library.type == "local") {
+      auto &options = std::get<LocalLibraryConfig>(library.options);
+      options.id = library.id;
+      options.options_json = local_options_json(options);
+    } else {
+      auto &options = std::get<NeteaseConfig>(library.options);
+      options.id = library.id;
+      options.enabled = library.enabled;
+      options.options_json = netease_options_json(options);
+    }
+  }
 
   g_config = loaded;
   g_loaded = true;
@@ -811,38 +799,6 @@ void setJellyfinPort(int port) {
 void setJellyfinEnabled(bool enabled) {
   get();
   g_config.jellyfin_enabled = enabled;
-}
-
-void setNeteaseEnabled(bool enabled) {
-  get();
-  g_config.netease.enabled = enabled;
-  refresh_netease_options_json(g_config.netease);
-}
-
-void setNeteaseApi(std::string api_base) {
-  if (api_base.empty()) {
-    throw std::runtime_error("netease.api_base 不能为空");
-  }
-  const bool http = api_base.rfind("http://", 0) == 0;
-  const bool https = api_base.rfind("https://", 0) == 0;
-  if (!http && !https) {
-    throw std::runtime_error("netease.api_base 必须是 http(s) URL: " + api_base);
-  }
-  get();
-  g_config.netease.api_base = std::move(api_base);
-  refresh_netease_options_json(g_config.netease);
-}
-
-void setNeteaseCookie(std::string cookie) {
-  get();
-  g_config.netease.cookie = std::move(cookie);
-  refresh_netease_options_json(g_config.netease);
-}
-
-void setNeteaseUid(std::string uid) {
-  get();
-  g_config.netease.uid = std::move(uid);
-  refresh_netease_options_json(g_config.netease);
 }
 
 } // namespace config

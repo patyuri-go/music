@@ -1,4 +1,5 @@
 #include "core/config.h"
+#include "core/config_store.h"
 #include <json/json.h>
 
 #include "core/json_util.h"
@@ -308,9 +309,18 @@ Json::Value playlistSummaryJson(const media_library::PlaylistSummary &p) {
   return w;
 }
 
+std::string local_library_id() {
+  for (const auto &library : config::get().libraries) {
+    if (library.type == "local") {
+      return library.id;
+    }
+  }
+  return {};
+}
+
 std::string playlistTrackPath(const media_library::TrackRef &ref) {
   // 全局歌单只存引用；原生 API 的 path 字段按本地库曲目 id 回查一次。
-  if (ref.library_id != config::get().local.id ||
+  if (ref.library_id != local_library_id() ||
       ref.entity_type != media_library::EntityType::Track) {
     return {};
   }
@@ -505,26 +515,12 @@ int main(int argc, char *argv[]) {
       } else if (arg == "--jellyfin-enabled") {
         const std::string v = next("--jellyfin-enabled");
         config::setJellyfinEnabled(v == "1" || v == "true" || v == "TRUE");
-      } else if (arg == "--netease-enabled") {
-        const std::string v = next("--netease-enabled");
-        config::setNeteaseEnabled(v == "1" || v == "true" || v == "TRUE");
-      } else if (arg == "--netease-api") {
-        config::setNeteaseApi(next("--netease-api"));
-      } else if (arg == "--netease-cookie") {
-        // 明文凭据只进内存配置，不回显到任何输出。
-        config::setNeteaseCookie(next("--netease-cookie"));
-      } else if (arg == "--netease-uid") {
-        config::setNeteaseUid(next("--netease-uid"));
       } else if (arg == "--help" || arg == "-h") {
         std::cout << "用法: musicd [选项]\n"
                   << "  --config PATH          配置文件 (默认 config.json)\n"
                   << "  --port N               主服务端口 (默认 5667)\n"
                   << "  --jellyfin-port N      Jellyfin 端口 (默认 9000)\n"
                   << "  --jellyfin-enabled B   是否启用 Jellyfin (1/0)\n"
-                  << "  --netease-enabled B    是否启用网易云库 (1/0)\n"
-                  << "  --netease-api URL      api-enhanced 地址\n"
-                  << "  --netease-cookie C     网易云 cookie（最高优先级）\n"
-                  << "  --netease-uid U        网易云用户 ID（歌单读取必需）\n"
                   << "  -h, --help             显示帮助\n";
         return 0;
       } else {
@@ -539,6 +535,31 @@ int main(int argc, char *argv[]) {
   }
 
   const auto &cfg = config::get();
+
+  config::ConfigStore config_store;
+  try {
+    config_store = config::make_config_store(cfg);
+  } catch (const std::exception &e) {
+    std::cerr << "[fatal] 配置存储初始化失败: " << e.what() << std::endl;
+    return 1;
+  }
+  const config::LibrariesConfig libraries = config_store.libraries->libraries();
+  const std::vector<config::LibraryPriorityConfig> library_priority =
+      config_store.priority->library_priority();
+
+  const config::LibraryConfig *local_library = nullptr;
+  for (const auto &library : libraries) {
+    if (library.type == "local") {
+      local_library = &library;
+      break;
+    }
+  }
+  if (local_library == nullptr) {
+    std::cerr << "[fatal] 配置缺少 local 媒体库" << std::endl;
+    return 1;
+  }
+  const auto &local_options =
+      std::get<config::LocalLibraryConfig>(local_library->options);
 
   // 字节出口的运行时参数：音频/封面两个阻塞池 + 超时 + 上游水位。
   // 池必须在 app().run() 之前启动，否则入站请求找不到 worker。
@@ -571,13 +592,13 @@ int main(int argc, char *argv[]) {
   // 本地库的字节来源：外部存储服务。其余库（网易云等）不走这条链路。
   {
     content::Options storage;
-    storage.host = cfg.local.storage_host;
-    storage.port = cfg.local.storage_port;
-    storage.scheme = cfg.local.storage_scheme;
-    storage.token = cfg.local.storage_token;
-    storage.timeout_ms = cfg.local.storage_timeout_ms;
-    storage.max_concurrent = cfg.local.storage_max_concurrent;
-    storage.workers = cfg.local.storage_workers;
+    storage.host = local_options.storage_host;
+    storage.port = local_options.storage_port;
+    storage.scheme = local_options.storage_scheme;
+    storage.token = local_options.storage_token;
+    storage.timeout_ms = local_options.storage_timeout_ms;
+    storage.max_concurrent = local_options.storage_max_concurrent;
+    storage.workers = local_options.storage_workers;
     content::initialize(storage);
     std::cout << "[boot] storage=" << storage.scheme << "://" << storage.host
               << ":" << storage.port << " workers=" << storage.workers
@@ -597,39 +618,15 @@ int main(int argc, char *argv[]) {
       static_cast<std::size_t>(cfg.image_cache.revalidate_queue_capacity);
   cache_options.gc_interval_seconds = cfg.image_cache.gc_interval_seconds;
 
-  media_library::MediaRuntimeOptions runtime_options;
-  runtime_options.cache = cache_options;
-
-  // 主服务与 Jellyfin 兼容层共用同一个 MediaRuntime；库实例由工厂按下面的
-  // 配置块创建，musicd 只负责给出「要哪些库」。
-  {
-    media_library::LibrarySetup local;
-    local.spec.library_id = cfg.local.id;
-    local.spec.display_name = cfg.jellyfin_server_name;
-    local.spec.platform = media_library::PlatformKind::Local;
-    local.spec.options_json = cfg.local.options_json;
-    local.spec.priority = 100;
-    runtime_options.libraries.push_back(std::move(local));
+  auto built = media_library::build_media_runtime_options(
+      libraries, library_priority, cache_options);
+  if (!built.ok()) {
+    std::cerr << "[fatal] 媒体库配置无效: " << built.error().message
+              << std::endl;
+    return 1;
   }
-
-  if (cfg.netease.enabled) {
-    media_library::LibrarySetup netease;
-    netease.spec.library_id = cfg.netease.id;
-    netease.spec.display_name = "网易云音乐";
-    netease.spec.platform = media_library::PlatformKind::NetEase;
-    netease.spec.options_json = cfg.netease.options_json;
-    // 低于本地库：同实体优先本地文件，远端只做补充。
-    netease.spec.priority = 50;
-    netease.limits.max_concurrency = cfg.netease.max_concurrency;
-    netease.limits.default_timeout_ms = cfg.netease.timeout_ms;
-    runtime_options.libraries.push_back(std::move(netease));
-  }
-
-  runtime_options.orders.reserve(cfg.library_priority.size());
-  for (const auto &entry : cfg.library_priority) {
-    runtime_options.orders.push_back(
-        media_library::PriorityOrder{entry.aspect, entry.library_ids});
-  }
+  media_library::MediaRuntimeOptions runtime_options =
+      std::move(built).value();
 
   std::unique_ptr<media_library::MediaRuntime> media_runtime;
   try {
@@ -1122,7 +1119,7 @@ int main(int argc, char *argv[]) {
         std::vector<media_library::TrackRef> tracks;
         media_library::TrackRef track;
         if (json.isMember("trackId")) {
-          track.library_id = config::get().local.id;
+          track.library_id = local_library_id();
           track.entity_type = media_library::EntityType::Track;
           track.entity_id =
               std::to_string(json["trackId"].asInt64());
@@ -1134,7 +1131,7 @@ int main(int argc, char *argv[]) {
             return jsonResponse(
                 400, "{\"erro\":true,\"reason\":\"track path not found\"}");
           }
-          track.library_id = config::get().local.id;
+          track.library_id = local_library_id();
           track.entity_type = media_library::EntityType::Track;
           track.entity_id = std::to_string(intAt(rows.rows.front(), 0));
         } else {

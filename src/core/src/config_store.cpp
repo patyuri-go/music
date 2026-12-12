@@ -25,6 +25,9 @@ musicd::Status validate_libraries(const LibrariesConfig &libraries) {
   }
 
   std::unordered_set<std::string> ids;
+  std::size_t local_count = 0;
+  std::size_t enabled_count = 0;
+  std::size_t enabled_netease_count = 0;
   for (std::size_t i = 0; i < libraries.size(); ++i) {
     const auto &library = libraries[i];
     const std::string where = "libraries[" + std::to_string(i) + "]";
@@ -44,8 +47,12 @@ musicd::Status validate_libraries(const LibrariesConfig &libraries) {
     if (!ids.insert(library.id).second) {
       return invalid(where + ".id 重复: " + library.id);
     }
+    if (library.display_name.empty()) {
+      return invalid(where + ".display_name 不能为空");
+    }
 
     if (library.type == "local") {
+      ++local_count;
       if (library.options.index() != 0) {
         return invalid(where + ".options 与 type 不匹配");
       }
@@ -87,6 +94,26 @@ musicd::Status validate_libraries(const LibrariesConfig &libraries) {
         return invalid(where + ".options.min_request_interval_ms 不能为负");
       }
     }
+
+    if (library.enabled) {
+      ++enabled_count;
+      if (library.type == "netease") {
+        ++enabled_netease_count;
+        if (library.id != "netease-main") {
+          return invalid(where + ".id 启用时必须是 netease-main");
+        }
+      }
+    }
+  }
+
+  if (local_count != 1) {
+    return invalid("libraries 必须恰好包含一个 local 库");
+  }
+  if (enabled_count == 0) {
+    return invalid("libraries 至少需要一个启用的库");
+  }
+  if (enabled_netease_count > 1) {
+    return invalid("libraries 最多只能启用一个 netease 库");
   }
 
   return musicd::Status::success();
@@ -137,30 +164,17 @@ musicd::Status validate_playlist_cache(const PlaylistCacheConfig &config) {
   return musicd::Status::success();
 }
 
-// 以 libraries 为权威来源，回写迁移期的 local / netease 兼容镜像，并让
-// 每个库的 options.id 与 LibraryConfig::id 保持一致。
-void sync_compat_mirrors(Config &config) {
-  config.local = LocalLibraryConfig{};
-  config.netease = NeteaseConfig{};
-
-  bool local_set = false;
-  bool netease_set = false;
+// 让每个库的 options.id 与 LibraryConfig::id 保持一致，并让 netease 的
+// options.enabled 跟随 LibraryConfig::enabled。配置镜像已删除。
+void sync_library_options(Config &config) {
   for (auto &library : config.libraries) {
     if (library.type == "local") {
       auto &options = std::get<LocalLibraryConfig>(library.options);
       options.id = library.id;
-      if (!local_set) {
-        config.local = options;
-        local_set = true;
-      }
     } else {
       auto &options = std::get<NeteaseConfig>(library.options);
       options.id = library.id;
       options.enabled = library.enabled;
-      if (!netease_set) {
-        config.netease = options;
-        netease_set = true;
-      }
     }
   }
 }
@@ -223,7 +237,7 @@ InMemoryConfigStore::InMemoryConfigStore(Config initial) {
     throw std::invalid_argument(status.error().message);
   }
 
-  sync_compat_mirrors(initial);
+  sync_library_options(initial);
   current_ = std::make_shared<const Config>(std::move(initial));
 }
 
@@ -247,7 +261,7 @@ musicd::Status InMemoryConfigStore::apply(Config next) {
   }
 
   std::lock_guard<std::mutex> lock(mutex_);
-  sync_compat_mirrors(next);
+  sync_library_options(next);
   current_ = std::make_shared<const Config>(std::move(next));
   return musicd::Status::success();
 }
@@ -285,7 +299,7 @@ musicd::Status InMemoryConfigStore::apply(const LibrariesConfig &next) {
   Config copy = *current_;
   copy.libraries = next;
   prune_priority(copy.library_priority, copy.libraries);
-  sync_compat_mirrors(copy);
+  sync_library_options(copy);
   current_ = std::make_shared<const Config>(std::move(copy));
   return musicd::Status::success();
 }

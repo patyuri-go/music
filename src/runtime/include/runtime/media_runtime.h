@@ -3,6 +3,7 @@
 
 #include "routing/artwork.h"
 #include "cache/cache_library.h"
+#include "core/config.h"
 #include "routing/entity_link.h"
 #include "media/library.h"
 #include "routing/media_router.h"
@@ -59,6 +60,16 @@ struct MediaRuntimeOptions {
   std::vector<PriorityOrder> orders;
   CacheLibraryOptions cache;
 };
+
+// 把配置层的媒体库清单与方面优先级转换为运行期装配参数。
+//
+// 只做纯转换，不创建库、不改注册表。libraries 必须已通过配置层校验：
+// 恰好一个 local、display_name 非空、启用 netease 只能是 netease-main。
+// 失败返回 InvalidRequest，调用方不得继续启动。
+Result<MediaRuntimeOptions> build_media_runtime_options(
+    const config::LibrariesConfig &libraries,
+    const std::vector<config::LibraryPriorityConfig> &priority,
+    const CacheLibraryOptions &cache);
 
 // 组合根的生命周期：构造即建注册表、按配置调用工厂、创建缓存并组装路由；
 // 析构按注册逆序关闭所有库后关闭缓存。进程内只允许一个实例（Jellyfin 门面

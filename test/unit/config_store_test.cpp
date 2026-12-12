@@ -21,19 +21,23 @@
 
 namespace {
 
-config::LibraryConfig make_local(std::string id = "local-main") {
+config::LibraryConfig make_local(std::string id = "local-main",
+                                 std::string display_name = "本地音乐") {
   config::LocalLibraryConfig options;
   options.id = id;
-  return config::LibraryConfig{std::string("local"), std::move(id), true,
+  return config::LibraryConfig{std::string("local"), std::move(id),
+                               std::move(display_name), true, 0,
                                std::move(options)};
 }
 
 config::LibraryConfig make_netease(std::string id = "netease-main",
+                                   std::string display_name = "网易云音乐",
                                    bool enabled = true) {
   config::NeteaseConfig options;
   options.id = id;
   options.enabled = enabled;
-  return config::LibraryConfig{std::string("netease"), std::move(id), enabled,
+  return config::LibraryConfig{std::string("netease"), std::move(id),
+                               std::move(display_name), enabled, 0,
                                std::move(options)};
 }
 
@@ -57,6 +61,12 @@ TEST(ConfigStoreTest, EmptyLibrariesRejected) {
                std::invalid_argument);
 }
 
+TEST(ConfigStoreTest, MissingDisplayNameRejected) {
+  config::Config config = base_config();
+  config.libraries[0].display_name.clear();
+  EXPECT_THROW(config::make_config_store(config), std::invalid_argument);
+}
+
 TEST(ConfigStoreTest, ReaderSharesInitialSnapshot) {
   auto store = config::make_config_store(base_config());
   auto snapshot = store.reader->snapshot();
@@ -64,7 +74,7 @@ TEST(ConfigStoreTest, ReaderSharesInitialSnapshot) {
   ASSERT_NE(snapshot, nullptr);
   ASSERT_EQ(snapshot->libraries.size(), 1u);
   EXPECT_EQ(snapshot->libraries[0].id, "local-main");
-  EXPECT_EQ(snapshot->local.id, "local-main");
+  EXPECT_EQ(snapshot->libraries[0].display_name, "本地音乐");
 }
 
 TEST(ConfigStoreTest, PlaylistApplyIsAtomicAndKeepsOldSnapshots) {
@@ -104,7 +114,7 @@ TEST(ConfigStoreTest, InvalidPlaylistConfigDoesNotChangeStore) {
   EXPECT_EQ(store.playlist->playlist_cache().workers, 2u);
 }
 
-TEST(ConfigStoreTest, LibrariesApplyPrunesPriorityAndUpdatesMirrors) {
+TEST(ConfigStoreTest, LibrariesApplyPrunesPriority) {
   auto store = config::make_config_store(two_library_config());
 
   config::LibrariesConfig next = {make_local("local-main")};
@@ -113,7 +123,6 @@ TEST(ConfigStoreTest, LibrariesApplyPrunesPriorityAndUpdatesMirrors) {
   auto snapshot = store.reader->snapshot();
   ASSERT_EQ(snapshot->libraries.size(), 1u);
   EXPECT_EQ(snapshot->libraries[0].id, "local-main");
-  EXPECT_EQ(snapshot->local.id, "local-main");
   ASSERT_EQ(snapshot->library_priority.size(), 1u);
   EXPECT_EQ(snapshot->library_priority[0].library_ids,
             std::vector<std::string>({"local-main"}));
@@ -152,23 +161,23 @@ TEST(ConfigStoreTest, WholeConfigApplyReplacesSectionsAndKeepsOldSnapshot) {
   auto store = config::make_config_store(base_config());
   auto before = store.reader->snapshot();
 
-  config::Config next;
-  next.libraries = {make_netease("netease-2")};
-  next.library_priority = {{"search", {"netease-2"}}};
-  next.playlist_cache.track_ttl = std::chrono::milliseconds{42};
+  config::Config next = base_config();
   next.port = 1234;
+  next.libraries[0].display_name = "本地音乐 2";
+  next.library_priority = {{"search", {"local-main"}}};
+  next.playlist_cache.track_ttl = std::chrono::milliseconds{42};
 
   ASSERT_TRUE(store.writer->apply(std::move(next)).ok());
 
   auto after = store.reader->snapshot();
   EXPECT_EQ(after->port, 1234);
   ASSERT_EQ(after->libraries.size(), 1u);
-  EXPECT_EQ(after->libraries[0].id, "netease-2");
-  EXPECT_EQ(after->netease.id, "netease-2");
-  EXPECT_TRUE(after->netease.enabled);
+  EXPECT_EQ(after->libraries[0].display_name, "本地音乐 2");
+  ASSERT_EQ(after->library_priority.size(), 1u);
+  EXPECT_EQ(after->library_priority[0].aspect, "search");
   EXPECT_EQ(after->playlist_cache.track_ttl.count(), 42);
 
-  EXPECT_EQ(before->libraries[0].id, "local-main");
+  EXPECT_EQ(before->libraries[0].display_name, "本地音乐");
   EXPECT_EQ(before->playlist_cache.track_ttl.count(), 3000);
 }
 

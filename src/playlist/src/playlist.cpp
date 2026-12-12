@@ -35,7 +35,17 @@ std::string makeId() {
 }
 
 fs::path dirPath() {
-  fs::path dir = config::get().local.playlist_dir;
+  fs::path dir = config::LocalLibraryConfig{}.playlist_dir;
+  for (const auto &library : config::get().libraries) {
+    if (library.type != "local") {
+      continue;
+    }
+    if (const auto *local =
+            std::get_if<config::LocalLibraryConfig>(&library.options)) {
+      dir = local->playlist_dir;
+    }
+    break;
+  }
   std::error_code ec;
   fs::create_directories(dir, ec);
   return dir;

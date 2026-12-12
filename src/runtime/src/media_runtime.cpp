@@ -15,6 +15,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <unordered_set>
 #include <utility>
 
 namespace media_library {
@@ -128,6 +129,117 @@ create_netease_library(const LibrarySpec &spec,
 }
 
 } // namespace
+
+Result<MediaRuntimeOptions> build_media_runtime_options(
+    const config::LibrariesConfig &libraries,
+    const std::vector<config::LibraryPriorityConfig> &priority,
+    const CacheLibraryOptions &cache) {
+  auto invalid = [](const std::string &message) {
+    return Result<MediaRuntimeOptions>::failure(
+        Error::make(ErrorCode::InvalidRequest, message));
+  };
+
+  if (libraries.empty()) {
+    return invalid("libraries 不能为空");
+  }
+
+  MediaRuntimeOptions options;
+  options.cache = cache;
+
+  std::size_t local_count = 0;
+  std::size_t enabled_count = 0;
+  std::size_t enabled_netease_count = 0;
+  std::unordered_set<std::string> enabled_ids;
+
+  for (std::size_t i = 0; i < libraries.size(); ++i) {
+    const config::LibraryConfig &library = libraries[i];
+    const std::string where = "libraries[" + std::to_string(i) + "]";
+
+    if (library.id.empty()) {
+      return invalid(where + ".id 不能为空");
+    }
+    if (library.display_name.empty()) {
+      return invalid(where + ".display_name 不能为空");
+    }
+
+    if (library.type == "local") {
+      ++local_count;
+    }
+
+    if (!library.enabled) {
+      continue;
+    }
+
+    ++enabled_count;
+    enabled_ids.insert(library.id);
+
+    LibrarySetup setup;
+    setup.spec.library_id = library.id;
+    setup.spec.display_name = library.display_name;
+    setup.enabled = true;
+
+    if (library.type == "local") {
+      const auto *local =
+          std::get_if<config::LocalLibraryConfig>(&library.options);
+      if (local == nullptr) {
+        return invalid(where + ".options 与 type 不匹配");
+      }
+      setup.spec.platform = PlatformKind::Local;
+      setup.spec.options_json = local->options_json;
+      setup.spec.priority = library.priority == 0 ? 100 : library.priority;
+    } else if (library.type == "netease") {
+      const auto *netease =
+          std::get_if<config::NeteaseConfig>(&library.options);
+      if (netease == nullptr) {
+        return invalid(where + ".options 与 type 不匹配");
+      }
+      if (library.id != "netease-main") {
+        return invalid(where +
+                       ": 启用的网易云库 id 必须是 netease-main");
+      }
+      ++enabled_netease_count;
+      setup.spec.platform = PlatformKind::NetEase;
+      setup.spec.options_json = netease->options_json;
+      setup.spec.priority = library.priority == 0 ? 50 : library.priority;
+      setup.limits.max_concurrency = netease->max_concurrency;
+      setup.limits.default_timeout_ms = netease->timeout_ms;
+    } else {
+      return invalid(where + ".type 不支持: " + library.type);
+    }
+
+    options.libraries.push_back(std::move(setup));
+  }
+
+  if (local_count != 1) {
+    return invalid("libraries 必须恰好包含一个 local 库");
+  }
+  if (enabled_count == 0) {
+    return invalid("至少需要一个启用的媒体库");
+  }
+  if (enabled_netease_count > 1) {
+    return invalid("最多只能启用一个网易云库");
+  }
+
+  for (const config::LibraryPriorityConfig &entry : priority) {
+    if (entry.aspect.empty()) {
+      return invalid("library_priority.aspect 不能为空");
+    }
+
+    PriorityOrder order;
+    order.aspect = entry.aspect;
+    for (const std::string &id : entry.library_ids) {
+      if (enabled_ids.find(id) != enabled_ids.end()) {
+        order.library_ids.push_back(id);
+      }
+    }
+    // 全部引用都被禁用时保留内建顺序，不写入空顺序。
+    if (!order.library_ids.empty()) {
+      options.orders.push_back(std::move(order));
+    }
+  }
+
+  return Result<MediaRuntimeOptions>::success(std::move(options));
+}
 
 MediaRuntime::MediaRuntime(const MediaRuntimeOptions &options) {
   if (options.libraries.empty()) {
