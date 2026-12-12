@@ -101,6 +101,7 @@ endfunction()
 
 musicd_component(core core
   ./src/core/src/config.cpp
+  ./src/core/src/config_store.cpp
   ./src/core/src/json_util.cpp
   ./src/core/src/mime.cpp
   ./src/core/src/task_pool.cpp

@@ -4,25 +4,10 @@
 #include "core/config.h"
 #include "core/error.h"
 
-#include <chrono>
-#include <cstddef>
 #include <memory>
 #include <vector>
 
 namespace config {
-
-// 歌单领域模型缓存的运行参数。与 config::Config 中的其他节一样，它是
-// 可被控制面整体替换的值对象；校验规则见 IPlaylistConfig::apply。
-struct PlaylistCacheConfig {
-  // 歌单成员列表的新鲜度；超过后先返回旧值，再由后台验证任务刷新。
-  std::chrono::milliseconds playlist_ttl{3000};
-  // 单曲领域模型的新鲜度；与歌单成员分别计时，互不牵连。
-  std::chrono::milliseconds track_ttl{3000};
-  // 后台验证线程数，至少为 1。
-  std::size_t workers{2};
-  // 后台验证队列容量，至少为 1；满时丢弃新任务，由下一次请求重投。
-  std::size_t queue_capacity{1024};
-};
 
 // 配置读接口。
 //
@@ -60,7 +45,7 @@ public:
 // 实现 IConfigReader / IConfigWriter / IPlaylistConfig；调用方只依赖本接口。
 //
 // 契约：
-//   - snapshot() 返回当前节的副本，调用方修改副本不会影响已生效的配置；
+//   - playlist_cache() 返回当前节的副本，调用方修改副本不会影响已生效的配置；
 //   - apply() 只替换这一节，校验规则：
 //       playlist_ttl >= 0、track_ttl >= 0、workers >= 1、queue_capacity >= 1；
 //     非法值返回 InvalidRequest，当前配置保持不变；
@@ -69,7 +54,7 @@ class IPlaylistConfig {
 public:
   virtual ~IPlaylistConfig() = default;
 
-  virtual PlaylistCacheConfig snapshot() const = 0;
+  virtual PlaylistCacheConfig playlist_cache() const = 0;
 
   virtual musicd::Status apply(const PlaylistCacheConfig &next) = 0;
 };
@@ -77,7 +62,7 @@ public:
 // 媒体库列表的节级视图。libraries 是整份配置里媒体库的唯一权威来源。
 //
 // 契约：
-//   - snapshot() 返回当前列表的副本；修改副本不影响已生效配置；
+//   - libraries() 返回当前列表的副本；修改副本不影响已生效配置；
 //   - apply() 整份替换并先做全量校验，任一项非法返回 InvalidRequest 且
 //     当前配置保持不变；
 //   - 校验规则：
@@ -91,7 +76,7 @@ class ILibrariesConfig {
 public:
   virtual ~ILibrariesConfig() = default;
 
-  virtual LibrariesConfig snapshot() const = 0;
+  virtual LibrariesConfig libraries() const = 0;
 
   virtual musicd::Status apply(const LibrariesConfig &next) = 0;
 };
@@ -99,7 +84,7 @@ public:
 // 库优先级（library_priority）的节级视图。
 //
 // 契约：
-//   - snapshot() 返回当前列表的副本；
+//   - library_priority() 返回当前列表的副本；
 //   - apply() 整份替换并先做全量校验，任一项非法返回 InvalidRequest 且
 //     当前配置保持不变；
 //   - 校验规则：aspect 非空且不重复；library_ids 中的 id 必须存在于
@@ -110,11 +95,29 @@ class ILibraryPriorityConfig {
 public:
   virtual ~ILibraryPriorityConfig() = default;
 
-  virtual std::vector<LibraryPriorityConfig> snapshot() const = 0;
+  virtual std::vector<LibraryPriorityConfig> library_priority() const = 0;
 
   virtual musicd::Status
   apply(const std::vector<LibraryPriorityConfig> &next) = 0;
 };
+
+// 内存配置存储的接口束。五个指针指向同一个底层实现，共享同一份快照；
+// 调用方按需取用，不要假设它们各自独立。
+//
+// 实现类型对调用方不可见。store 不负责持久化，也不读写 config::get() 或
+// config.json，适合作为运行期状态由组合根持有。
+struct ConfigStore {
+  std::shared_ptr<IConfigReader> reader;
+  std::shared_ptr<IConfigWriter> writer;
+  std::shared_ptr<IPlaylistConfig> playlist;
+  std::shared_ptr<ILibrariesConfig> libraries;
+  std::shared_ptr<ILibraryPriorityConfig> priority;
+};
+
+// 创建内存配置存储。initial.libraries 必须非空，且 libraries /
+// library_priority / playlist_cache 三节必须通过校验；否则抛
+// std::invalid_argument。
+ConfigStore make_config_store(Config initial);
 
 } // namespace config
 

@@ -1,6 +1,8 @@
 #ifndef CONFIG_H
 #define CONFIG_H
 
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -166,6 +168,19 @@ struct HttpApiPoolConfig {
   int request_queue{256};
 };
 
+// 歌单领域模型缓存的运行参数。作为 Config 的一节，由配置存储统一持有；
+// 校验规则见 IPlaylistConfig::apply。
+struct PlaylistCacheConfig {
+  // 歌单成员列表的新鲜度；超过后先返回旧值，再由后台验证任务刷新。
+  std::chrono::milliseconds playlist_ttl{3000};
+  // 单曲领域模型的新鲜度；与歌单成员分别计时，互不牵连。
+  std::chrono::milliseconds track_ttl{3000};
+  // 后台验证线程数，至少为 1。
+  std::size_t workers{2};
+  // 后台验证队列容量，至少为 1；满时丢弃新任务，由下一次请求重投。
+  std::size_t queue_capacity{1024};
+};
+
 // 主库配置。主库只支持 PostgreSQL；SQLite 仅用于本地缓存库
 // （见 db::openSqliteSession）。
 struct DatabaseConfig {
@@ -191,6 +206,7 @@ struct Config {
   LibrariesConfig libraries;
   LocalLibraryConfig local;
   NeteaseConfig netease;
+  PlaylistCacheConfig playlist_cache;
   // 每个方面一条顺序；数组顺序无意义。未配置的方面走内建顺序。
   std::vector<LibraryPriorityConfig> library_priority;
 };
