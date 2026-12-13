@@ -265,6 +265,7 @@ void NeteaseLibrary::initialize() {
   register_capability<ArtworkProvider>(self);
   register_capability<ArtworkBytes>(self);
   register_capability<PlaylistReader>(self);
+  register_capability<PlaylistWriter>(self);
 }
 
 LibraryIdentity NeteaseLibrary::identity() const {
@@ -291,7 +292,7 @@ CapabilitySet NeteaseLibrary::capabilities() const {
   add(CapabilityId::LyricsRead, true, std::nullopt);
   add(CapabilityId::ArtworkRead, true, std::nullopt);
   add(CapabilityId::PlaylistRead, true, std::nullopt);
-  add(CapabilityId::PlaylistWrite, false, ErrorCode::Unsupported);
+  add(CapabilityId::PlaylistWrite, true, std::nullopt);
   add(CapabilityId::FavoriteRead, false, ErrorCode::Unsupported);
   add(CapabilityId::FavoriteWrite, false, ErrorCode::Unsupported);
   add(CapabilityId::LibraryWrite, false, ErrorCode::Unsupported);
@@ -1625,6 +1626,365 @@ Result<Playlist> NeteaseLibrary::fetch_playlist(
   }
 
   return R::success(std::move(playlist));
+}
+
+namespace {
+
+Error write_auth_required() {
+  Error error = Error::make(ErrorCode::AuthRequired,
+                            "netease 写歌单需要先配置 cookie");
+  error.restriction = RestrictionCode::AuthRequired;
+  return error;
+}
+
+Error write_readback_error(Error error, const std::string &operation,
+                           const PlaylistRef &ref) {
+  error.message = operation + "成功但回读歌单失败(id=" + ref.entity_id +
+                  "): " + error.message;
+  return error;
+}
+
+Error write_partial_error(Error error, const std::string &operation,
+                          const PlaylistRef &ref) {
+  error.message = operation + "未完整完成(id=" + ref.entity_id +
+                  ")，可能有部分修改已生效: " + error.message;
+  return error;
+}
+
+} // namespace
+
+Result<std::shared_ptr<api_enhanced::NeteaseClient>>
+NeteaseLibrary::acquire_write_client() const {
+  using R = Result<std::shared_ptr<api_enhanced::NeteaseClient>>;
+  std::shared_ptr<api_enhanced::NeteaseClient> client;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    client = client_;
+  }
+  if (client == nullptr) {
+    return R::failure(Error::make(ErrorCode::ProviderUnavailable,
+                                  "netease client is closed"));
+  }
+  if (!client->has_cookie()) {
+    return R::failure(write_auth_required());
+  }
+  return R::success(std::move(client));
+}
+
+Result<std::int64_t>
+NeteaseLibrary::playlist_id_of(const PlaylistRef &ref) const {
+  using R = Result<std::int64_t>;
+  if (ref.entity_type != EntityType::Playlist ||
+      ref.library_id != library_id_) {
+    return R::failure(
+        Error::make(ErrorCode::InvalidRequest, "invalid playlist reference"));
+  }
+  return api_enhanced::parse_platform_id(ref.entity_id);
+}
+
+Result<Playlist> NeteaseLibrary::fetch_written_playlist(
+    const std::shared_ptr<api_enhanced::NeteaseClient> &client,
+    const PlaylistRef &ref, const CallContext &ctx,
+    const std::string &operation) const {
+  auto snapshot = fetch_playlist(client, ref, ctx);
+  if (!snapshot.ok()) {
+    return Result<Playlist>::failure(
+        write_readback_error(snapshot.error(), operation, ref));
+  }
+  return snapshot;
+}
+
+void NeteaseLibrary::invalidate_playlist_cache(const PlaylistRef &ref) {
+  std::shared_ptr<IMetadataCache> cache;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    cache = metadata_cache_;
+  }
+  if (cache != nullptr) {
+    cache->invalidate(MetadataCacheKey{"playlist", to_string(ref)});
+  }
+}
+
+Result<Playlist>
+NeteaseLibrary::create_playlist(const std::string &name,
+                                const std::string &description,
+                                const CallContext &ctx) {
+  using R = Result<Playlist>;
+  std::lock_guard<std::mutex> write_lock(write_mutex_);
+
+  auto client = acquire_write_client();
+  if (!client.ok()) {
+    return R::failure(client.error());
+  }
+  auto created = client.value()->create_playlist(name, ctx);
+  if (!created.ok()) {
+    return R::failure(created.error());
+  }
+  const std::int64_t id = created.value();
+  const PlaylistRef ref{library_id_, EntityType::Playlist,
+                        std::to_string(id)};
+
+  if (!description.empty()) {
+    auto described =
+        client.value()->update_playlist_description(id, description, ctx);
+    if (!described.ok()) {
+      Error error = described.error();
+      error.message = "歌单已创建(id=" + std::to_string(id) +
+                      ") 但描述更新失败: " + error.message;
+      return R::failure(std::move(error));
+    }
+  }
+
+  invalidate_playlist_cache(ref);
+  return fetch_written_playlist(client.value(), ref, ctx, "创建歌单");
+}
+
+Result<Playlist>
+NeteaseLibrary::rename_playlist(const PlaylistRef &ref,
+                                const std::string &name,
+                                const CallContext &ctx) {
+  using R = Result<Playlist>;
+  std::lock_guard<std::mutex> write_lock(write_mutex_);
+
+  auto client = acquire_write_client();
+  if (!client.ok()) {
+    return R::failure(client.error());
+  }
+  auto id = playlist_id_of(ref);
+  if (!id.ok()) {
+    return R::failure(id.error());
+  }
+  auto renamed = client.value()->rename_playlist(id.value(), name, ctx);
+  if (!renamed.ok()) {
+    return R::failure(renamed.error());
+  }
+  invalidate_playlist_cache(ref);
+  return fetch_written_playlist(client.value(), ref, ctx, "重命名歌单");
+}
+
+Status NeteaseLibrary::delete_playlist(const PlaylistRef &ref,
+                                       const CallContext &ctx) {
+  std::lock_guard<std::mutex> write_lock(write_mutex_);
+
+  auto client = acquire_write_client();
+  if (!client.ok()) {
+    return Status::failure(client.error());
+  }
+  auto id = playlist_id_of(ref);
+  if (!id.ok()) {
+    return Status::failure(id.error());
+  }
+  auto deleted = client.value()->delete_playlist(id.value(), ctx);
+  if (!deleted.ok()) {
+    return deleted;
+  }
+  invalidate_playlist_cache(ref);
+  return Status::success();
+}
+
+Result<Playlist>
+NeteaseLibrary::add_tracks(const PlaylistRef &ref,
+                           const std::vector<TrackRef> &tracks,
+                           std::optional<std::size_t> position,
+                           const CallContext &ctx) {
+  using R = Result<Playlist>;
+  (void)position; // 当前实现只追加到末尾，忽略调用方给的位置。
+  std::lock_guard<std::mutex> write_lock(write_mutex_);
+
+  auto client = acquire_write_client();
+  if (!client.ok()) {
+    return R::failure(client.error());
+  }
+  auto id = playlist_id_of(ref);
+  if (!id.ok()) {
+    return R::failure(id.error());
+  }
+
+  std::vector<std::int64_t> track_ids;
+  track_ids.reserve(tracks.size());
+  for (const auto &track : tracks) {
+    if (track.entity_type != EntityType::Track ||
+        track.library_id != library_id_) {
+      return R::failure(
+          Error::make(ErrorCode::InvalidRequest, "invalid track reference"));
+    }
+    auto track_id = api_enhanced::parse_platform_id(track.entity_id);
+    if (!track_id.ok()) {
+      return R::failure(track_id.error());
+    }
+    track_ids.push_back(track_id.value());
+  }
+
+  if (track_ids.empty()) {
+    return fetch_written_playlist(client.value(), ref, ctx, "读取歌单");
+  }
+
+  constexpr std::size_t kBatchSize = 100;
+  for (std::size_t offset = 0; offset < track_ids.size();
+       offset += kBatchSize) {
+    const std::size_t end =
+        std::min(offset + kBatchSize, track_ids.size());
+    const std::vector<std::int64_t> batch(track_ids.begin() + offset,
+                                          track_ids.begin() + end);
+    auto added = client.value()->add_playlist_tracks(id.value(), batch, ctx);
+    if (!added.ok()) {
+      invalidate_playlist_cache(ref);
+      return R::failure(
+          write_partial_error(added.error(), "追加曲目", ref));
+    }
+  }
+
+  invalidate_playlist_cache(ref);
+  return fetch_written_playlist(client.value(), ref, ctx, "追加曲目");
+}
+
+Result<Playlist>
+NeteaseLibrary::remove_tracks(const PlaylistRef &ref,
+                              const std::vector<std::size_t> &indices,
+                              const CallContext &ctx) {
+  using R = Result<Playlist>;
+  std::lock_guard<std::mutex> write_lock(write_mutex_);
+
+  auto client = acquire_write_client();
+  if (!client.ok()) {
+    return R::failure(client.error());
+  }
+  auto id = playlist_id_of(ref);
+  if (!id.ok()) {
+    return R::failure(id.error());
+  }
+
+  auto current = fetch_playlist(client.value(), ref, ctx);
+  if (!current.ok()) {
+    return R::failure(current.error());
+  }
+  if (indices.empty()) {
+    return R::success(std::move(current).value());
+  }
+
+  std::size_t previous = 0;
+  bool first = true;
+  for (const std::size_t index : indices) {
+    if ((!first && index <= previous) || index >= current.value().tracks.size()) {
+      return R::failure(Error::make(
+          ErrorCode::InvalidRequest,
+          "remove_tracks indices must be strictly ascending and in range"));
+    }
+    previous = index;
+    first = false;
+  }
+
+  std::vector<std::int64_t> track_ids;
+  track_ids.reserve(indices.size());
+  for (const std::size_t index : indices) {
+    const Track &track = current.value().tracks[index];
+    if (track.ref.entity_type != EntityType::Track ||
+        track.ref.library_id != library_id_) {
+      return R::failure(
+          Error::make(ErrorCode::InvalidRequest, "invalid track reference"));
+    }
+    auto track_id = api_enhanced::parse_platform_id(track.ref.entity_id);
+    if (!track_id.ok()) {
+      return R::failure(track_id.error());
+    }
+    // 上游按 id 删除；同一 id 只送一次，避免重复参数。
+    if (std::find(track_ids.begin(), track_ids.end(), track_id.value()) ==
+        track_ids.end()) {
+      track_ids.push_back(track_id.value());
+    }
+  }
+
+  constexpr std::size_t kBatchSize = 100;
+  for (std::size_t offset = 0; offset < track_ids.size();
+       offset += kBatchSize) {
+    const std::size_t end =
+        std::min(offset + kBatchSize, track_ids.size());
+    const std::vector<std::int64_t> batch(track_ids.begin() + offset,
+                                          track_ids.begin() + end);
+    auto removed =
+        client.value()->remove_playlist_tracks(id.value(), batch, ctx);
+    if (!removed.ok()) {
+      invalidate_playlist_cache(ref);
+      return R::failure(
+          write_partial_error(removed.error(), "删除曲目", ref));
+    }
+  }
+
+  invalidate_playlist_cache(ref);
+  return fetch_written_playlist(client.value(), ref, ctx, "删除曲目");
+}
+
+Result<Playlist> NeteaseLibrary::move_track(const PlaylistRef &ref,
+                                            std::size_t from,
+                                            std::size_t to,
+                                            const CallContext &ctx) {
+  (void)ref;
+  (void)from;
+  (void)to;
+  (void)ctx;
+  return Result<Playlist>::failure(Error::make(
+      ErrorCode::Unsupported, "netease playlist move is not supported"));
+}
+
+Result<Playlist>
+NeteaseLibrary::clear_playlist(const PlaylistRef &ref,
+                               const CallContext &ctx) {
+  using R = Result<Playlist>;
+  std::lock_guard<std::mutex> write_lock(write_mutex_);
+
+  auto client = acquire_write_client();
+  if (!client.ok()) {
+    return R::failure(client.error());
+  }
+  auto id = playlist_id_of(ref);
+  if (!id.ok()) {
+    return R::failure(id.error());
+  }
+
+  auto current = fetch_playlist(client.value(), ref, ctx);
+  if (!current.ok()) {
+    return R::failure(current.error());
+  }
+  if (current.value().tracks.empty()) {
+    return R::success(std::move(current).value());
+  }
+
+  std::vector<std::int64_t> track_ids;
+  track_ids.reserve(current.value().tracks.size());
+  for (const Track &track : current.value().tracks) {
+    if (track.ref.entity_type != EntityType::Track ||
+        track.ref.library_id != library_id_) {
+      return R::failure(
+          Error::make(ErrorCode::InvalidRequest, "invalid track reference"));
+    }
+    auto track_id = api_enhanced::parse_platform_id(track.ref.entity_id);
+    if (!track_id.ok()) {
+      return R::failure(track_id.error());
+    }
+    if (std::find(track_ids.begin(), track_ids.end(), track_id.value()) ==
+        track_ids.end()) {
+      track_ids.push_back(track_id.value());
+    }
+  }
+
+  constexpr std::size_t kBatchSize = 100;
+  for (std::size_t offset = 0; offset < track_ids.size();
+       offset += kBatchSize) {
+    const std::size_t end =
+        std::min(offset + kBatchSize, track_ids.size());
+    const std::vector<std::int64_t> batch(track_ids.begin() + offset,
+                                          track_ids.begin() + end);
+    auto removed =
+        client.value()->remove_playlist_tracks(id.value(), batch, ctx);
+    if (!removed.ok()) {
+      invalidate_playlist_cache(ref);
+      return R::failure(
+          write_partial_error(removed.error(), "清空歌单", ref));
+    }
+  }
+
+  invalidate_playlist_cache(ref);
+  return fetch_written_playlist(client.value(), ref, ctx, "清空歌单");
 }
 
 Result<std::shared_ptr<NeteaseLibrary>>

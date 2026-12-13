@@ -21,7 +21,9 @@ namespace {
 
 bool carries_cookie(const std::string &path) {
   return path == "/song/url/v1" || path == "/cloudsearch" ||
-         path == "/login/status";
+         path == "/login/status" || path == "/playlist/create" ||
+         path == "/playlist/delete" || path == "/playlist/name/update" ||
+         path == "/playlist/desc/update" || path == "/playlist/tracks";
 }
 
 media_library::Error invalid_json(const std::string &path) {
@@ -54,6 +56,40 @@ media_library::Error platform_error(const std::string &path, std::int64_t code) 
   media_library::Error error = media_library::Error::make(
       media_library::ErrorCode::ProviderUnavailable,
       "netease 平台错误 " + std::to_string(code) + " (" + path + ")");
+  error.retryable = true;
+  return error;
+}
+
+// 写端点的错误语义与读取不同：400 是参数错误，404 是歌单不存在，不能沿用
+// 读路径的 PermissionDenied/RegionBlocked 映射。
+media_library::Error write_platform_error(const std::string &path,
+                                          std::int64_t code) {
+  if (code == 301) {
+    media_library::Error error = media_library::Error::make(
+        media_library::ErrorCode::AuthRequired,
+        "netease 写操作要求登录 (" + path + ")");
+    error.restriction = media_library::RestrictionCode::AuthRequired;
+    return error;
+  }
+  if (code == 400) {
+    return media_library::Error::make(
+        media_library::ErrorCode::InvalidRequest,
+        "netease 写请求参数错误 (" + path + ")");
+  }
+  if (code == 404) {
+    return media_library::Error::make(media_library::ErrorCode::NotFound,
+                                      "netease 歌单不存在 (" + path + ")");
+  }
+  if (code == -460) {
+    media_library::Error error = media_library::Error::make(
+        media_library::ErrorCode::RateLimited, "netease 风控 (" + path + ")");
+    error.retryable = true;
+    error.retry_after = 60000;
+    return error;
+  }
+  media_library::Error error = media_library::Error::make(
+      media_library::ErrorCode::ProviderUnavailable,
+      "netease 写操作失败 " + std::to_string(code) + " (" + path + ")");
   error.retryable = true;
   return error;
 }
@@ -288,9 +324,11 @@ NeteasePlaylist parse_playlist(const Json::Value &object) {
 }
 
 // 统一入口：解析 body，校验 code，然后交给 extractor 取数据。
+// write=true 时使用写端点的错误映射（400/404 等）。
 template <typename T, typename Extractor>
 media_library::Result<T>
-parse_body(const std::string &body, const std::string &path, Extractor extract) {
+parse_body(const std::string &body, const std::string &path, Extractor extract,
+           bool write = false) {
   const Json::Value json = json_util::parseOrNull(body);
   if (json.isNull() || !json.isObject()) {
     return media_library::Result<T>::failure(invalid_json(path));
@@ -298,10 +336,23 @@ parse_body(const std::string &body, const std::string &path, Extractor extract) 
   if (json.isMember("code") && is_number(json["code"])) {
     const std::int64_t code = static_cast<std::int64_t>(json["code"].asInt64());
     if (code != 200) {
-      return media_library::Result<T>::failure(platform_error(path, code));
+      return media_library::Result<T>::failure(
+          write ? write_platform_error(path, code)
+                : platform_error(path, code));
     }
   }
   return media_library::Result<T>::success(extract(json));
+}
+
+media_library::Status check_write_body(const std::string &body,
+                                       const std::string &path) {
+  auto parsed = parse_body<Json::Value>(
+      body, path, [](const Json::Value &json) { return json; },
+      /*write=*/true);
+  if (!parsed.ok()) {
+    return media_library::Status::failure(parsed.error());
+  }
+  return media_library::Status::success();
 }
 
 std::string join_ids(const std::vector<std::int64_t> &ids) {
@@ -321,6 +372,19 @@ NeteaseClient::NeteaseClient(std::shared_ptr<NeteaseTransport> transport,
                              NeteaseClientOptions options)
     : transport_(std::move(transport)), options_(std::move(options)) {}
 
+std::string NeteaseClient::current_cookie() const {
+  std::string cookie = options_.cookie;
+  if (options_.netease_config != nullptr) {
+    const auto current = options_.netease_config->get();
+    if (current.ok()) {
+      cookie = current.value().cookie;
+    }
+  }
+  return cookie;
+}
+
+bool NeteaseClient::has_cookie() const { return !current_cookie().empty(); }
+
 media_library::Result<std::string>
 NeteaseClient::get_json(const std::string &path,
                         std::vector<std::pair<std::string, std::string>> query,
@@ -338,13 +402,7 @@ NeteaseClient::get_json(const std::string &path,
   // 凭据与 realIP 由本层注入，transport 只管拼 URL 发请求。
   // 只有白名单端点携带 cookie；每次请求都从配置接口取最新值，保证
   // Set-Cookie 更新后立即生效。
-  std::string cookie = options_.cookie;
-  if (options_.netease_config != nullptr) {
-    const auto current = options_.netease_config->get();
-    if (current.ok()) {
-      cookie = current.value().cookie;
-    }
-  }
+  const std::string cookie = current_cookie();
   if (carries_cookie(path) && !cookie.empty()) {
     query.emplace_back("cookie", cookie);
   }
@@ -856,6 +914,144 @@ NeteaseClient::playlist_tracks(std::int64_t id, int limit, int offset,
             limit > 0 && static_cast<int>(page.items.size()) >= limit;
         return page;
       });
+}
+
+media_library::Result<std::int64_t>
+NeteaseClient::create_playlist(const std::string &name,
+                               const media_library::CallContext &ctx) {
+  using R = media_library::Result<std::int64_t>;
+  auto body = get_json("/playlist/create", {{"name", name}}, ctx,
+                       /*cacheable=*/false);
+  if (!body.ok()) {
+    return R::failure(body.error());
+  }
+  auto parsed = parse_body<std::int64_t>(
+      body.value(), "/playlist/create",
+      [](const Json::Value &json) {
+        std::int64_t id = field_int64(json, "id");
+        if (id <= 0) {
+          id = field_int64(json, "playlistId");
+        }
+        if (id <= 0 && json.isMember("playlist") &&
+            is_object(json["playlist"])) {
+          id = field_int64(json["playlist"], "id");
+        }
+        if (id <= 0 && json.isMember("data") && is_object(json["data"])) {
+          const Json::Value &data = json["data"];
+          id = field_int64(data, "id");
+          if (id <= 0 && data.isMember("playlist") &&
+              is_object(data["playlist"])) {
+            id = field_int64(data["playlist"], "id");
+          }
+        }
+        return id;
+      },
+      /*write=*/true);
+  if (!parsed.ok()) {
+    return R::failure(parsed.error());
+  }
+  if (parsed.value() <= 0) {
+    media_library::Error error = media_library::Error::make(
+        media_library::ErrorCode::ProviderUnavailable,
+        "netease 创建歌单成功但响应缺少歌单 id，创建结果未知");
+    error.retryable = true;
+    return R::failure(std::move(error));
+  }
+  return R::success(parsed.value());
+}
+
+media_library::Status
+NeteaseClient::delete_playlist(std::int64_t id,
+                               const media_library::CallContext &ctx) {
+  if (id <= 0) {
+    return media_library::Status::failure(media_library::Error::make(
+        media_library::ErrorCode::InvalidRequest,
+        "netease playlist id is invalid"));
+  }
+  auto body = get_json("/playlist/delete", {{"id", std::to_string(id)}}, ctx,
+                       /*cacheable=*/false);
+  if (!body.ok()) {
+    return media_library::Status::failure(body.error());
+  }
+  return check_write_body(body.value(), "/playlist/delete");
+}
+
+media_library::Status
+NeteaseClient::rename_playlist(std::int64_t id, const std::string &name,
+                               const media_library::CallContext &ctx) {
+  if (id <= 0) {
+    return media_library::Status::failure(media_library::Error::make(
+        media_library::ErrorCode::InvalidRequest,
+        "netease playlist id is invalid"));
+  }
+  auto body = get_json("/playlist/name/update",
+                       {{"id", std::to_string(id)}, {"name", name}}, ctx,
+                       /*cacheable=*/false);
+  if (!body.ok()) {
+    return media_library::Status::failure(body.error());
+  }
+  return check_write_body(body.value(), "/playlist/name/update");
+}
+
+media_library::Status NeteaseClient::update_playlist_description(
+    std::int64_t id, const std::string &description,
+    const media_library::CallContext &ctx) {
+  if (id <= 0) {
+    return media_library::Status::failure(media_library::Error::make(
+        media_library::ErrorCode::InvalidRequest,
+        "netease playlist id is invalid"));
+  }
+  auto body = get_json("/playlist/desc/update",
+                       {{"id", std::to_string(id)}, {"desc", description}}, ctx,
+                       /*cacheable=*/false);
+  if (!body.ok()) {
+    return media_library::Status::failure(body.error());
+  }
+  return check_write_body(body.value(), "/playlist/desc/update");
+}
+
+media_library::Status NeteaseClient::add_playlist_tracks(
+    std::int64_t id, const std::vector<std::int64_t> &track_ids,
+    const media_library::CallContext &ctx) {
+  if (id <= 0) {
+    return media_library::Status::failure(media_library::Error::make(
+        media_library::ErrorCode::InvalidRequest,
+        "netease playlist id is invalid"));
+  }
+  if (track_ids.empty()) {
+    return media_library::Status::success();
+  }
+  auto body = get_json("/playlist/tracks",
+                       {{"op", "add"},
+                        {"pid", std::to_string(id)},
+                        {"tracks", join_ids(track_ids)}},
+                       ctx, /*cacheable=*/false);
+  if (!body.ok()) {
+    return media_library::Status::failure(body.error());
+  }
+  return check_write_body(body.value(), "/playlist/tracks");
+}
+
+media_library::Status NeteaseClient::remove_playlist_tracks(
+    std::int64_t id, const std::vector<std::int64_t> &track_ids,
+    const media_library::CallContext &ctx) {
+  if (id <= 0) {
+    return media_library::Status::failure(media_library::Error::make(
+        media_library::ErrorCode::InvalidRequest,
+        "netease playlist id is invalid"));
+  }
+  if (track_ids.empty()) {
+    return media_library::Status::success();
+  }
+  auto body = get_json("/playlist/tracks",
+                       {{"op", "del"},
+                        {"pid", std::to_string(id)},
+                        {"tracks", join_ids(track_ids)}},
+                       ctx, /*cacheable=*/false);
+  if (!body.ok()) {
+    return media_library::Status::failure(body.error());
+  }
+  return check_write_body(body.value(), "/playlist/tracks");
 }
 
 } // namespace api_enhanced

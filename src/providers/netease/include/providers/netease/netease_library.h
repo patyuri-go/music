@@ -10,6 +10,7 @@
 #include "media/registry.h"
 
 #include <chrono>
+#include <cstddef>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -42,6 +43,7 @@ class NeteaseLibrary : public Library,
                        public ArtworkProvider,
                        public ArtworkBytes,
                        public PlaylistReader,
+                       public PlaylistWriter,
                        public CacheLibraryAware,
                        public std::enable_shared_from_this<NeteaseLibrary> {
 public:
@@ -101,6 +103,28 @@ public:
   Result<Playlist> get_playlist(const PlaylistRef &ref,
                                 const CallContext &ctx) override;
 
+  // PlaylistWriter
+  Result<Playlist> create_playlist(const std::string &name,
+                                   const std::string &description,
+                                   const CallContext &ctx) override;
+  Result<Playlist> rename_playlist(const PlaylistRef &ref,
+                                   const std::string &name,
+                                   const CallContext &ctx) override;
+  Status delete_playlist(const PlaylistRef &ref,
+                         const CallContext &ctx) override;
+  Result<Playlist> add_tracks(const PlaylistRef &ref,
+                              const std::vector<TrackRef> &tracks,
+                              std::optional<std::size_t> position,
+                              const CallContext &ctx) override;
+  Result<Playlist> remove_tracks(const PlaylistRef &ref,
+                                 const std::vector<std::size_t> &indices,
+                                 const CallContext &ctx) override;
+  Result<Playlist> move_track(const PlaylistRef &ref, std::size_t from,
+                              std::size_t to,
+                              const CallContext &ctx) override;
+  Result<Playlist> clear_playlist(const PlaylistRef &ref,
+                                  const CallContext &ctx) override;
+
   // 封面字节出口：内部构造并探测远端 http 图片流，locator 不出库。
   Result<ResolvedStream> artwork_location(const ArtworkRef &ref,
                                           StreamIntent intent,
@@ -141,6 +165,16 @@ private:
   fetch_playlist(const std::shared_ptr<api_enhanced::NeteaseClient> &client,
                  const PlaylistRef &ref, const CallContext &ctx) const;
 
+  // 写操作的公共校验/收尾。
+  Result<std::shared_ptr<api_enhanced::NeteaseClient>>
+  acquire_write_client() const;
+  Result<std::int64_t> playlist_id_of(const PlaylistRef &ref) const;
+  Result<Playlist> fetch_written_playlist(
+      const std::shared_ptr<api_enhanced::NeteaseClient> &client,
+      const PlaylistRef &ref, const CallContext &ctx,
+      const std::string &operation) const;
+  void invalidate_playlist_cache(const PlaylistRef &ref);
+
   // 登录态快照：只用于把 fee==1 翻译成 playable/restriction。
 
 
@@ -161,6 +195,8 @@ private:
   std::chrono::milliseconds metadata_ttl_;
 
   mutable std::mutex mutex_;
+  // 写操作串行化：读改写/多请求补偿期间不允许另一个写操作插队。
+  std::mutex write_mutex_;
   HealthSnapshot health_;
 
 };

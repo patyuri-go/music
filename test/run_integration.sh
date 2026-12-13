@@ -42,7 +42,8 @@ for bin in "$BIN_DIR/musicd" "$TEST_BIN_DIR/fake_pg" \
            "$TEST_BIN_DIR/artists_test" "$TEST_BIN_DIR/storage_test" \
            "$TEST_BIN_DIR/cross_library_test" \
            "$TEST_BIN_DIR/stream_cancel_test" \
-           "$TEST_BIN_DIR/third_party_test"; do
+           "$TEST_BIN_DIR/third_party_test" \
+           "$TEST_BIN_DIR/netease_playlist_write_integration"; do
   if [[ ! -x "$bin" ]]; then
     echo "缺少可执行文件 $bin（先运行 cmake --build --preset default）" >&2
     exit 2
@@ -231,6 +232,7 @@ run() {
 }
 
 run "播放列表" "$TEST_BIN_DIR/playlist_test" 127.0.0.1 "$MAIN_PORT" "$JF_PORT"
+run "网易云歌单写入" "$TEST_BIN_DIR/netease_playlist_write_integration"
 run "歌词" "$TEST_BIN_DIR/lyrics_test" 127.0.0.1 "$MAIN_PORT" "$JF_PORT"
 run "艺术家" "$TEST_BIN_DIR/artists_test" 127.0.0.1 "$MAIN_PORT"
 run "存储代理" "$TEST_BIN_DIR/storage_test" 127.0.0.1 "$MAIN_PORT" "$STORAGE_PORT"

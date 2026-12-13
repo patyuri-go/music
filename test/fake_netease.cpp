@@ -22,13 +22,16 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <map>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -82,9 +85,37 @@ drogon::HttpResponsePtr notFound(const std::string &method,
 std::mutex g_count_mu;
 std::map<std::string, int> g_counts;
 
+// 写歌单用的内存状态：写端点会修改它，detail/track/all 读它。
+struct StoredPlaylist {
+  std::int64_t id{0};
+  std::string name;
+  std::string description;
+  std::vector<std::int64_t> track_ids;
+};
+
+std::mutex g_state_mu;
+std::map<std::int64_t, StoredPlaylist> g_playlists;
+// 新建过的 id 即使被删除也要继续按动态歌单返回 404，不能落回夹具分支。
+std::set<std::int64_t> g_dynamic_playlist_ids;
+std::int64_t g_next_playlist_id = 9000;
+int g_write_with_cookie = 0;
+int g_write_without_cookie = 0;
+
 void countRequest(const std::string &path) {
   std::lock_guard<std::mutex> lock(g_count_mu);
   ++g_counts[path];
+}
+
+// 写请求必须带 cookie；这里只记录，不主动拒绝，便于客户端单测模拟
+// “没带 cookie 也发出去”这种错误路径。
+void countWriteCookie(const drogon::HttpRequestPtr &req) {
+  const bool has_cookie = !req->getParameter("cookie").empty();
+  std::lock_guard<std::mutex> lock(g_state_mu);
+  if (has_cookie) {
+    ++g_write_with_cookie;
+  } else {
+    ++g_write_without_cookie;
+  }
 }
 
 std::string countsJson() {
@@ -95,11 +126,62 @@ std::string countsJson() {
       paths[entry.first] = entry.second;
     }
   }
+  Json::Value writes(Json::objectValue);
+  {
+    std::lock_guard<std::mutex> lock(g_state_mu);
+    writes["with_cookie"] = g_write_with_cookie;
+    writes["without_cookie"] = g_write_without_cookie;
+  }
   Json::Value root;
   root["paths"] = std::move(paths);
+  root["writes"] = std::move(writes);
   Json::StreamWriterBuilder writer;
   writer["indentation"] = "";
   return Json::writeString(writer, root);
+}
+
+std::int64_t parseInt64(const std::string &text) {
+  try {
+    return std::stoll(text);
+  } catch (...) {
+    return 0;
+  }
+}
+
+std::vector<std::int64_t> parseTrackIds(const std::string &text) {
+  std::vector<std::int64_t> ids;
+  std::size_t begin = 0;
+  while (begin <= text.size()) {
+    const std::size_t comma = text.find(',', begin);
+    const std::string part =
+        text.substr(begin, comma == std::string::npos ? std::string::npos
+                                                      : comma - begin);
+    if (!part.empty()) {
+      try {
+        ids.push_back(std::stoll(part));
+      } catch (...) {
+        // 非法 id 交给客户端/上层报错；夹具只忽略。
+      }
+    }
+    if (comma == std::string::npos) {
+      break;
+    }
+    begin = comma + 1;
+  }
+  return ids;
+}
+
+Json::Value songJson(std::int64_t id, int index) {
+  Json::Value song;
+  song["id"] = static_cast<Json::Int64>(id);
+  song["name"] = "fixture song " + std::to_string(id);
+  song["dt"] = 210000;
+  song["fee"] = 0;
+  song["no"] = index + 1;
+  song["ar"] = Json::Value(Json::arrayValue);
+  song["al"] = Json::Value(Json::objectValue);
+  song["alia"] = Json::Value(Json::arrayValue);
+  return song;
 }
 
 bool isBlockedSong(const std::string &song_id) {
@@ -233,24 +315,48 @@ int main() {
               std::function<void(const drogon::HttpResponsePtr &)> &&callback) {
         countRequest("/playlist/detail");
         const std::string playlist_id = req->getParameter("id");
-        Json::Value playlist;
-        playlist["id"] = static_cast<Json::Int64>(
-            std::atoll(playlist_id.c_str()));
-        playlist["name"] = "fixture playlist " + playlist_id;
-        playlist["trackCount"] = 0;
-        if (playlist_id == fixture::kNeteasePlaylistId) {
-          playlist["coverImgUrl"] =
-              base + "/playlist/cover/" + playlist_id;
-        }
-        // 无封面歌单（kNeteasePlaylistNoCoverId）：不填 coverImgUrl。
-        // 失败歌单（kNeteasePlaylistFailId）：平台错误码，映射 ProviderUnavailable。
+        const std::int64_t numeric_id = parseInt64(playlist_id);
+
         Json::Value root;
         if (playlist_id == fixture::kNeteasePlaylistFailId) {
+          // 失败歌单（kNeteasePlaylistFailId）：平台错误码，映射
+          // ProviderUnavailable。
           root["code"] = 502;
           root["msg"] = "fixture playlist detail failure";
         } else {
-          root["code"] = 200;
-          root["playlist"] = std::move(playlist);
+          std::lock_guard<std::mutex> lock(g_state_mu);
+          const auto it = g_playlists.find(numeric_id);
+          if (it != g_playlists.end()) {
+            // 新建歌单：从写端点维护的状态里读。
+            const StoredPlaylist &stored = it->second;
+            Json::Value playlist;
+            playlist["id"] = static_cast<Json::Int64>(stored.id);
+            playlist["name"] = stored.name;
+            playlist["description"] = stored.description;
+            playlist["trackCount"] =
+                static_cast<Json::UInt64>(stored.track_ids.size());
+            playlist["coverImgUrl"] = "";
+            playlist["creator"]["nickname"] = "fixture";
+            root["code"] = 200;
+            root["playlist"] = std::move(playlist);
+          } else if (g_dynamic_playlist_ids.count(numeric_id) != 0) {
+            // 新建过但已删除：返回平台 404。
+            root["code"] = 404;
+            root["msg"] = "歌单不存在";
+          } else {
+            // 既有夹具歌单：保持原行为，避免影响封面缓存测试。
+            Json::Value playlist;
+            playlist["id"] = static_cast<Json::Int64>(numeric_id);
+            playlist["name"] = "fixture playlist " + playlist_id;
+            playlist["trackCount"] = 0;
+            if (playlist_id == fixture::kNeteasePlaylistId) {
+              playlist["coverImgUrl"] =
+                  base + "/playlist/cover/" + playlist_id;
+            }
+            // 无封面歌单（kNeteasePlaylistNoCoverId）：不填 coverImgUrl。
+            root["code"] = 200;
+            root["playlist"] = std::move(playlist);
+          }
         }
         Json::StreamWriterBuilder writer;
         writer["indentation"] = "";
@@ -260,10 +366,201 @@ int main() {
 
   app.registerHandler(
       "/playlist/track/all",
-      [](const drogon::HttpRequestPtr &,
+      [](const drogon::HttpRequestPtr &req,
          std::function<void(const drogon::HttpResponsePtr &)> &&callback) {
-        // 夹具歌单 trackCount=0：get_playlist 仍会打一次首屏，回空列表即可。
-        callback(jsonResponse(R"({"code":200,"songs":[]})"));
+        countRequest("/playlist/track/all");
+        const std::int64_t playlist_id = parseInt64(req->getParameter("id"));
+
+        std::int64_t offset = parseInt64(req->getParameter("offset"));
+        std::int64_t limit = parseInt64(req->getParameter("limit"));
+        if (offset < 0) {
+          offset = 0;
+        }
+        if (limit <= 0) {
+          limit = 500;
+        }
+
+        bool dynamic = false;
+        bool deleted = false;
+        std::vector<std::int64_t> ids;
+        {
+          std::lock_guard<std::mutex> lock(g_state_mu);
+          const auto it = g_playlists.find(playlist_id);
+          if (it != g_playlists.end()) {
+            dynamic = true;
+            ids = it->second.track_ids;
+          } else if (g_dynamic_playlist_ids.count(playlist_id) != 0) {
+            deleted = true;
+          }
+        }
+
+        Json::Value root;
+        if (deleted) {
+          root["code"] = 404;
+          root["msg"] = "歌单不存在";
+        } else {
+          // 既有夹具歌单 trackCount=0；动态歌单按状态返回。
+          root["code"] = 200;
+          root["songs"] = Json::Value(Json::arrayValue);
+          if (dynamic) {
+            const std::size_t begin = static_cast<std::size_t>(offset);
+            const std::size_t end = std::min(
+                ids.size(), begin + static_cast<std::size_t>(limit));
+            if (begin < ids.size()) {
+              for (std::size_t i = begin; i < end; ++i) {
+                root["songs"].append(
+                    songJson(ids[i], static_cast<int>(i)));
+              }
+            }
+          }
+        }
+        Json::StreamWriterBuilder writer;
+        writer["indentation"] = "";
+        callback(jsonResponse(Json::writeString(writer, root)));
+      },
+      {drogon::Get});
+
+  app.registerHandler(
+      "/playlist/create",
+      [](const drogon::HttpRequestPtr &req,
+         std::function<void(const drogon::HttpResponsePtr &)> &&callback) {
+        countRequest("/playlist/create");
+        countWriteCookie(req);
+        const std::string name = req->getParameter("name");
+        if (name.empty()) {
+          callback(jsonResponse(R"({"code":400,"message":"请求参数错误"})"));
+          return;
+        }
+        std::int64_t id = 0;
+        {
+          std::lock_guard<std::mutex> lock(g_state_mu);
+          id = g_next_playlist_id++;
+          g_dynamic_playlist_ids.insert(id);
+          StoredPlaylist playlist;
+          playlist.id = id;
+          playlist.name = name;
+          g_playlists.emplace(id, std::move(playlist));
+        }
+        Json::Value root;
+        root["code"] = 200;
+        root["id"] = static_cast<Json::Int64>(id);
+        Json::StreamWriterBuilder writer;
+        writer["indentation"] = "";
+        callback(jsonResponse(Json::writeString(writer, root)));
+      },
+      {drogon::Get});
+
+  app.registerHandler(
+      "/playlist/delete",
+      [](const drogon::HttpRequestPtr &req,
+         std::function<void(const drogon::HttpResponsePtr &)> &&callback) {
+        countRequest("/playlist/delete");
+        countWriteCookie(req);
+        const std::int64_t id = parseInt64(req->getParameter("id"));
+        bool found = false;
+        {
+          std::lock_guard<std::mutex> lock(g_state_mu);
+          found = g_playlists.erase(id) > 0;
+        }
+        if (!found) {
+          callback(jsonResponse(R"({"code":404,"message":"歌单不存在"})"));
+          return;
+        }
+        callback(jsonResponse(R"({"code":200})"));
+      },
+      {drogon::Get});
+
+  app.registerHandler(
+      "/playlist/name/update",
+      [](const drogon::HttpRequestPtr &req,
+         std::function<void(const drogon::HttpResponsePtr &)> &&callback) {
+        countRequest("/playlist/name/update");
+        countWriteCookie(req);
+        const std::int64_t id = parseInt64(req->getParameter("id"));
+        const std::string name = req->getParameter("name");
+        bool found = false;
+        {
+          std::lock_guard<std::mutex> lock(g_state_mu);
+          const auto it = g_playlists.find(id);
+          if (it != g_playlists.end()) {
+            it->second.name = name;
+            found = true;
+          }
+        }
+        if (!found) {
+          callback(jsonResponse(R"({"code":404,"message":"歌单不存在"})"));
+          return;
+        }
+        callback(jsonResponse(R"({"code":200})"));
+      },
+      {drogon::Get});
+
+  app.registerHandler(
+      "/playlist/desc/update",
+      [](const drogon::HttpRequestPtr &req,
+         std::function<void(const drogon::HttpResponsePtr &)> &&callback) {
+        countRequest("/playlist/desc/update");
+        countWriteCookie(req);
+        const std::int64_t id = parseInt64(req->getParameter("id"));
+        const std::string desc = req->getParameter("desc");
+        bool found = false;
+        {
+          std::lock_guard<std::mutex> lock(g_state_mu);
+          const auto it = g_playlists.find(id);
+          if (it != g_playlists.end()) {
+            it->second.description = desc;
+            found = true;
+          }
+        }
+        if (!found) {
+          callback(jsonResponse(R"({"code":404,"message":"歌单不存在"})"));
+          return;
+        }
+        callback(jsonResponse(R"({"code":200})"));
+      },
+      {drogon::Get});
+
+  app.registerHandler(
+      "/playlist/tracks",
+      [](const drogon::HttpRequestPtr &req,
+         std::function<void(const drogon::HttpResponsePtr &)> &&callback) {
+        countRequest("/playlist/tracks");
+        countWriteCookie(req);
+        const std::string op = req->getParameter("op");
+        const std::int64_t id = parseInt64(req->getParameter("pid"));
+        const std::vector<std::int64_t> tracks =
+            parseTrackIds(req->getParameter("tracks"));
+        bool found = false;
+        {
+          std::lock_guard<std::mutex> lock(g_state_mu);
+          const auto it = g_playlists.find(id);
+          if (it != g_playlists.end()) {
+            found = true;
+            if (op == "add") {
+              it->second.track_ids.insert(it->second.track_ids.end(),
+                                          tracks.begin(), tracks.end());
+            } else if (op == "del") {
+              auto &ids = it->second.track_ids;
+              ids.erase(std::remove_if(ids.begin(), ids.end(),
+                                       [&tracks](std::int64_t track_id) {
+                                         return std::find(tracks.begin(),
+                                                          tracks.end(),
+                                                          track_id) !=
+                                                tracks.end();
+                                       }),
+                        ids.end());
+            }
+          }
+        }
+        if (!found) {
+          callback(jsonResponse(R"({"code":404,"message":"歌单不存在"})"));
+          return;
+        }
+        if (op != "add" && op != "del") {
+          callback(jsonResponse(R"({"code":400,"message":"请求参数错误"})"));
+          return;
+        }
+        callback(jsonResponse(R"({"code":200})"));
       },
       {drogon::Get});
 

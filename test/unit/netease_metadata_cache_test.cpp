@@ -141,6 +141,14 @@ public:
                   std::move(revalidate));
   }
 
+  void invalidate(const MetadataCacheKey &key) override {
+    ++invalidations;
+    last_invalidated = key;
+  }
+
+  int invalidations = 0;
+  MetadataCacheKey last_invalidated;
+
 private:
   template <typename T>
   Result<std::shared_ptr<const T>>

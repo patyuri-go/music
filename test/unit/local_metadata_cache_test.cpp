@@ -98,6 +98,8 @@ public:
     return unexpected<Playlist>();
   }
 
+  void invalidate(const MetadataCacheKey &) override {}
+
 private:
   template <typename T>
   static Result<std::shared_ptr<const T>> unexpected() {

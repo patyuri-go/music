@@ -414,6 +414,25 @@ target_include_directories(stream_cancel_test PRIVATE
 )
 musicd_test_target(stream_cancel_test)
 
+# 网易云 PlaylistWriter：直连 fake_netease，不经过 musicd HTTP 写路由。
+add_executable(netease_playlist_write_integration
+  ./test/netease_playlist_write_integration.cpp
+)
+target_link_libraries(netease_playlist_write_integration PRIVATE
+  musicd::providers_netease
+  musicd::providers_netease_api
+  musicd::cache
+  musicd::media
+  musicd::core
+  Drogon::Drogon
+  JsonCpp::JsonCpp
+)
+target_include_directories(netease_playlist_write_integration PRIVATE
+  ${MUSICD_COMPONENT_INCLUDES}
+  ${CMAKE_CURRENT_SOURCE_DIR}/test
+)
+musicd_test_target(netease_playlist_write_integration)
+
 # 假存储服务：按实体 id 返回确定字节，并带控制端点。
 add_executable(fake_storage ./test/fake_storage.cpp)
 target_link_libraries(fake_storage PRIVATE Drogon::Drogon)

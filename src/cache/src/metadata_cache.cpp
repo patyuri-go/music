@@ -184,6 +184,28 @@ public:
                               std::move(revalidate));
   }
 
+  void invalidate(const MetadataCacheKey &key) override {
+    auto state = state_;
+    std::lock_guard<std::mutex> lock(state->mutex);
+    for (auto it = state->entries.begin(); it != state->entries.end();) {
+      if (it->first.ns == key.ns && it->first.id == key.id) {
+        state->lru.erase(it->second.lru);
+        it = state->entries.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    // 清掉待验证任务，避免它们继续占着 pending 名额；即使任务已经拿到
+    // generation，也会因为条目不存在或 generation 不匹配而放弃写回。
+    for (auto it = state->pending.begin(); it != state->pending.end();) {
+      if (it->first.ns == key.ns && it->first.id == key.id) {
+        it = state->pending.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
 private:
   template <typename T>
   Result<std::shared_ptr<const T>>

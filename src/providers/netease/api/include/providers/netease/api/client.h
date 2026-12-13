@@ -233,6 +233,30 @@ public:
   playlist_tracks(std::int64_t id, int limit, int offset,
                   const media_library::CallContext &ctx);
 
+  // 写歌单。调用方负责先确认 cookie 存在；这些端点仍在统一 cookie 白名单内。
+  media_library::Result<std::int64_t>
+  create_playlist(const std::string &name,
+                  const media_library::CallContext &ctx);
+  media_library::Status delete_playlist(std::int64_t id,
+                                        const media_library::CallContext &ctx);
+  media_library::Status rename_playlist(std::int64_t id,
+                                        const std::string &name,
+                                        const media_library::CallContext &ctx);
+  media_library::Status
+  update_playlist_description(std::int64_t id, const std::string &description,
+                              const media_library::CallContext &ctx);
+  media_library::Status
+  add_playlist_tracks(std::int64_t id,
+                      const std::vector<std::int64_t> &track_ids,
+                      const media_library::CallContext &ctx);
+  media_library::Status
+  remove_playlist_tracks(std::int64_t id,
+                         const std::vector<std::int64_t> &track_ids,
+                         const media_library::CallContext &ctx);
+
+  // 当前是否配置了 cookie。每次读取配置接口的最新值，失败时回退到构造参数。
+  bool has_cookie() const;
+
   const NeteaseClientOptions &options() const noexcept { return options_; }
 
 private:
@@ -241,6 +265,8 @@ private:
   get_json(const std::string &path,
            std::vector<std::pair<std::string, std::string>> query,
            const media_library::CallContext &ctx, bool cacheable = true);
+
+  std::string current_cookie() const;
 
   std::shared_ptr<NeteaseTransport> transport_;
   NeteaseClientOptions options_;

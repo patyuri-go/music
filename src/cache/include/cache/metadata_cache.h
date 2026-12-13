@@ -90,6 +90,10 @@ public:
                const MetadataCacheConfig &config,
                std::function<Result<Playlist>()> fetch,
                std::function<Result<Playlist>(musicd::RequestCancel &)> revalidate) = 0;
+
+  // 删除所有 kind 下 ns/id 匹配的条目。用于写入后让后续读取重新取数；
+  // 已投递的验证任务会因条目不存在或 generation 不匹配而丢弃。
+  virtual void invalidate(const MetadataCacheKey &key) = 0;
 };
 
 // 创建缓存。validator_pool 由组合根注入，缓存自己不创建线程；为空返回
