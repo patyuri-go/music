@@ -448,6 +448,115 @@ void runSubsonic(const Config &cfg) {
           "deletePlaylist 后 getPlaylist -> code 70");
   }
 
+  // 网易云库内歌单：PlaylistDirectory 组合更新 + Subsonic 接入。
+  {
+    const std::string netease_ref = "netease-main:playlist:8999";
+    const std::string netease_track = "netease-main:track:103";
+
+    const Response initial =
+        get(cfg, cfg.subsonic_port,
+            "/rest/getPlaylist?id=" + urlEncodeRef(netease_ref));
+    const Json::Value initial_pl =
+        parse(initial.body)["subsonic-response"]["playlist"];
+    check(initial_pl["name"].asString() == "fixture update playlist",
+          "Netease getPlaylist 初始名称正确（实际 " +
+              initial_pl["name"].asString() + "）");
+    check(initial_pl["comment"].asString() == "fixture update description",
+          "Netease getPlaylist 初始描述正确");
+    check(initial_pl["entry"].size() == 2 &&
+              initial_pl["entry"][0]["id"].asString() ==
+                  "netease-main:track:101" &&
+              initial_pl["entry"][1]["id"].asString() ==
+                  "netease-main:track:102",
+          "Netease getPlaylist 初始曲目正确");
+
+    const std::string renamed = "netease update renamed";
+    const Response rename_resp = test_http::httpRequest(
+        cfg.host, cfg.subsonic_port, "POST",
+        "/rest/createPlaylist?playlistId=" + urlEncodeRef(netease_ref) +
+            "&name=" + urlEncodeRef(renamed));
+    check(parse(rename_resp.body)["subsonic-response"]["status"].asString() ==
+              "ok",
+          "Netease createPlaylist(playlistId+name) -> ok（实际 " +
+              rename_resp.body + "）");
+
+    const Response after_rename =
+        get(cfg, cfg.subsonic_port,
+            "/rest/getPlaylist?id=" + urlEncodeRef(netease_ref));
+    const Json::Value after_rename_pl =
+        parse(after_rename.body)["subsonic-response"]["playlist"];
+    check(after_rename_pl["name"].asString() == renamed,
+          "Netease createPlaylist 改名生效（实际 " +
+              after_rename_pl["name"].asString() + "）");
+
+    // songId 是整体替换语义：库内 writer 不支持，必须在任何修改前拒绝。
+    const Response replace_resp = test_http::httpRequest(
+        cfg.host, cfg.subsonic_port, "POST",
+        "/rest/createPlaylist?playlistId=" + urlEncodeRef(netease_ref) +
+            "&songId=" + urlEncodeRef(netease_track));
+    const Json::Value replace_env = parse(replace_resp.body);
+    check(replace_env["subsonic-response"]["status"].asString() == "failed",
+          "Netease createPlaylist(songId) 被拒绝（实际 " + replace_resp.body +
+              "）");
+    check(replace_env["subsonic-response"]["error"]["code"].asInt() == 30,
+          "Netease songId 整体替换 -> Subsonic code 30");
+
+    const Response after_replace =
+        get(cfg, cfg.subsonic_port,
+            "/rest/getPlaylist?id=" + urlEncodeRef(netease_ref));
+    const Json::Value after_replace_pl =
+        parse(after_replace.body)["subsonic-response"]["playlist"];
+    check(after_replace_pl["name"].asString() == renamed &&
+              after_replace_pl["entry"].size() == 2,
+          "Netease songId 被拒后名字与曲目未变");
+
+    const std::string updated_name = "netease update final";
+    const std::string updated_comment = "updated comment";
+    const Response update_resp = test_http::httpRequest(
+        cfg.host, cfg.subsonic_port, "POST",
+        "/rest/updatePlaylist?playlistId=" + urlEncodeRef(netease_ref) +
+            "&name=" + urlEncodeRef(updated_name) +
+            "&comment=" + urlEncodeRef(updated_comment) +
+            "&songIdToAdd=" + urlEncodeRef(netease_track) +
+            "&songIndexToRemove=0");
+    check(parse(update_resp.body)["subsonic-response"]["status"].asString() ==
+              "ok",
+          "Netease updatePlaylist(删0+加曲+改名+描述) -> ok（实际 " +
+              update_resp.body + "）");
+
+    const Response after_update =
+        get(cfg, cfg.subsonic_port,
+            "/rest/getPlaylist?id=" + urlEncodeRef(netease_ref));
+    const Json::Value after_update_pl =
+        parse(after_update.body)["subsonic-response"]["playlist"];
+    check(after_update_pl["name"].asString() == updated_name,
+          "Netease updatePlaylist 改名生效");
+    check(after_update_pl["comment"].asString() == updated_comment,
+          "Netease updatePlaylist 描述生效");
+    check(after_update_pl["entry"].size() == 2 &&
+              after_update_pl["entry"][0]["id"].asString() ==
+                  "netease-main:track:102" &&
+              after_update_pl["entry"][1]["id"].asString() == netease_track,
+          "Netease updatePlaylist 删除索引 0 并追加顺序正确");
+
+    const Response clear_desc = test_http::httpRequest(
+        cfg.host, cfg.subsonic_port, "POST",
+        "/rest/updatePlaylist?playlistId=" + urlEncodeRef(netease_ref) +
+            "&comment=");
+    check(parse(clear_desc.body)["subsonic-response"]["status"].asString() ==
+              "ok",
+          "Netease updatePlaylist(comment=) -> ok（实际 " + clear_desc.body +
+              "）");
+    const Response after_clear =
+        get(cfg, cfg.subsonic_port,
+            "/rest/getPlaylist?id=" + urlEncodeRef(netease_ref));
+    const Json::Value after_clear_pl =
+        parse(after_clear.body)["subsonic-response"]["playlist"];
+    check(!after_clear_pl.isMember("comment") ||
+              after_clear_pl["comment"].asString().empty(),
+          "Netease comment= 清空描述");
+  }
+
   const Response bad_song = test_http::httpRequest(
       cfg.host, cfg.subsonic_port, "POST",
       "/rest/createPlaylist?name=" + std::string(fixture::kPrefix) +

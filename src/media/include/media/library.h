@@ -232,6 +232,9 @@ public:
   virtual Result<Playlist> rename_playlist(const PlaylistRef &ref,
                                            const std::string &name,
                                            const CallContext &ctx) = 0;
+  virtual Result<Playlist>
+  update_description(const PlaylistRef &ref, const std::string &description,
+                     const CallContext &ctx) = 0;
   virtual Status delete_playlist(const PlaylistRef &ref,
                                  const CallContext &ctx) = 0;
 

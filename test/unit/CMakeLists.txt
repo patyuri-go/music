@@ -37,6 +37,7 @@ add_executable(unit_tests
   ./cookie_test.cpp
   ./netease_cookie_test.cpp
   ./netease_playlist_write_test.cpp
+  ./playlist_directory_write_test.cpp
   ./media_runtime_options_test.cpp
   ./component_headers_test.cpp
 )

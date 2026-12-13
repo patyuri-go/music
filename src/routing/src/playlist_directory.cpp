@@ -958,11 +958,89 @@ PlaylistDirectoryImpl::update_playlist(const PlaylistRef &ref,
         Error::make(ErrorCode::InvalidRequest, "invalid playlist reference"));
   }
   if (!ref.library_id.empty()) {
-    // 库侧 PlaylistWriter 没有批量更新能力；不做 clear+add 的非原子拼凑。
-    Error error =
-        Error::make(ErrorCode::Unsupported, "playlist update is not implemented");
-    error.library_id = ref.library_id;
-    return Result<Sourced<Playlist>>::failure(std::move(error));
+    // 库侧 writer 没有批量更新能力，这里只做能力分解：每一步仍是独立
+    // 的上游写请求，任一步失败不自动回滚。
+    if (edit.replace_tracks.has_value()) {
+      Error error = Error::make(
+          ErrorCode::Unsupported,
+          "replacing all tracks is not supported for library playlists");
+      error.library_id = ref.library_id;
+      return Result<Sourced<Playlist>>::failure(std::move(error));
+    }
+    if (edit.name.has_value() && edit.name->empty()) {
+      Error error = Error::make(ErrorCode::InvalidRequest,
+                                "playlist name must not be empty");
+      error.library_id = ref.library_id;
+      return Result<Sourced<Playlist>>::failure(std::move(error));
+    }
+
+    const bool has_changes = edit.name.has_value() ||
+                             edit.description.has_value() ||
+                             !edit.add_tracks.empty() ||
+                             !edit.remove_indices.empty();
+    if (!has_changes) {
+      // 没有字段要改：按读路径返回当前快照，不占写名额。
+      return get_playlist(ref, ctx);
+    }
+
+    auto written =
+        with_writer(ref.library_id, ctx, [&](PlaylistWriter &writer) {
+          std::optional<Playlist> current;
+          auto apply = [&](const char *step,
+                           auto &&operation) -> std::optional<Error> {
+            auto result = operation();
+            if (!result.ok()) {
+              Error error = result.error();
+              if (current.has_value()) {
+                error.message += "（前面的修改可能已生效）";
+              }
+              error.message = std::string(step) + "失败: " + error.message;
+              if (error.library_id.empty()) {
+                error.library_id = ref.library_id;
+              }
+              return error;
+            }
+            current = std::move(result).value();
+            return std::nullopt;
+          };
+
+          if (!edit.remove_indices.empty()) {
+            if (auto error = apply("删除曲目", [&] {
+                  return writer.remove_tracks(ref, edit.remove_indices, ctx);
+                })) {
+              return Result<Playlist>::failure(std::move(*error));
+            }
+          }
+          if (!edit.add_tracks.empty()) {
+            if (auto error = apply("追加曲目", [&] {
+                  return writer.add_tracks(ref, edit.add_tracks, std::nullopt,
+                                           ctx);
+                })) {
+              return Result<Playlist>::failure(std::move(*error));
+            }
+          }
+          if (edit.name.has_value()) {
+            if (auto error = apply("重命名歌单", [&] {
+                  return writer.rename_playlist(ref, *edit.name, ctx);
+                })) {
+              return Result<Playlist>::failure(std::move(*error));
+            }
+          }
+          if (edit.description.has_value()) {
+            if (auto error = apply("更新歌单描述", [&] {
+                  return writer.update_description(ref, *edit.description, ctx);
+                })) {
+              return Result<Playlist>::failure(std::move(*error));
+            }
+          }
+
+          if (!current.has_value()) {
+            return Result<Playlist>::failure(Error::make(
+                ErrorCode::InvalidRequest, "playlist update has no changes"));
+          }
+          return Result<Playlist>::success(std::move(*current));
+        });
+    return wrap_written(std::move(written));
   }
   if (store_ == nullptr) {
     return unsupported_playlist();

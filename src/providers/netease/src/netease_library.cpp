@@ -1762,6 +1762,30 @@ NeteaseLibrary::rename_playlist(const PlaylistRef &ref,
   return fetch_written_playlist(client.value(), ref, ctx, "重命名歌单");
 }
 
+Result<Playlist>
+NeteaseLibrary::update_description(const PlaylistRef &ref,
+                                   const std::string &description,
+                                   const CallContext &ctx) {
+  using R = Result<Playlist>;
+  std::lock_guard<std::mutex> write_lock(write_mutex_);
+
+  auto client = acquire_write_client();
+  if (!client.ok()) {
+    return R::failure(client.error());
+  }
+  auto id = playlist_id_of(ref);
+  if (!id.ok()) {
+    return R::failure(id.error());
+  }
+  auto updated = client.value()->update_playlist_description(
+      id.value(), description, ctx);
+  if (!updated.ok()) {
+    return R::failure(updated.error());
+  }
+  invalidate_playlist_cache(ref);
+  return fetch_written_playlist(client.value(), ref, ctx, "更新歌单描述");
+}
+
 Status NeteaseLibrary::delete_playlist(const PlaylistRef &ref,
                                        const CallContext &ctx) {
   std::lock_guard<std::mutex> write_lock(write_mutex_);

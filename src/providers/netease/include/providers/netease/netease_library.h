@@ -110,6 +110,9 @@ public:
   Result<Playlist> rename_playlist(const PlaylistRef &ref,
                                    const std::string &name,
                                    const CallContext &ctx) override;
+  Result<Playlist> update_description(const PlaylistRef &ref,
+                                      const std::string &description,
+                                      const CallContext &ctx) override;
   Status delete_playlist(const PlaylistRef &ref,
                          const CallContext &ctx) override;
   Result<Playlist> add_tracks(const PlaylistRef &ref,

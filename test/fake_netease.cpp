@@ -215,6 +215,18 @@ int main() {
   const std::uint16_t port = freePort();
   const std::string base = "http://127.0.0.1:" + std::to_string(port);
 
+  // Subsonic 歌单更新用例的预置歌单：两首曲目，可改名/改描述/加曲/删曲。
+  {
+    std::lock_guard<std::mutex> lock(g_state_mu);
+    StoredPlaylist seeded;
+    seeded.id = 8999;
+    seeded.name = "fixture update playlist";
+    seeded.description = "fixture update description";
+    seeded.track_ids = {101, 102};
+    g_playlists.emplace(seeded.id, std::move(seeded));
+    g_dynamic_playlist_ids.insert(8999);
+  }
+
   auto &app = drogon::app();
   app.addListener("127.0.0.1", port);
   app.setThreadNum(2);

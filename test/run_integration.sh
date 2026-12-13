@@ -76,7 +76,8 @@ if [[ $SOURCE_CONFIG_MISSING -eq 1 ]]; then
     { "type": "local", "id": "local-main", "display_name": "本地音乐",
       "storage_port": 15666, "storage_timeout_ms": 5000 },
     { "type": "netease", "id": "netease-main", "display_name": "网易云音乐",
-      "enabled": true, "api_base": "http://127.0.0.1:3000", "uid": 17688534379 }
+      "enabled": true, "api_base": "http://127.0.0.1:3000", "uid": 17688534379,
+      "cookie": "MUSIC_U=fixture" }
   ],
   "image_cache": {
     "enabled": true,
