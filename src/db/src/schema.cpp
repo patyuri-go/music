@@ -637,7 +637,7 @@ void migrate(db::Session &session) {
         if (!root.has_value()) {
           continue;
         }
-        const std::string v = storage::toVirtual(root->get(), real);
+        const std::string v = db::storage::toVirtual(root->get(), real);
         if (v == real) {
           continue;
         }
@@ -655,7 +655,7 @@ void migrate(db::Session &session) {
     }
     for (auto &c : covers) {
       for (const auto &root : roots) {
-        const std::string v = storage::toVirtual(root, c.second);
+        const std::string v = db::storage::toVirtual(root, c.second);
         if (v != c.second) {
           session.execute("UPDATE album SET cover_path = ? WHERE id = ?",
                           {v, static_cast<std::int64_t>(c.first)});

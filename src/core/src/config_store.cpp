@@ -70,12 +70,6 @@ musicd::Status validate_libraries(const LibrariesConfig &libraries) {
       if (options.storage_timeout_ms <= 0) {
         return invalid(where + ".options.storage_timeout_ms 必须大于 0");
       }
-      if (options.storage_max_concurrent < 1) {
-        return invalid(where + ".options.storage_max_concurrent 必须至少为 1");
-      }
-      if (options.storage_workers < 1) {
-        return invalid(where + ".options.storage_workers 必须至少为 1");
-      }
     } else {
       if (library.options.index() != 1) {
         return invalid(where + ".options 与 type 不匹配");

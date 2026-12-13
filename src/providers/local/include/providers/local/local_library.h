@@ -5,6 +5,7 @@
 #include "cache/cache_library.h"
 #include "media/library.h"
 #include "media/snapshot.h"
+#include "storage/storage_reader.h"
 
 #include "db/database.h"
 #include "db/session.h"
@@ -37,7 +38,8 @@ public:
       std::shared_ptr<CacheLibrary> cache = nullptr,
       std::shared_ptr<IMetadataCache> metadata_cache = nullptr,
       std::chrono::milliseconds metadata_ttl =
-          std::chrono::milliseconds{600000});
+          std::chrono::milliseconds{600000},
+      std::shared_ptr<storage::IStorageReader> storage = nullptr);
 
   // 必须在 make_shared 之后调用：注册能力接口。
   void initialize();
@@ -91,9 +93,6 @@ public:
 
   void set_cache_library(std::shared_ptr<CacheLibrary> cache) override;
 
-  // 封面文件路径；仅传输层使用。
-  std::optional<std::string> artwork_path(const SourceRef &owner) const;
-
   // 当前 Jellyfin 兼容 id 直接编码库内部 id；过渡期用它换成 SourceRef。
   std::optional<SourceRef> ref_for_compat(EntityType type, int internal_id);
 
@@ -131,18 +130,17 @@ private:
   Result<Artist> fetch_artist(const ArtistRef &ref, const CallContext &ctx);
   std::vector<std::string> genres_of(int track_id) const;
   std::optional<repo::Album> album_of(const repo::Track &row) const;
-  // 封面的两个来源：本地虚拟路径 + 云端实体 ID，至少一个非空。
-  // 与播放解析一致：entity_id 优先，取不到再回退虚拟路径。
+  // 封面来源：专辑的云端实体 ID。
   struct CoverSource {
-    std::string path;
     std::string entity_id;
   };
   CoverSource cover_source_of(const SourceRef &owner) const;
-  std::string cover_path_of(const SourceRef &owner) const;
   std::string library_id_;
   std::string display_name_;
   // 共享图片缓存；由 MediaRuntime 注入，可为空（不缓存）。
   std::shared_ptr<CacheLibrary> cache_library_;
+  // 后端存储桥；由 MediaRuntime 注入。为空时只提供元数据。
+  std::shared_ptr<storage::IStorageReader> storage_;
   // 共享领域元数据缓存；由 MediaRuntime 注入，可为空（直接读库）。
   std::shared_ptr<IMetadataCache> metadata_cache_;
   std::chrono::milliseconds metadata_ttl_{600000};

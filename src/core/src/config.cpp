@@ -99,10 +99,7 @@ std::string local_options_json(const LocalLibraryConfig &cfg) {
   json["storage_host"] = cfg.storage_host;
   json["storage_port"] = cfg.storage_port;
   json["storage_scheme"] = cfg.storage_scheme;
-  json["storage_token"] = cfg.storage_token;
   json["storage_timeout_ms"] = cfg.storage_timeout_ms;
-  json["storage_max_concurrent"] = cfg.storage_max_concurrent;
-  json["storage_workers"] = cfg.storage_workers;
   return json_util::dump(json);
 }
 
@@ -389,20 +386,9 @@ const Config &load(const std::string &file) {
         if (item.isMember("storage_scheme")) {
           options.storage_scheme = item["storage_scheme"].asString();
         }
-        if (item.isMember("storage_token")) {
-          options.storage_token = item["storage_token"].asString();
-        }
         if (item.isMember("storage_timeout_ms")) {
           options.storage_timeout_ms =
               static_cast<int>(item["storage_timeout_ms"].asInt64());
-        }
-        if (item.isMember("storage_max_concurrent")) {
-          options.storage_max_concurrent =
-              static_cast<int>(item["storage_max_concurrent"].asInt64());
-        }
-        if (item.isMember("storage_workers")) {
-          options.storage_workers =
-              static_cast<int>(item["storage_workers"].asInt64());
         }
         if (item.isMember("playlist_dir")) {
           options.playlist_dir = item["playlist_dir"].asString();
@@ -611,16 +597,6 @@ const Config &load(const std::string &file) {
     if (local.storage_timeout_ms <= 0) {
       throw std::runtime_error(what + " storage_timeout_ms 必须为正数: " +
                                std::to_string(local.storage_timeout_ms));
-    }
-    if (local.storage_max_concurrent < 1 ||
-        local.storage_max_concurrent > 128) {
-      throw std::runtime_error(
-          what + " storage_max_concurrent 超出范围 (1-128): " +
-          std::to_string(local.storage_max_concurrent));
-    }
-    if (local.storage_workers < 1 || local.storage_workers > 64) {
-      throw std::runtime_error(what + " storage_workers 超出范围 (1-64): " +
-                               std::to_string(local.storage_workers));
     }
   }
   if (loaded.image_cache.dir.empty()) {

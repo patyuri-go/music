@@ -15,7 +15,6 @@
 #include "cache/cache_object.h"
 #include "cache/metadata_cache.h"
 #include "cache/sha256.h"
-#include "content/client.h"
 #include "core/config.h"
 #include "core/error.h"
 #include "core/json_util.h"
@@ -66,6 +65,8 @@
 #include "streaming/stream_http.h"
 #include "streaming/stream_plan.h"
 #include "streaming/stream_scheduler.h"
+#include "storage/http_storage_reader.h"
+#include "storage/storage_reader.h"
 
 #include <gtest/gtest.h>
 

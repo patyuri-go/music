@@ -72,7 +72,7 @@ set(MUSICD_COMPONENT_INCLUDES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/net/include
   ${CMAKE_CURRENT_SOURCE_DIR}/src/http/include
   ${CMAKE_CURRENT_SOURCE_DIR}/src/db/include
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/content/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/storage/include
   ${CMAKE_CURRENT_SOURCE_DIR}/src/media/include
   ${CMAKE_CURRENT_SOURCE_DIR}/src/protocol/include
   ${CMAKE_CURRENT_SOURCE_DIR}/src/playlist/include
@@ -162,11 +162,12 @@ target_link_libraries(db
     OpenSSL::Crypto
 )
 
-musicd_component(content content
-  ./src/content/src/client.cpp
+musicd_component(storage storage
+  ./src/storage/src/http_storage_reader.cpp
 )
-target_link_libraries(content
-  PRIVATE CURL::libcurl TagLib::tag
+target_link_libraries(storage
+  PUBLIC musicd::core musicd::io
+  PRIVATE musicd::net
 )
 
 musicd_component(media media
@@ -247,7 +248,7 @@ target_link_libraries(providers_local
     musicd::media
     musicd::cache
     musicd::db
-    musicd::content
+    musicd::storage
     musicd::playlist
     musicd::providers_netease
   PRIVATE musicd::net musicd::http
@@ -265,6 +266,7 @@ target_link_libraries(runtime
     musicd::cache
     musicd::routing
     musicd::db
+    musicd::storage
   PRIVATE
     musicd::providers_local
     musicd::providers_netease
@@ -308,7 +310,6 @@ target_link_libraries(api
     musicd::streaming
   PRIVATE
     musicd::db
-    musicd::content
     JsonCpp::JsonCpp
 )
 
@@ -328,7 +329,7 @@ target_link_libraries(musicd PRIVATE
   musicd::cache
   musicd::routing
   musicd::db
-  musicd::content
+  musicd::storage
   musicd::net
   musicd::http
   musicd::protocol

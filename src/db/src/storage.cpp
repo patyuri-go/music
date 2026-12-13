@@ -6,6 +6,7 @@
 #include "core/config.h"
 #include "db/db.h"
 
+namespace db {
 namespace storage {
 
 namespace {
@@ -124,3 +125,4 @@ bool isUnderAnyRoot(const fs::path &target) {
 }
 
 } // namespace storage
+} // namespace db

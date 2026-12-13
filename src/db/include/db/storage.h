@@ -6,6 +6,7 @@
 
 #include "db/database.h"
 
+namespace db {
 namespace storage {
 
 // First path segment of a virtual path (the root name), or the whole string
@@ -33,3 +34,4 @@ std::string resolve(const std::string &virtual_path);
 bool isUnderAnyRoot(const std::filesystem::path &target);
 
 } // namespace storage
+} // namespace db

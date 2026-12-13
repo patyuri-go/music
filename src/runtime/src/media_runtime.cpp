@@ -55,7 +55,8 @@ std::shared_ptr<RuntimeState> &runtime_state() {
 
 Result<std::shared_ptr<Library>>
 create_local_library(const LibrarySpec &spec,
-                     std::shared_ptr<IMetadataCache> metadata_cache) {
+                     std::shared_ptr<IMetadataCache> metadata_cache,
+                     std::shared_ptr<storage::IStorageReader> storage) {
   // 空 options_json 兼容手工构造的 LibrarySpec；一旦提供就必须是合法对象。
   int metadata_ttl_ms = 600000;
   if (!spec.options_json.empty()) {
@@ -77,7 +78,7 @@ create_local_library(const LibrarySpec &spec,
     auto library = std::make_shared<LocalLibrary>(
         spec.library_id, spec.display_name, /*cache=*/nullptr,
         std::move(metadata_cache),
-        std::chrono::milliseconds{metadata_ttl_ms});
+        std::chrono::milliseconds{metadata_ttl_ms}, std::move(storage));
     library->initialize();
     return Result<std::shared_ptr<Library>>::success(std::move(library));
   } catch (const std::exception &e) {
@@ -278,10 +279,11 @@ MediaRuntime::MediaRuntime(const MediaRuntimeOptions &options) {
   const std::shared_ptr<IMetadataCache> metadata_cache = next->metadata_cache;
   const std::shared_ptr<config::INeteaseConfig> netease_config =
       options.netease_config;
+  const std::shared_ptr<storage::IStorageReader> storage = options.storage;
   const std::map<PlatformKind, LibraryFactory> factories = {
       {PlatformKind::Local,
-       [metadata_cache](const LibrarySpec &spec) {
-         return create_local_library(spec, metadata_cache);
+       [metadata_cache, storage](const LibrarySpec &spec) {
+         return create_local_library(spec, metadata_cache, storage);
        }},
       {PlatformKind::NetEase,
        [metadata_cache, netease_config](const LibrarySpec &spec) {

@@ -2,18 +2,13 @@
 
 #include "core/config.h"
 #include "db/db.h"
-#include "core/mime.h"
-#include "content/client.h"
 #include "db/schema.h"
-#include "db/storage.h"
 
 #include "core/json_util.h"
 #include "cache/artwork_cache.h"
 #include "cache/metadata_cache.h"
 #include "io/byte_io.h"
-#include "io/file_stream.h"
 #include "media/source_ref.h"
-#include "net/http_stream.h"
 #include "providers/netease/lyric_parser.h"
 
 #include <algorithm>
@@ -21,22 +16,15 @@
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
-#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <optional>
 #include <sstream>
-#include <system_error>
 #include <unordered_map>
 #include <unordered_set>
 
 namespace media_library {
 namespace {
-
-// 封面缓存标签：优先沿用历史虚拟路径哈希，保证已缓存结果不因回填实体 id 失效。
-std::string cover_tag(const std::string &path, const std::string &entity_id) {
-  return path.empty() ? entity_id : path;
-}
 
 // 搜索游标就是聚合流里的十进制偏移，与网易云库同一约定；空/非法一律当 0。
 int search_offset(const std::optional<std::string> &cursor) {
@@ -82,35 +70,6 @@ std::string mime_for(const std::string &format) {
 
 // CallContext 的 deadline 与 steady_clock 同一时基；探测超时取剩余时间，
 // 至少 1ms，避免 deadline 已过时把 0 传给 libcurl（0 表示不限制）。
-std::int64_t open_timeout_for(const CallContext &ctx,
-                              std::int64_t fallback_ms) {
-  if (!ctx.deadline_ms().has_value()) {
-    return fallback_ms;
-  }
-  using namespace std::chrono;
-  const std::int64_t now =
-      duration_cast<milliseconds>(steady_clock::now().time_since_epoch())
-          .count();
-  const std::int64_t left = *ctx.deadline_ms() - now;
-  if (left <= 0) {
-    return 1;
-  }
-  // 请求预算与库自身的传输上限取小：流式请求的 30s setup 预算不该把
-  // 存储原本的 1.2s 超时放松掉。
-  return std::min(left, fallback_ms);
-}
-
-// 探针阶段的放弃判据：库把流交给 HTTP 层之前，客户端断开或预算耗尽
-// 也要能立刻停掉上游。lambda 捕获令牌（而不是 ctx 引用），因为调用
-// 可能发生在发起请求的栈帧之外。
-http_client::CancelHook abandon_hook(const CallContext &ctx) {
-  std::shared_ptr<media_library::RequestCancel> cancel = ctx.cancel;
-  if (cancel == nullptr) {
-    return {};
-  }
-  return [cancel]() { return cancel->should_stop(); };
-}
-
 bool contains_name(const std::vector<ArtistLink> &links,
                    const std::string &name) {
   const std::string needle = lower(name);
@@ -174,10 +133,12 @@ std::string text_at(const db::Row &row, std::size_t index) {
 LocalLibrary::LocalLibrary(std::string library_id, std::string display_name,
                            std::shared_ptr<CacheLibrary> cache,
                            std::shared_ptr<IMetadataCache> metadata_cache,
-                           std::chrono::milliseconds metadata_ttl)
+                           std::chrono::milliseconds metadata_ttl,
+                           std::shared_ptr<storage::IStorageReader> storage)
     : library_id_(std::move(library_id)),
       display_name_(std::move(display_name)),
       cache_library_(std::move(cache)),
+      storage_(std::move(storage)),
       metadata_cache_(std::move(metadata_cache)),
       metadata_ttl_(metadata_ttl) {}
 
@@ -336,8 +297,7 @@ Track LocalLibrary::build_track(const repo::Track &row) {
             ref_for(EntityType::AlbumArtist, artist_id), artist->name});
       }
     }
-    const std::string tag = cover_tag(album->cover_path, album->entity_id);
-    if (!tag.empty()) {
+    if (!album->entity_id.empty()) {
       track.artwork =
           ArtworkRef{ref_for(EntityType::Album, album->id), "primary"};
     }
@@ -366,8 +326,7 @@ Album LocalLibrary::build_album(const repo::Album &row) {
     }
   }
 
-  const std::string tag = cover_tag(row.cover_path, row.entity_id);
-  if (!tag.empty()) {
+  if (!row.entity_id.empty()) {
     album.artwork = ArtworkRef{album.ref, "primary"};
   }
   return album;
@@ -379,8 +338,7 @@ Artist LocalLibrary::build_artist(const repo::Artist &row) {
   artist.name = row.name;
   artist.sort_name = row.sort_name;
   const CoverSource cover = cover_source_of(artist.ref);
-  const std::string tag = cover_tag(cover.path, cover.entity_id);
-  if (!tag.empty()) {
+  if (!cover.entity_id.empty()) {
     artist.artwork = ArtworkRef{artist.ref, "primary"};
   }
   return artist;
@@ -502,8 +460,7 @@ LocalLibrary::build_tracks(const std::vector<repo::Track> &rows) {
       if (album_artist_it != album_artists.end()) {
         track.album_artists = album_artist_it->second;
       }
-      const std::string tag = cover_tag(album.cover_path, album.entity_id);
-      if (!tag.empty()) {
+      if (!album.entity_id.empty()) {
         track.artwork =
             ArtworkRef{ref_for(EntityType::Album, album.id), "primary"};
       }
@@ -552,8 +509,7 @@ LocalLibrary::build_albums(const std::vector<repo::Album> &rows) {
     if (artist_it != album_artists.end()) {
       album.artists = artist_it->second;
     }
-    const std::string tag = cover_tag(row.cover_path, row.entity_id);
-    if (!tag.empty()) {
+    if (!row.entity_id.empty()) {
       album.artwork = ArtworkRef{album.ref, "primary"};
     }
     out.push_back(std::move(album));
@@ -575,21 +531,19 @@ LocalLibrary::build_artists(const std::vector<repo::Artist> &rows) {
     artist_params.push_back(static_cast<std::int64_t>(row.id));
   }
 
-  // 与单条 cover_path_of 的语义一致：任一有封面的专辑即可；
+  // 与单条 cover_source_of 的语义一致：任一有实体 id 的专辑即可；
   // 批量路径固定取 album id 最小的一张，避免结果随扫描顺序变化。
-  std::unordered_map<int, std::string> covers;
+  std::unordered_set<int> covers;
   for (const db::Row &row :
-       db().query("SELECT aa.artist_id, al.cover_path, al.entity_id FROM "
-                  "album_artist aa JOIN album al ON al.id = aa.album_id WHERE "
+       db().query("SELECT aa.artist_id FROM album_artist aa "
+                  "JOIN album al ON al.id = aa.album_id WHERE "
                   "aa.artist_id IN (" +
                       schema::sql::placeholders(rows.size()) +
-                      ") AND ((al.entity_id IS NOT NULL AND al.entity_id <> '') "
-                      "OR (al.cover_path IS NOT NULL AND al.cover_path <> '')) "
+                      ") AND al.entity_id IS NOT NULL AND al.entity_id <> '' "
                       "ORDER BY aa.artist_id, al.id",
                   artist_params)
            .rows) {
-    covers.emplace(static_cast<int>(int_at(row, 0)),
-                   cover_tag(text_at(row, 1), text_at(row, 2)));
+    covers.insert(static_cast<int>(int_at(row, 0)));
   }
 
   for (const repo::Artist &row : rows) {
@@ -961,19 +915,21 @@ LocalLibrary::resolve_playback(const TrackRef &ref, StreamIntent intent,
     return R::success(ResolvedStream{std::move(metadata), nullptr});
   }
 
-  const std::string locator = content::content_url(row->entity_id);
-  const std::int64_t timeout =
-      open_timeout_for(ctx, content::timeout_ms());
-  auto probe = musicd::io::make_http_stream(
-      locator, metadata.mime_type,
-      metadata.size_bytes > 0
-          ? std::optional<std::int64_t>(metadata.size_bytes)
-          : std::nullopt,
-      metadata.seekable, timeout, 5, 0, abandon_hook(ctx));
-  if (!probe.ok()) {
-    return R::failure(probe.error());
+  if (storage_ == nullptr) {
+    return R::failure(Error::make(
+        ErrorCode::ProviderUnavailable, "storage service is not configured"));
   }
-  auto *meta = musicd::io::as_stream_metadata(probe.value().get());
+  auto opened = storage_->open(row->entity_id,
+                               storage::OpenOptions{ctx.cancel});
+  if (!opened.ok()) {
+    return R::failure(opened.error());
+  }
+  std::unique_ptr<musicd::io::IByteReader> stream = std::move(opened).value();
+  if (stream == nullptr) {
+    return R::failure(
+        Error::make(ErrorCode::Internal, "storage returned no stream"));
+  }
+  auto *meta = musicd::io::as_stream_metadata(stream.get());
   if (meta == nullptr) {
     std::cerr << "local stream lacks metadata capability" << std::endl;
     return R::failure(Error::make(ErrorCode::Internal,
@@ -991,7 +947,7 @@ LocalLibrary::resolve_playback(const TrackRef &ref, StreamIntent intent,
     metadata.mime_type = info.mime_type;
   }
   return R::success(
-      ResolvedStream{std::move(metadata), std::move(probe).value()});
+      ResolvedStream{std::move(metadata), std::move(stream)});
 }
 
 Result<Lyrics> LocalLibrary::get_lyrics(const TrackRef &ref,
@@ -1035,21 +991,21 @@ LocalLibrary::cover_source_of(const SourceRef &owner) const {
 
   if (owner.entity_type == EntityType::Album) {
     const auto result =
-        db().query("SELECT cover_path, entity_id FROM album WHERE id = ?",
+        db().query("SELECT entity_id FROM album WHERE id = ?",
                    {static_cast<std::int64_t>(*internal_id)});
     if (!result.rows.empty()) {
-      return {text_at(result.rows.front(), 0), text_at(result.rows.front(), 1)};
+      return {text_at(result.rows.front(), 0)};
     }
     return {};
   }
 
   if (owner.entity_type == EntityType::Track) {
     const auto result =
-        db().query("SELECT al.cover_path, al.entity_id FROM track t "
+        db().query("SELECT al.entity_id FROM track t "
                    "JOIN album al ON al.id = t.album_id WHERE t.id = ?",
                    {static_cast<std::int64_t>(*internal_id)});
     if (!result.rows.empty()) {
-      return {text_at(result.rows.front(), 0), text_at(result.rows.front(), 1)};
+      return {text_at(result.rows.front(), 0)};
     }
     return {};
   }
@@ -1057,21 +1013,16 @@ LocalLibrary::cover_source_of(const SourceRef &owner) const {
   if (owner.entity_type == EntityType::Artist ||
       owner.entity_type == EntityType::AlbumArtist) {
     const auto result = db().query(
-        "SELECT al.cover_path, al.entity_id FROM album al JOIN album_artist aa "
+        "SELECT al.entity_id FROM album al JOIN album_artist aa "
         "ON aa.album_id = al.id WHERE aa.artist_id = ? AND "
-        "((al.entity_id IS NOT NULL AND al.entity_id <> '') OR "
-        "(al.cover_path IS NOT NULL AND al.cover_path <> '')) "
+        "al.entity_id IS NOT NULL AND al.entity_id <> '' "
         "ORDER BY al.id LIMIT 1",
         {static_cast<std::int64_t>(*internal_id)});
     if (!result.rows.empty()) {
-      return {text_at(result.rows.front(), 0), text_at(result.rows.front(), 1)};
+      return {text_at(result.rows.front(), 0)};
     }
   }
   return {};
-}
-
-std::string LocalLibrary::cover_path_of(const SourceRef &owner) const {
-  return cover_source_of(owner).path;
 }
 
 std::optional<std::string>
@@ -1083,19 +1034,10 @@ LocalLibrary::artwork_entity_id(const SourceRef &owner) const {
   return cover.entity_id;
 }
 
-std::optional<std::string>
-LocalLibrary::artwork_path(const SourceRef &owner) const {
-  const std::string path = cover_path_of(owner);
-  if (path.empty()) {
-    return std::nullopt;
-  }
-  return path;
-}
-
 Result<ArtworkRef> LocalLibrary::get_artwork(const SourceRef &owner,
                                              const CallContext &) {
   const CoverSource cover = cover_source_of(owner);
-  if (cover.path.empty() && cover.entity_id.empty()) {
+  if (cover.entity_id.empty()) {
     return Result<ArtworkRef>::failure(
         Error::make(ErrorCode::NotFound, "artwork not found"));
   }
@@ -1110,69 +1052,33 @@ LocalLibrary::artwork_location(const ArtworkRef &ref, StreamIntent intent,
                                const CallContext &ctx) {
   using R = Result<ResolvedStream>;
   const CoverSource cover = cover_source_of(ref.owner);
-  if (cover.path.empty() && cover.entity_id.empty()) {
+  if (cover.entity_id.empty()) {
     return R::failure(Error::make(ErrorCode::NotFound, "artwork not found"));
   }
 
-  // cover.path 是存储虚拟路径；先解析成真实文件。真实文件不存在时回退到
-  // 存储服务的实体 id（与旧取流顺序一致）。
-  const std::string resolved_path =
-      cover.path.empty() ? std::string{} : storage::resolve(cover.path);
-  std::error_code ec;
-  const bool local_file = !resolved_path.empty() &&
-                          std::filesystem::is_regular_file(resolved_path, ec) &&
-                          !ec;
-
-  std::string mime = "image/jpeg";
-  std::int64_t size_bytes = -1;
-  // 只信实体文件的内容标签；拿不到就不发 etag。
-  std::optional<std::string> etag;
-  if (local_file) {
-    const std::string detected =
-        musicd::mimeType(std::filesystem::path(resolved_path));
-    if (!detected.empty()) {
-      mime = detected;
-    }
-    const std::uintmax_t size = std::filesystem::file_size(resolved_path, ec);
-    if (!ec) {
-      size_bytes = static_cast<std::int64_t>(size);
-    }
-    etag = local_file_cache_tag(resolved_path);
-  }
-
+  const std::string mime = "image/jpeg";
   StreamMetadata metadata;
   metadata.owner = ref.owner;
   metadata.mime_type = mime;
-  metadata.size_bytes = size_bytes;
+  metadata.size_bytes = -1;
   metadata.seekable = true;
-  metadata.etag = std::move(etag);
 
   // MetadataOnly 不打开缓存，也不建立上游连接。
   if (intent == StreamIntent::MetadataOnly) {
     return R::success(ResolvedStream{std::move(metadata), nullptr});
   }
 
-  if (!local_file && cover.entity_id.empty()) {
-    return R::failure(
-        Error::make(ErrorCode::NotFound, "album has no entity id"));
-  }
-  if (!local_file && !content::enabled()) {
+  if (storage_ == nullptr) {
     return R::failure(Error::make(
         ErrorCode::ProviderUnavailable, "storage service is not configured"));
   }
 
-  const std::int64_t timeout =
-      open_timeout_for(ctx, content::timeout_ms());
-  const std::string locator =
-      local_file ? std::string{} : content::content_url(cover.entity_id);
-  auto source_factory = [local_file, resolved_path, locator, mime, timeout,
-                         abandon = abandon_hook(ctx)]()
+  const std::string entity_id = cover.entity_id;
+  std::shared_ptr<storage::IStorageReader> storage = storage_;
+  auto source_factory = [storage, entity_id,
+                         cancel = ctx.cancel]()
       -> Result<std::unique_ptr<musicd::io::IByteReader>> {
-    if (local_file) {
-      return musicd::io::make_file_stream(resolved_path, mime);
-    }
-    return musicd::io::make_http_stream(locator, mime, std::nullopt, true, timeout, 5, 0,
-                            abandon);
+    return storage->open(entity_id, storage::OpenOptions{cancel});
   };
 
   std::unique_ptr<musicd::io::IByteReader> stream;
@@ -1308,14 +1214,14 @@ CatalogSnapshot LocalLibrary::snapshot() {
   }
 
   {
-    const auto result = db().query("SELECT a.id, a.name, a.year, a.cover_path "
-                                   "FROM album a ORDER BY a.name");
+    const auto result = db().query(
+        "SELECT a.id, a.name, a.year, a.entity_id FROM album a ORDER BY a.name");
     for (const auto &source : result.rows) {
       repo::Album row;
       row.id = static_cast<int>(int_at(source, 0));
       row.name = text_at(source, 1);
       row.year = static_cast<int>(int_at(source, 2));
-      row.cover_path =
+      row.entity_id =
           is_null_at(source, 3) ? std::string() : text_at(source, 3);
       const auto it = album_artist_ids.find(row.id);
       if (it != album_artist_ids.end()) {
@@ -1334,7 +1240,7 @@ CatalogSnapshot LocalLibrary::snapshot() {
         album.artists.push_back(AlbumArtistLink{
             ref_for(EntityType::AlbumArtist, artist_id), name->second});
       }
-      if (!row.cover_path.empty()) {
+      if (!row.entity_id.empty()) {
         album.artwork = ArtworkRef{ref_for(EntityType::Album, row.id),
                                    "primary"};
         album_cover_tag.insert(row.id);

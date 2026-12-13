@@ -41,13 +41,7 @@ struct LocalLibraryConfig {
   std::string storage_host{"127.0.0.1"};
   int storage_port{5666};
   std::string storage_scheme{"http"};
-  // 非空时附加 `Authorization: Bearer <token>`。
-  std::string storage_token;
   int storage_timeout_ms{5000};
-  // 同时在途的存储流上限。
-  int storage_max_concurrent{32};
-  // 执行阻塞上游读取的线程数。
-  int storage_workers{8};
 };
 
 // 网易云音乐（经 api-enhanced 适配）。

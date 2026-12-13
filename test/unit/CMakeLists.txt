@@ -29,6 +29,7 @@ add_executable(unit_tests
   ./netease_artwork_cache_test.cpp
   ./netease_metadata_cache_test.cpp
   ./local_metadata_cache_test.cpp
+  ./storage_reader_test.cpp
   ./netease_live_test.cpp
   ./http_transport_injection_test.cpp
   ./metadata_cache_test.cpp
@@ -59,7 +60,7 @@ target_link_libraries(unit_tests PRIVATE
   musicd::cache
   musicd::routing
   musicd::db
-  musicd::content
+  musicd::storage
   musicd::net
   musicd::http
   musicd::protocol

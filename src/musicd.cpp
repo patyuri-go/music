@@ -14,7 +14,7 @@
 #include "core/error.h"
 #include "media/lyrics_ttml.h"
 #include "runtime/media_runtime.h"
-#include "content/client.h"
+#include "storage/http_storage_reader.h"
 #include "net/http_stream.h"
 #include "streaming/stream_http.h"
 #include "streaming/stream_scheduler.h"
@@ -593,20 +593,16 @@ int main(int argc, char *argv[]) {
             << std::endl;
 
   // 本地库的字节来源：外部存储服务。其余库（网易云等）不走这条链路。
-  {
-    content::Options storage;
-    storage.host = local_options.storage_host;
-    storage.port = local_options.storage_port;
-    storage.scheme = local_options.storage_scheme;
-    storage.token = local_options.storage_token;
-    storage.timeout_ms = local_options.storage_timeout_ms;
-    storage.max_concurrent = local_options.storage_max_concurrent;
-    storage.workers = local_options.storage_workers;
-    content::initialize(storage);
-    std::cout << "[boot] storage=" << storage.scheme << "://" << storage.host
-              << ":" << storage.port << " workers=" << storage.workers
-              << std::endl;
-  }
+  storage::Options storage_options;
+  storage_options.host = local_options.storage_host;
+  storage_options.port = local_options.storage_port;
+  storage_options.scheme = local_options.storage_scheme;
+  storage_options.timeout_ms = local_options.storage_timeout_ms;
+  auto storage_reader =
+      std::make_shared<storage::HttpStorageReader>(storage_options);
+  std::cout << "[boot] storage=" << storage_options.scheme << "://"
+            << storage_options.host << ":" << storage_options.port
+            << " timeout_ms=" << storage_options.timeout_ms << std::endl;
 
   // 图片缓存的配置在这里汇总；实际 CacheLibrary 由 MediaRuntime 创建并
   // 注入 LocalLibrary / NeteaseLibrary。
@@ -631,6 +627,7 @@ int main(int argc, char *argv[]) {
   media_library::MediaRuntimeOptions runtime_options =
       std::move(built).value();
   runtime_options.netease_config = config_store.netease;
+  runtime_options.storage = std::move(storage_reader);
 
   std::unique_ptr<media_library::MediaRuntime> media_runtime;
   try {
@@ -1426,7 +1423,6 @@ int main(int argc, char *argv[]) {
   // 否则 worker 会在存储/媒体库已经拆掉之后继续写响应。
   http_server::stopRequestPool();
   stream_http::Scheduler::instance().stop();
-  content::shutdown();
   // MediaRuntime 析构会按注册逆序关闭全部库，再关闭共享缓存。
   media_runtime.reset();
   return 0;

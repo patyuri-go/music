@@ -156,13 +156,8 @@ std::string serialize_library(const LibraryConfig &library, int indent) {
     fields.emplace_back("storage_port", json_int(options.storage_port));
     fields.emplace_back("storage_scheme",
                         json_util::quote(options.storage_scheme));
-    fields.emplace_back("storage_token",
-                        json_util::quote(options.storage_token));
     fields.emplace_back("storage_timeout_ms",
                         json_int(options.storage_timeout_ms));
-    fields.emplace_back("storage_max_concurrent",
-                        json_int(options.storage_max_concurrent));
-    fields.emplace_back("storage_workers", json_int(options.storage_workers));
   } else {
     const auto &options = std::get<NeteaseConfig>(library.options);
     fields.emplace_back("api_base", json_util::quote(options.api_base));

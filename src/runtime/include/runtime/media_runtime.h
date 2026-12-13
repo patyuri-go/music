@@ -10,6 +10,7 @@
 #include "routing/playlist_directory.h"
 #include "media/registry.h"
 #include "media/snapshot.h"
+#include "storage/storage_reader.h"
 
 #include <functional>
 #include <memory>
@@ -63,6 +64,9 @@ struct MediaRuntimeOptions {
   std::vector<LibrarySetup> libraries;
   std::vector<PriorityOrder> orders;
   CacheLibraryOptions cache;
+  // 本地库的字节来源。为空时本地库只提供元数据，真正取字节返回
+  // ProviderUnavailable。
+  std::shared_ptr<storage::IStorageReader> storage;
   // 网易云运行期配置接口。为空时客户端退回 options_json 里的 cookie，
   // 方便测试和离线路由。
   std::shared_ptr<config::INeteaseConfig> netease_config;
