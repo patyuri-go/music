@@ -20,6 +20,8 @@ std::string_view platform_kind_name(PlatformKind kind) noexcept {
     return "webdav";
   case PlatformKind::NetEase:
     return "netease";
+  case PlatformKind::Lua:
+    return "lua";
   case PlatformKind::Other:
     return "other";
   }
@@ -35,6 +37,9 @@ PlatformKind platform_kind_from(std::string_view text) noexcept {
   }
   if (text == "netease" || text == "cloudmusic") {
     return PlatformKind::NetEase;
+  }
+  if (text == "lua") {
+    return PlatformKind::Lua;
   }
   return PlatformKind::Other;
 }

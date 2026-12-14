@@ -57,6 +57,8 @@ find_package(Drogon CONFIG REQUIRED)
 find_package(jsoncpp CONFIG REQUIRED)
 find_package(GTest CONFIG REQUIRED)
 find_package(TagLib CONFIG REQUIRED)
+find_package(unofficial-lua CONFIG REQUIRED)
+find_package(sol2 CONFIG REQUIRED)
 find_package(pugixml CONFIG REQUIRED)
 find_package(unofficial-sqlite3 CONFIG REQUIRED)
 find_package(PostgreSQL REQUIRED)
@@ -73,6 +75,7 @@ set(MUSICD_COMPONENT_INCLUDES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/http/include
   ${CMAKE_CURRENT_SOURCE_DIR}/src/db/include
   ${CMAKE_CURRENT_SOURCE_DIR}/src/storage/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/plugin/include
   ${CMAKE_CURRENT_SOURCE_DIR}/src/media/include
   ${CMAKE_CURRENT_SOURCE_DIR}/src/protocol/include
   ${CMAKE_CURRENT_SOURCE_DIR}/src/playlist/include
@@ -274,6 +277,14 @@ target_link_libraries(runtime
     JsonCpp::JsonCpp
 )
 
+musicd_component(plugin plugin
+  ./src/plugin/src/plugin_host.cpp
+)
+target_link_libraries(plugin
+  PUBLIC musicd::core musicd::runtime
+  PRIVATE unofficial::lua::lua sol2::sol2
+)
+
 musicd_component(streaming streaming
   ./src/streaming/src/stream_http.cpp
   ./src/streaming/src/stream_plan.cpp
@@ -336,6 +347,7 @@ target_link_libraries(musicd PRIVATE
   musicd::media
   musicd::io
   musicd::core
+  musicd::plugin
   Drogon::Drogon
   JsonCpp::JsonCpp
   SOCI::SOCI

@@ -8,8 +8,10 @@
     "fmt",
     "gtest",
     "libpq",
+    "lua",
     "openssl",
     "pugixml",
+    "sol2",
     "sqlite3",
     {
       "name": "soci",

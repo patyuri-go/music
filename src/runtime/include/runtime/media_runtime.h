@@ -51,6 +51,8 @@ struct PriorityOrder {
 // 一个待注册的库：顺序即注册顺序（AspectPriority 的内建顺序仍由 platform/priority 决定）。
 struct LibrarySetup {
   LibrarySpec spec;
+  // 外部已经构造好的库（如 Lua 插件自注册）。非空时跳过工厂，直接注册。
+  std::shared_ptr<Library> instance;
   bool enabled = true;
   LibraryLimits limits;
   // 注册时的初始健康状态（未登录的网易云直接标 Unauthenticated）。
