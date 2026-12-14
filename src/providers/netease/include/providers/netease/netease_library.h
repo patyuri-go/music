@@ -62,8 +62,9 @@ public:
   void close() noexcept override;
 
   // CatalogReader
-  Result<Track> get_track(const TrackRef &ref,
-                          const CallContext &ctx) override;
+  Result<std::vector<TrackBatchItem>>
+  get_tracks(const std::vector<TrackRef> &refs,
+             const CallContext &ctx) override;
   Result<Album> get_album(const AlbumRef &ref,
                           const CallContext &ctx) override;
   Result<Artist> get_artist(const ArtistRef &ref,
@@ -149,9 +150,10 @@ private:
   Artist artist_from_brief(const api_enhanced::NeteaseArtist &brief) const;
 
   // 上游取数。缓存命中路径不调用；未命中/验证时由 fetch/revalidate 调用。
-  Result<Track>
-  fetch_track(const std::shared_ptr<api_enhanced::NeteaseClient> &client,
-              const TrackRef &ref, const CallContext &ctx) const;
+  Result<std::vector<TrackBatchItem>>
+  fetch_tracks(const std::shared_ptr<api_enhanced::NeteaseClient> &client,
+               const std::vector<std::int64_t> &ids,
+               const CallContext &ctx) const;
   Result<Album>
   fetch_album(const std::shared_ptr<api_enhanced::NeteaseClient> &client,
               const AlbumRef &ref, const CallContext &ctx) const;

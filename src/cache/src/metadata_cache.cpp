@@ -6,10 +6,12 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace media_library {
 namespace {
@@ -184,6 +186,232 @@ public:
                               std::move(revalidate));
   }
 
+  Result<std::vector<TrackBatchItem>>
+  get_tracks(const std::vector<MetadataCacheKey> &keys,
+             const MetadataCacheConfig &config, BatchFetch batch_fetch,
+             BatchRevalidate batch_revalidate) override {
+    using BatchResult = Result<std::vector<TrackBatchItem>>;
+    if (keys.empty()) {
+      return BatchResult::success({});
+    }
+    if (!batch_fetch) {
+      return BatchResult::failure(Error::make(
+          ErrorCode::InvalidRequest, "batch fetch callback is required"));
+    }
+    if (config.enabled && !batch_revalidate) {
+      return BatchResult::failure(Error::make(
+          ErrorCode::InvalidRequest,
+          "batch revalidate callback is required when cache is enabled"));
+    }
+
+    if (!config.enabled) {
+      auto fetched = batch_fetch(keys);
+      if (!fetched.ok()) {
+        return BatchResult::failure(fetched.error());
+      }
+      if (fetched.value().size() != keys.size()) {
+        return BatchResult::failure(Error::make(
+            ErrorCode::Internal, "batch fetch returned wrong item count"));
+      }
+      return fetched;
+    }
+
+    auto state = state_;
+
+    // 同一个 key 在输入里可能出现多次；缓存只处理一次，返回时按输入位置还原。
+    std::vector<Key> unique_keys;
+    std::vector<MetadataCacheKey> unique_cache_keys;
+    std::vector<std::size_t> input_to_unique;
+    std::unordered_map<Key, std::size_t, KeyHash> index_of;
+    unique_keys.reserve(keys.size());
+    unique_cache_keys.reserve(keys.size());
+    input_to_unique.reserve(keys.size());
+    for (const MetadataCacheKey &key : keys) {
+      const Key internal{Kind::Track, key.ns, key.id};
+      auto inserted = index_of.emplace(internal, unique_keys.size());
+      if (inserted.second) {
+        unique_keys.push_back(internal);
+        unique_cache_keys.push_back(key);
+      }
+      input_to_unique.push_back(inserted.first->second);
+    }
+
+    std::vector<std::optional<TrackBatchItem>> unique_results(
+        unique_keys.size());
+    std::vector<std::size_t> misses;
+
+    struct StaleEntry {
+      std::size_t index;
+      Key key;
+      std::uint64_t generation;
+    };
+    std::vector<StaleEntry> stale_entries;
+
+    {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      for (std::size_t i = 0; i < unique_keys.size(); ++i) {
+        auto entry = state->entries.find(unique_keys[i]);
+        if (entry == state->entries.end()) {
+          misses.push_back(i);
+          continue;
+        }
+        auto *stored =
+            std::get_if<std::shared_ptr<const Track>>(&entry->second.value);
+        if (stored == nullptr || !*stored) {
+          misses.push_back(i);
+          continue;
+        }
+        state->lru.splice(state->lru.begin(), state->lru,
+                          entry->second.lru);
+        const auto age = state->now() - entry->second.stored_at;
+        const bool stale = config.ttl <= std::chrono::milliseconds::zero() ||
+                           age >= config.ttl;
+        if (stale &&
+            state->pending.find(unique_keys[i]) == state->pending.end()) {
+          state->pending.emplace(unique_keys[i], entry->second.generation);
+          stale_entries.push_back(
+              StaleEntry{i, unique_keys[i], entry->second.generation});
+        }
+        unique_results[i] = TrackBatchItem::success(**stored);
+      }
+    }
+
+    // 未命中项合并成一次批量回源；fresh/stale 项已经拿到结果，不因回源
+    // 整体失败而受影响。
+    if (!misses.empty()) {
+      std::vector<MetadataCacheKey> fetch_keys;
+      fetch_keys.reserve(misses.size());
+      for (std::size_t index : misses) {
+        fetch_keys.push_back(unique_cache_keys[index]);
+      }
+
+      auto fetched = batch_fetch(fetch_keys);
+      if (!fetched.ok()) {
+        for (std::size_t index : misses) {
+          unique_results[index] = TrackBatchItem::failure(fetched.error());
+        }
+      } else if (fetched.value().size() != fetch_keys.size()) {
+        const Error error = Error::make(
+            ErrorCode::Internal, "batch fetch returned wrong item count");
+        for (std::size_t index : misses) {
+          unique_results[index] = TrackBatchItem::failure(error);
+        }
+      } else {
+        auto items = std::move(fetched).value();
+        std::lock_guard<std::mutex> lock(state->mutex);
+        for (std::size_t i = 0; i < misses.size(); ++i) {
+          const std::size_t index = misses[i];
+          TrackBatchItem &item = items[i];
+          if (!item.ok()) {
+            unique_results[index] = TrackBatchItem::failure(item.error());
+            continue;
+          }
+          auto snapshot =
+              std::make_shared<const Track>(std::move(item).value());
+          store_track_locked(*state, unique_keys[index], snapshot);
+          unique_results[index] = TrackBatchItem::success(*snapshot);
+        }
+        evict_if_needed(*state);
+      }
+    }
+
+    // 过期项继续返回旧值，同时把所有过期 key 合并成一次后台批量刷新。
+    if (!stale_entries.empty()) {
+      std::vector<Key> stale_keys;
+      std::vector<MetadataCacheKey> stale_cache_keys;
+      std::vector<std::uint64_t> stale_generations;
+      stale_keys.reserve(stale_entries.size());
+      stale_cache_keys.reserve(stale_entries.size());
+      stale_generations.reserve(stale_entries.size());
+      for (const StaleEntry &entry : stale_entries) {
+        stale_keys.push_back(entry.key);
+        stale_cache_keys.push_back(unique_cache_keys[entry.index]);
+        stale_generations.push_back(entry.generation);
+      }
+
+      auto guards =
+          std::make_shared<std::vector<std::shared_ptr<PendingGuard>>>();
+      guards->reserve(stale_keys.size());
+      for (std::size_t i = 0; i < stale_keys.size(); ++i) {
+        guards->push_back(std::make_shared<PendingGuard>(
+            std::weak_ptr<State>(state), stale_keys[i],
+            stale_generations[i]));
+      }
+
+      auto task = [weak_state = std::weak_ptr<State>(state), stale_keys,
+                   stale_cache_keys = std::move(stale_cache_keys),
+                   stale_generations = std::move(stale_generations),
+                   revalidate = std::move(batch_revalidate),
+                   guards](musicd::RequestCancel &cancel) {
+        (void)guards;
+        if (cancel.should_stop()) {
+          return;
+        }
+        auto locked = weak_state.lock();
+        if (!locked) {
+          return;
+        }
+
+        auto refreshed = revalidate(stale_cache_keys, cancel);
+        if (!refreshed.ok() || cancel.should_stop()) {
+          return;
+        }
+        auto items = std::move(refreshed).value();
+        if (items.size() != stale_keys.size()) {
+          return;
+        }
+
+        std::lock_guard<std::mutex> lock(locked->mutex);
+        for (std::size_t i = 0; i < stale_keys.size(); ++i) {
+          TrackBatchItem &item = items[i];
+          if (!item.ok()) {
+            continue;
+          }
+          auto entry = locked->entries.find(stale_keys[i]);
+          if (entry == locked->entries.end() ||
+              entry->second.generation != stale_generations[i]) {
+            continue;
+          }
+          entry->second.value =
+              std::make_shared<const Track>(std::move(item).value());
+          entry->second.stored_at = locked->now();
+          entry->second.generation = ++locked->generation;
+          // 后台替换不是调用方命中，不移动 LRU 位置。
+        }
+      };
+
+      if (state->pool->submit(std::move(task)) !=
+          musicd::SubmitOutcome::Accepted) {
+        for (const auto &guard : *guards) {
+          guard->clear();
+        }
+      }
+    }
+
+    std::vector<std::size_t> last_use(unique_keys.size(), keys.size());
+    for (std::size_t position = 0; position < input_to_unique.size();
+         ++position) {
+      last_use[input_to_unique[position]] = position;
+    }
+
+    std::vector<TrackBatchItem> output;
+    output.reserve(keys.size());
+    for (std::size_t position = 0; position < input_to_unique.size();
+         ++position) {
+      const std::size_t index = input_to_unique[position];
+      auto &item = unique_results[index];
+      if (!item.has_value()) {
+        output.push_back(TrackBatchItem::failure(Error::make(
+            ErrorCode::Internal, "batch cache did not resolve a track")));
+      } else if (last_use[index] == position) {
+        output.push_back(std::move(*item));
+      } else {
+        output.push_back(*item);
+      }
+    }
+    return BatchResult::success(std::move(output));
+  }
+
   void invalidate(const MetadataCacheKey &key) override {
     auto state = state_;
     std::lock_guard<std::mutex> lock(state->mutex);
@@ -207,6 +435,25 @@ public:
   }
 
 private:
+  static void store_track_locked(State &state, const Key &key,
+                                 std::shared_ptr<const Track> value) {
+    auto entry = state.entries.find(key);
+    if (entry == state.entries.end()) {
+      state.lru.push_front(key);
+      Entry inserted;
+      inserted.value = std::move(value);
+      inserted.stored_at = state.now();
+      inserted.generation = ++state.generation;
+      inserted.lru = state.lru.begin();
+      state.entries.emplace(key, std::move(inserted));
+    } else {
+      entry->second.value = std::move(value);
+      entry->second.stored_at = state.now();
+      entry->second.generation = ++state.generation;
+      state.lru.splice(state.lru.begin(), state.lru, entry->second.lru);
+    }
+  }
+
   template <typename T>
   Result<std::shared_ptr<const T>>
   get_impl(Kind kind, const MetadataCacheKey &key,

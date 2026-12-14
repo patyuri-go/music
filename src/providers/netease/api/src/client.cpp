@@ -366,6 +366,10 @@ std::string join_ids(const std::vector<std::int64_t> &ids) {
   return out;
 }
 
+// api-enhanced 的 /api/v3/song/detail 最多接受 1000 个 id；我们通过 GET 把
+// ids 拼在 URL 上，留出请求行和头部的余量后按 200 个一片顺序请求。
+constexpr std::size_t kSongDetailBatchSize = 200;
+
 } // namespace
 
 NeteaseClient::NeteaseClient(std::shared_ptr<NeteaseTransport> transport,
@@ -485,26 +489,45 @@ NeteaseClient::song_detail(const std::vector<std::int64_t> &ids,
   if (ids.empty()) {
     return Result::success({});
   }
-  auto body = get_json("/song/detail", {{"ids", join_ids(ids)}}, ctx);
-  if (!body.ok()) {
-    return Result::failure(body.error());
-  }
-  return parse_body<std::vector<NeteaseSong>>(
-      body.value(), "/song/detail", [](const Json::Value &json) {
-        std::vector<NeteaseSong> songs;
-        if (!json.isMember("songs") || !is_list(json["songs"])) {
-          return songs;
-        }
-        const Json::Value &list = json["songs"];
-        songs.reserve(list.size());
-        for (Json::ArrayIndex i = 0; i < list.size(); ++i) {
-          NeteaseSong song = parse_song(list[i]);
-          if (song.id > 0) {
-            songs.push_back(std::move(song));
+
+  std::vector<NeteaseSong> songs;
+  songs.reserve(ids.size());
+  for (std::size_t offset = 0; offset < ids.size();
+       offset += kSongDetailBatchSize) {
+    const std::size_t end =
+        std::min(offset + kSongDetailBatchSize, ids.size());
+    const std::vector<std::int64_t> batch(ids.begin() +
+                                              static_cast<std::ptrdiff_t>(offset),
+                                          ids.begin() +
+                                              static_cast<std::ptrdiff_t>(end));
+    auto body = get_json("/song/detail", {{"ids", join_ids(batch)}}, ctx);
+    if (!body.ok()) {
+      return Result::failure(body.error());
+    }
+    auto parsed = parse_body<std::vector<NeteaseSong>>(
+        body.value(), "/song/detail", [](const Json::Value &json) {
+          std::vector<NeteaseSong> chunk;
+          if (!json.isMember("songs") || !is_list(json["songs"])) {
+            return chunk;
           }
-        }
-        return songs;
-      });
+          const Json::Value &list = json["songs"];
+          chunk.reserve(list.size());
+          for (Json::ArrayIndex i = 0; i < list.size(); ++i) {
+            NeteaseSong song = parse_song(list[i]);
+            if (song.id > 0) {
+              chunk.push_back(std::move(song));
+            }
+          }
+          return chunk;
+        });
+    if (!parsed.ok()) {
+      return Result::failure(parsed.error());
+    }
+    for (NeteaseSong &song : parsed.value()) {
+      songs.push_back(std::move(song));
+    }
+  }
+  return Result::success(std::move(songs));
 }
 
 media_library::Result<NeteaseAlbum>

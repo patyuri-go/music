@@ -58,8 +58,9 @@ public:
   Result<Page<Track>> list_recent(const PageRequest &page,
                                   const CallContext &ctx) override;
 
-  Result<Track> get_track(const TrackRef &ref,
-                          const CallContext &ctx) override;
+  Result<std::vector<TrackBatchItem>>
+  get_tracks(const std::vector<TrackRef> &refs,
+             const CallContext &ctx) override;
   Result<Album> get_album(const AlbumRef &ref,
                           const CallContext &ctx) override;
   Result<Artist> get_artist(const ArtistRef &ref,
@@ -126,6 +127,8 @@ private:
   std::vector<Album> build_albums(const std::vector<repo::Album> &rows);
   std::vector<Artist> build_artists(const std::vector<repo::Artist> &rows);
   Result<Track> fetch_track(const TrackRef &ref, const CallContext &ctx);
+  // 带元数据缓存的单曲读取；批量入口逐项复用它。
+  Result<Track> load_track(const TrackRef &ref, const CallContext &ctx);
   Result<Album> fetch_album(const AlbumRef &ref, const CallContext &ctx);
   Result<Artist> fetch_artist(const ArtistRef &ref, const CallContext &ctx);
   std::vector<std::string> genres_of(int track_id) const;

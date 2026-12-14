@@ -375,61 +375,91 @@ Result<Sourced<Playlist>> wrap_written(Result<Playlist> result) {
   return wrap(value, ref);
 }
 
-// 把 TrackRef 解析成歌单条目快照。任一失败即整体失败，调用方不会写入。
+// Track -> 歌单条目快照。写路径用，读路径的实时补全不需要转快照。
+playlist::StoredSong stored_song_from_track(const Track &track) {
+  playlist::StoredSong song;
+  song.ref = track.ref;
+  song.title = track.title;
+  song.duration_ms = track.duration_ms;
+  for (const ArtistLink &artist : track.artists) {
+    if (!song.artist.empty()) {
+      song.artist += "; ";
+    }
+    song.artist += artist.name;
+  }
+  for (const AlbumArtistLink &artist : track.album_artists) {
+    if (!song.album_artist.empty()) {
+      song.album_artist += "; ";
+    }
+    song.album_artist += artist.name;
+  }
+  if (track.album.has_value()) {
+    song.album = track.album->title;
+  }
+  return song;
+}
+
+// 把 TrackRef 解析成歌单条目快照。批量接口允许逐项失败，但写歌单要求
+// 全成或全败：任一项失败就整体失败，调用方不会写入任何条目。
 Result<std::vector<playlist::StoredSong>>
-resolve_tracks(const std::shared_ptr<LibraryRegistry> &registry,
+resolve_tracks(const std::shared_ptr<MediaRouter> &media_router,
+               const std::shared_ptr<LibraryRegistry> &registry,
                const std::vector<TrackRef> &tracks, const CallContext &ctx) {
+  using R = Result<std::vector<playlist::StoredSong>>;
   std::vector<playlist::StoredSong> songs;
   songs.reserve(tracks.size());
-  for (const TrackRef &track_ref : tracks) {
-    if (registry == nullptr) {
-      return Result<std::vector<playlist::StoredSong>>::failure(Error::make(
-          ErrorCode::ProviderUnavailable, "library registry is not set"));
+  if (tracks.empty()) {
+    return R::success(std::move(songs));
+  }
+
+  // 正常生产路径走批量路由器；测试或旧装配没有 MediaRouter 时退回
+  // 逐 ref 从注册表取 reader，行为与改造前一致。
+  if (media_router != nullptr) {
+    auto batch = media_router->get_tracks(tracks, ctx);
+    if (!batch.ok()) {
+      return R::failure(batch.error());
     }
+    auto items = std::move(batch).value();
+    if (items.size() != tracks.size()) {
+      return R::failure(Error::make(
+          ErrorCode::Internal, "track batch returned wrong item count"));
+    }
+    for (auto &item : items) {
+      if (!item.ok()) {
+        return R::failure(item.error());
+      }
+      songs.push_back(stored_song_from_track(item.value().value));
+    }
+    return R::success(std::move(songs));
+  }
+
+  if (registry == nullptr) {
+    return R::failure(Error::make(ErrorCode::ProviderUnavailable,
+                                  "library registry is not set"));
+  }
+  for (const TrackRef &track_ref : tracks) {
     auto lease = registry->acquire(track_ref.library_id,
                                    CapabilityId::CatalogRead, current_ms(),
                                    ctx);
     if (!lease.ok()) {
-      return Result<std::vector<playlist::StoredSong>>::failure(lease.error());
+      return R::failure(lease.error());
     }
     auto catalog = lease.value().library()->capability<CatalogReader>();
     if (!catalog.has_value()) {
       Error error = Error::make(ErrorCode::Unsupported, "no catalog reader");
       error.library_id = track_ref.library_id;
       lease.value().finish(error);
-      return Result<std::vector<playlist::StoredSong>>::failure(
-          std::move(error));
+      return R::failure(std::move(error));
     }
     auto got = catalog->get().get_track(track_ref, ctx);
     if (!got.ok()) {
       lease.value().finish(got.error());
-      return Result<std::vector<playlist::StoredSong>>::failure(got.error());
+      return R::failure(got.error());
     }
     lease.value().finish(std::nullopt);
-
-    const Track &track = got.value();
-    playlist::StoredSong song;
-    song.ref = track.ref;
-    song.title = track.title;
-    song.duration_ms = track.duration_ms;
-    for (const ArtistLink &artist : track.artists) {
-      if (!song.artist.empty()) {
-        song.artist += "; ";
-      }
-      song.artist += artist.name;
-    }
-    for (const AlbumArtistLink &artist : track.album_artists) {
-      if (!song.album_artist.empty()) {
-        song.album_artist += "; ";
-      }
-      song.album_artist += artist.name;
-    }
-    if (track.album.has_value()) {
-      song.album = track.album->title;
-    }
-    songs.push_back(std::move(song));
+    songs.push_back(stored_song_from_track(got.value()));
   }
-  return Result<std::vector<playlist::StoredSong>>::success(std::move(songs));
+  return R::success(std::move(songs));
 }
 
 } // namespace
@@ -450,26 +480,55 @@ Result<Playlist> PlaylistDirectoryImpl::load_global(const std::string &id,
   out.name = stored.value().name;
   out.description = stored.value().description;
   out.tracks.reserve(stored.value().songs.size());
-  for (const playlist::StoredSong &song : stored.value().songs) {
-    if (hydrate_metadata && ctx.stopped()) {
+
+  // 歌单只保存曲目快照；读歌单时按曲目引用批量补全实时元数据，单首失败
+  // 退回快照，不让整个歌单失败。写操作返回的播放列表只用于回执，按快照
+  // 拼装即可，避免一次写请求触发整单元数据查询。
+  const std::vector<playlist::StoredSong> &songs = stored.value().songs;
+  std::vector<std::optional<Track>> hydrated;
+  if (hydrate_metadata && media_router_ != nullptr && !songs.empty()) {
+    std::vector<TrackRef> refs;
+    std::vector<std::size_t> positions;
+    refs.reserve(songs.size());
+    positions.reserve(songs.size());
+    for (std::size_t i = 0; i < songs.size(); ++i) {
+      if (!songs[i].ref.entity_id.empty() &&
+          !songs[i].ref.library_id.empty()) {
+        refs.push_back(songs[i].ref);
+        positions.push_back(i);
+      }
+    }
+    if (ctx.stopped()) {
       return Result<Playlist>::failure(ctx.stop_error());
     }
-    // 歌单只保存曲目快照；读歌单时按曲目引用补全实时元数据（含 album /
-    // artist ref 和封面 owner），查询失败时退回快照，不让整个歌单失败。
-    // 写操作返回的播放列表只用于回执，按快照拼装即可，避免一次写请求
-    // 触发整单元数据查询。
-    if (hydrate_metadata && media_router_ != nullptr &&
-        !song.ref.entity_id.empty() && !song.ref.library_id.empty()) {
-      auto got = media_router_->get_track(song.ref, ctx);
+    if (!refs.empty()) {
+      auto batch = media_router_->get_tracks(refs, ctx);
       if (ctx.stopped()) {
         return Result<Playlist>::failure(ctx.stop_error());
       }
-      if (got.ok()) {
-        out.tracks.push_back(got.value().value);
-        continue;
+      // 批量请求级失败（非取消）按“补全失败”处理：整单保留快照，
+      // 与逐首查询失败的容错语义一致。
+      if (batch.ok() && batch.value().size() == positions.size()) {
+        hydrated.resize(songs.size());
+        auto items = std::move(batch).value();
+        for (std::size_t i = 0; i < items.size(); ++i) {
+          if (items[i].ok()) {
+            hydrated[positions[i]] = std::move(items[i]).value().value;
+          }
+        }
       }
     }
-    out.tracks.push_back(stored_track(song));
+  }
+
+  for (std::size_t i = 0; i < songs.size(); ++i) {
+    if (hydrate_metadata && ctx.stopped()) {
+      return Result<Playlist>::failure(ctx.stop_error());
+    }
+    if (i < hydrated.size() && hydrated[i].has_value()) {
+      out.tracks.push_back(std::move(*hydrated[i]));
+    } else {
+      out.tracks.push_back(stored_track(songs[i]));
+    }
   }
   return Result<Playlist>::success(std::move(out));
 }
@@ -849,7 +908,7 @@ PlaylistDirectoryImpl::add_tracks(const PlaylistRef &ref,
     if (store_ == nullptr) {
       return unsupported_playlist();
     }
-    auto resolved = resolve_tracks(registry_, tracks, ctx);
+    auto resolved = resolve_tracks(media_router_, registry_, tracks, ctx);
     if (!resolved.ok()) {
       return Result<Sourced<Playlist>>::failure(resolved.error());
     }
@@ -1051,14 +1110,16 @@ PlaylistDirectoryImpl::update_playlist(const PlaylistRef &ref,
   change.description = edit.description;
   change.remove_indices = edit.remove_indices;
   if (edit.replace_tracks.has_value()) {
-    auto resolved = resolve_tracks(registry_, *edit.replace_tracks, ctx);
+    auto resolved =
+        resolve_tracks(media_router_, registry_, *edit.replace_tracks, ctx);
     if (!resolved.ok()) {
       return Result<Sourced<Playlist>>::failure(resolved.error());
     }
     change.replace_songs = std::move(resolved.value());
   }
   if (!edit.add_tracks.empty()) {
-    auto resolved = resolve_tracks(registry_, edit.add_tracks, ctx);
+    auto resolved =
+        resolve_tracks(media_router_, registry_, edit.add_tracks, ctx);
     if (!resolved.ok()) {
       return Result<Sourced<Playlist>>::failure(resolved.error());
     }

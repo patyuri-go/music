@@ -392,6 +392,60 @@ public:
                std::function<Result<Playlist>(RequestCancel &)>) override {
     return unused<Playlist>();
   }
+  Result<std::vector<media_library::TrackBatchItem>>
+  get_tracks(const std::vector<MetadataCacheKey> &keys,
+             const MetadataCacheConfig &config,
+             media_library::BatchFetch batch_fetch,
+             media_library::BatchRevalidate batch_revalidate) override {
+    std::vector<media_library::TrackBatchItem> out;
+    out.reserve(keys.size());
+    for (const MetadataCacheKey &key : keys) {
+      auto fetch = [batch_fetch, key]() -> Result<Track> {
+        if (!batch_fetch) {
+          return Result<Track>::failure(Error::make(
+              ErrorCode::InvalidRequest, "batch fetch is required"));
+        }
+        auto fetched = batch_fetch(std::vector<MetadataCacheKey>{key});
+        if (!fetched.ok()) {
+          return Result<Track>::failure(fetched.error());
+        }
+        if (fetched.value().size() != 1) {
+          return Result<Track>::failure(Error::make(
+              ErrorCode::Internal, "batch fetch returned wrong item count"));
+        }
+        return std::move(fetched.value().front());
+      };
+      std::function<Result<Track>(RequestCancel &)> revalidate;
+      if (batch_revalidate) {
+        revalidate = [batch_revalidate, key](RequestCancel &cancel) {
+          auto refreshed =
+              batch_revalidate(std::vector<MetadataCacheKey>{key}, cancel);
+          if (!refreshed.ok()) {
+            return Result<Track>::failure(refreshed.error());
+          }
+          if (refreshed.value().size() != 1) {
+            return Result<Track>::failure(Error::make(
+                ErrorCode::Internal,
+                "batch revalidate returned wrong item count"));
+          }
+          return std::move(refreshed.value().front());
+        };
+      }
+      auto cached =
+          get_track(key, config, std::move(fetch), std::move(revalidate));
+      if (!cached.ok()) {
+        out.push_back(media_library::TrackBatchItem::failure(cached.error()));
+      } else if (!cached.value()) {
+        out.push_back(media_library::TrackBatchItem::failure(Error::make(
+            ErrorCode::Internal, "cache returned null track")));
+      } else {
+        out.push_back(media_library::TrackBatchItem::success(*cached.value()));
+      }
+    }
+    return Result<std::vector<media_library::TrackBatchItem>>::success(
+        std::move(out));
+  }
+
   void invalidate(const MetadataCacheKey &key) override {
     ++invalidations;
     last_key = key;

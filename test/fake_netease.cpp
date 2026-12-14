@@ -203,10 +203,22 @@ std::string audioBytesOf(const std::string &song_id) {
                                : fixture::kNeteaseAudioBytes();
 }
 
-// /song/detail 的 ids 是逗号分隔；夹具只关心第一个。
-std::string firstId(const std::string &ids) {
-  const auto comma = ids.find(',');
-  return comma == std::string::npos ? ids : ids.substr(0, comma);
+// /song/detail 的 ids 是逗号分隔；批量读取会一次传多个 id。
+std::vector<std::string> splitIds(const std::string &ids) {
+  std::vector<std::string> out;
+  std::size_t start = 0;
+  while (start <= ids.size()) {
+    const std::size_t comma = ids.find(',', start);
+    const std::size_t end = comma == std::string::npos ? ids.size() : comma;
+    if (end > start) {
+      out.push_back(ids.substr(start, end - start));
+    }
+    if (comma == std::string::npos) {
+      break;
+    }
+    start = comma + 1;
+  }
+  return out;
 }
 
 } // namespace
@@ -244,24 +256,27 @@ int main() {
       "/song/detail",
       [](const drogon::HttpRequestPtr &req,
          std::function<void(const drogon::HttpResponsePtr &)> &&callback) {
-        const std::string song_id = firstId(req->getParameter("ids"));
-        if (song_id.empty()) {
+        const std::vector<std::string> song_ids =
+            splitIds(req->getParameter("ids"));
+        if (song_ids.empty()) {
           callback(jsonResponse(R"({"code":200,"songs":[]})"));
           return;
         }
-        Json::Value song;
-        song["id"] = static_cast<Json::Int64>(std::atoll(song_id.c_str()));
-        song["name"] = "fixture song " + song_id;
-        song["dt"] = 210000;
-        song["fee"] = isBlockedSong(song_id) ? 4 : 0;
-        song["no"] = 1;
-        song["ar"] = Json::Value(Json::arrayValue);
-        song["al"] = Json::Value(Json::objectValue);
-        song["alia"] = Json::Value(Json::arrayValue);
         Json::Value root;
         root["code"] = 200;
         root["songs"] = Json::Value(Json::arrayValue);
-        root["songs"].append(song);
+        for (const std::string &song_id : song_ids) {
+          Json::Value song;
+          song["id"] = static_cast<Json::Int64>(std::atoll(song_id.c_str()));
+          song["name"] = "fixture song " + song_id;
+          song["dt"] = 210000;
+          song["fee"] = isBlockedSong(song_id) ? 4 : 0;
+          song["no"] = 1;
+          song["ar"] = Json::Value(Json::arrayValue);
+          song["al"] = Json::Value(Json::objectValue);
+          song["alia"] = Json::Value(Json::arrayValue);
+          root["songs"].append(song);
+        }
         Json::StreamWriterBuilder writer;
         writer["indentation"] = "";
         callback(jsonResponse(Json::writeString(writer, root)));

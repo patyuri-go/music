@@ -63,6 +63,9 @@ public:
   // —— 单源：ref.library_id 已确定，路由层不做任何选择（5.3.2）
   virtual Result<Sourced<Track>> get_track(const TrackRef &ref,
                                            const CallContext &ctx) = 0;
+  // 批量读取：外层只表达请求级失败，内层逐项成功/失败并各自带来源。
+  virtual Result<std::vector<Result<Sourced<Track>>>>
+  get_tracks(const std::vector<TrackRef> &refs, const CallContext &ctx) = 0;
   virtual Result<Sourced<Album>> get_album(const AlbumRef &ref,
                                            const CallContext &ctx) = 0;
   virtual Result<Sourced<Artist>> get_artist(const ArtistRef &ref,

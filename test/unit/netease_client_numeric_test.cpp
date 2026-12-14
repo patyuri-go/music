@@ -12,6 +12,9 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "providers/netease/api/client.h"
 #include "providers/netease/api/transport.h"
@@ -71,7 +74,131 @@ struct Fixture {
   }
 };
 
+// 记录每次 song_detail 请求的 ids，并按请求内容返回对应歌曲。FakeNeteaseTransport
+// 只能按 path 固定返回一份 body，无法断言分片，所以这里单独做一个脚本化实现。
+class RecordingSongDetailTransport final : public NeteaseTransport {
+public:
+  struct Request {
+    std::vector<std::string> ids;
+  };
+
+  std::vector<Request> requests;
+  int fail_on_request = -1;
+
+  media_library::Result<api_enhanced::NeteaseResponse>
+  get(const std::string &path,
+      const std::vector<std::pair<std::string, std::string>> &query,
+      const media_library::CallContext &ctx) override {
+    (void)ctx;
+    Request request;
+    if (path == "/song/detail") {
+      for (const auto &param : query) {
+        if (param.first == "ids") {
+          split_ids(param.second, request.ids);
+        }
+      }
+    }
+    requests.push_back(request);
+
+    if (static_cast<int>(requests.size()) - 1 == fail_on_request) {
+      return media_library::Result<api_enhanced::NeteaseResponse>::failure(
+          media_library::Error::make(media_library::ErrorCode::ProviderUnavailable,
+                                     "injected chunk failure"));
+    }
+
+    std::string body = R"json({"code":200,"songs":[)json";
+    for (std::size_t i = 0; i < request.ids.size(); ++i) {
+      if (i != 0) {
+        body += ',';
+      }
+      const std::string &id = request.ids[i];
+      body += R"json({"id":)json";
+      body += id;
+      body += R"json(,"name":"song )json";
+      body += id;
+      body += R"json(","dt":1000,"fee":0,"no":1,"ar":[],"al":{"id":1,"name":"album"}})json";
+    }
+    body += "]}";
+    return media_library::Result<api_enhanced::NeteaseResponse>::success(
+        api_enhanced::NeteaseResponse{std::move(body), {}});
+  }
+
+private:
+  static void split_ids(const std::string &value,
+                        std::vector<std::string> &out) {
+    std::size_t start = 0;
+    while (start <= value.size()) {
+      const std::size_t comma = value.find(',', start);
+      const std::size_t end =
+          comma == std::string::npos ? value.size() : comma;
+      if (end > start) {
+        out.push_back(value.substr(start, end - start));
+      }
+      if (comma == std::string::npos) {
+        break;
+      }
+      start = comma + 1;
+    }
+  }
+};
+
 } // namespace
+
+TEST(NeteaseSongDetailBatchTest, SplitsIntoChunksOfTwoHundred) {
+  auto transport = std::make_shared<RecordingSongDetailTransport>();
+  NeteaseClient client(transport, NeteaseClientOptions{});
+
+  std::vector<std::int64_t> ids;
+  for (std::int64_t id = 1; id <= 450; ++id) {
+    ids.push_back(id);
+  }
+
+  const auto result =
+      client.song_detail(ids, media_library::CallContext{});
+  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_EQ(result.value().size(), 450u);
+  for (std::size_t i = 0; i < ids.size(); ++i) {
+    EXPECT_EQ(result.value()[i].id, ids[i]);
+  }
+
+  ASSERT_EQ(transport->requests.size(), 3u);
+  const std::vector<std::size_t> expected_sizes = {200, 200, 50};
+  for (std::size_t i = 0; i < expected_sizes.size(); ++i) {
+    EXPECT_EQ(transport->requests[i].ids.size(), expected_sizes[i]);
+  }
+  EXPECT_EQ(transport->requests[0].ids.front(), "1");
+  EXPECT_EQ(transport->requests[0].ids.back(), "200");
+  EXPECT_EQ(transport->requests[1].ids.front(), "201");
+  EXPECT_EQ(transport->requests[2].ids.back(), "450");
+}
+
+TEST(NeteaseSongDetailBatchTest, EmptyIdsDoesNotCallUpstream) {
+  auto transport = std::make_shared<RecordingSongDetailTransport>();
+  NeteaseClient client(transport, NeteaseClientOptions{});
+
+  const auto result =
+      client.song_detail({}, media_library::CallContext{});
+  ASSERT_TRUE(result.ok()) << result.error().message;
+  EXPECT_TRUE(result.value().empty());
+  EXPECT_TRUE(transport->requests.empty());
+}
+
+TEST(NeteaseSongDetailBatchTest, FailsWholeBatchWhenAnyChunkFails) {
+  auto transport = std::make_shared<RecordingSongDetailTransport>();
+  transport->fail_on_request = 1;
+  NeteaseClient client(transport, NeteaseClientOptions{});
+
+  std::vector<std::int64_t> ids;
+  for (std::int64_t id = 1; id <= 450; ++id) {
+    ids.push_back(id);
+  }
+
+  const auto result =
+      client.song_detail(ids, media_library::CallContext{});
+  ASSERT_FALSE(result.ok());
+  EXPECT_EQ(result.error().code, media_library::ErrorCode::ProviderUnavailable);
+  EXPECT_EQ(transport->requests.size(), 2u);
+}
 
 TEST(NeteaseNumericFieldTest, PlaylistDetailAcceptsStringifiedNumbers) {
   Fixture fixture("/playlist/detail", kPlaylistDetailBody);

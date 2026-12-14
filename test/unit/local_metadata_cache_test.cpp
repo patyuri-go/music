@@ -98,6 +98,60 @@ public:
     return unexpected<Playlist>();
   }
 
+  Result<std::vector<media_library::TrackBatchItem>>
+  get_tracks(const std::vector<MetadataCacheKey> &keys,
+             const MetadataCacheConfig &config,
+             media_library::BatchFetch batch_fetch,
+             media_library::BatchRevalidate batch_revalidate) override {
+    std::vector<media_library::TrackBatchItem> out;
+    out.reserve(keys.size());
+    for (const MetadataCacheKey &key : keys) {
+      auto fetch = [batch_fetch, key]() -> Result<Track> {
+        if (!batch_fetch) {
+          return Result<Track>::failure(Error::make(
+              ErrorCode::InvalidRequest, "batch fetch is required"));
+        }
+        auto fetched = batch_fetch(std::vector<MetadataCacheKey>{key});
+        if (!fetched.ok()) {
+          return Result<Track>::failure(fetched.error());
+        }
+        if (fetched.value().size() != 1) {
+          return Result<Track>::failure(Error::make(
+              ErrorCode::Internal, "batch fetch returned wrong item count"));
+        }
+        return std::move(fetched.value().front());
+      };
+      std::function<Result<Track>(musicd::RequestCancel &)> revalidate;
+      if (batch_revalidate) {
+        revalidate = [batch_revalidate, key](musicd::RequestCancel &cancel) {
+          auto refreshed =
+              batch_revalidate(std::vector<MetadataCacheKey>{key}, cancel);
+          if (!refreshed.ok()) {
+            return Result<Track>::failure(refreshed.error());
+          }
+          if (refreshed.value().size() != 1) {
+            return Result<Track>::failure(Error::make(
+                ErrorCode::Internal,
+                "batch revalidate returned wrong item count"));
+          }
+          return std::move(refreshed.value().front());
+        };
+      }
+      auto cached =
+          get_track(key, config, std::move(fetch), std::move(revalidate));
+      if (!cached.ok()) {
+        out.push_back(media_library::TrackBatchItem::failure(cached.error()));
+      } else if (!cached.value()) {
+        out.push_back(media_library::TrackBatchItem::failure(Error::make(
+            ErrorCode::Internal, "cache returned null track")));
+      } else {
+        out.push_back(media_library::TrackBatchItem::success(*cached.value()));
+      }
+    }
+    return Result<std::vector<media_library::TrackBatchItem>>::success(
+        std::move(out));
+  }
+
   void invalidate(const MetadataCacheKey &) override {}
 
 private:
@@ -179,6 +233,63 @@ TEST(LocalMetadataCacheTest, RejectsInvalidRefsBeforeCache) {
   EXPECT_EQ(bad_artist.error().code, ErrorCode::NotFound);
 
   EXPECT_TRUE(cache->calls.empty());
+}
+
+TEST(LocalMetadataCacheTest, BatchGetTracksReturnsEmptyForEmptyInput) {
+  auto cache = std::make_shared<RecordingMetadataCache>();
+  auto library = make_library(cache);
+
+  const auto result = library->get_tracks({}, CallContext{});
+  ASSERT_TRUE(result.ok()) << result.error().message;
+  EXPECT_TRUE(result.value().empty());
+  EXPECT_TRUE(cache->calls.empty());
+}
+
+TEST(LocalMetadataCacheTest, BatchGetTracksKeepsDuplicatesAndCachesEach) {
+  auto cache = std::make_shared<RecordingMetadataCache>();
+  auto library = make_library(cache);
+
+  const auto result = library->get_tracks(
+      {SourceRef{"local-main", EntityType::Track, "123"},
+       SourceRef{"local-main", EntityType::Track, "123"}},
+      CallContext{});
+  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_EQ(result.value().size(), 2u);
+  EXPECT_TRUE(result.value()[0].ok());
+  EXPECT_TRUE(result.value()[1].ok());
+  EXPECT_EQ(cache->calls.size(), 2u);
+  EXPECT_EQ(cache->calls[0].key.id, "local-main:track:123");
+  EXPECT_EQ(cache->calls[1].key.id, "local-main:track:123");
+}
+
+TEST(LocalMetadataCacheTest, BatchGetTracksRejectsForeignRefBeforeCache) {
+  auto cache = std::make_shared<RecordingMetadataCache>();
+  auto library = make_library(cache);
+
+  const auto result = library->get_tracks(
+      {SourceRef{"local-main", EntityType::Track, "1"},
+       SourceRef{"other", EntityType::Track, "2"}},
+      CallContext{});
+  ASSERT_FALSE(result.ok());
+  EXPECT_EQ(result.error().code, ErrorCode::InvalidRequest);
+  EXPECT_TRUE(cache->calls.empty());
+}
+
+TEST(LocalMetadataCacheTest, BatchGetTracksMarksBadInternalIdPerItem) {
+  auto cache = std::make_shared<RecordingMetadataCache>();
+  auto library = make_library(cache);
+
+  const auto result = library->get_tracks(
+      {SourceRef{"local-main", EntityType::Track, "123"},
+       SourceRef{"local-main", EntityType::Track, "01"}},
+      CallContext{});
+  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_EQ(result.value().size(), 2u);
+  EXPECT_TRUE(result.value()[0].ok());
+  ASSERT_FALSE(result.value()[1].ok());
+  EXPECT_EQ(result.value()[1].error().code, ErrorCode::NotFound);
+  ASSERT_EQ(cache->calls.size(), 1u);
+  EXPECT_EQ(cache->calls[0].key.id, "local-main:track:123");
 }
 
 } // namespace

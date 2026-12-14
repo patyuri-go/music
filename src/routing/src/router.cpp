@@ -348,6 +348,117 @@ Result<Track> Router::get_track(const TrackRef &ref, const CallContext &ctx) {
   return result;
 }
 
+Result<std::vector<TrackBatchItem>>
+Router::get_tracks(const std::vector<TrackRef> &refs,
+                   const CallContext &ctx) {
+  using R = Result<std::vector<TrackBatchItem>>;
+  if (refs.empty()) {
+    return R::success(std::vector<TrackBatchItem>{});
+  }
+
+  std::vector<TrackBatchItem> out;
+  out.reserve(refs.size());
+  std::vector<std::string> group_order;
+  std::unordered_map<std::string, std::vector<std::size_t>> groups;
+  for (std::size_t i = 0; i < refs.size(); ++i) {
+    const TrackRef &ref = refs[i];
+    if (ref.library_id.empty()) {
+      Error error = Error::make(
+          ErrorCode::InvalidRequest,
+          "track reference has no library_id: " + to_string(ref));
+      error.library_id = ref.library_id;
+      out.push_back(TrackBatchItem::failure(std::move(error)));
+      continue;
+    }
+    const auto inserted = groups.try_emplace(ref.library_id);
+    if (inserted.second) {
+      group_order.push_back(ref.library_id);
+    }
+    inserted.first->second.push_back(i);
+    out.push_back(TrackBatchItem::failure(
+        Error::make(ErrorCode::Internal, "unresolved track batch item")));
+  }
+
+  for (const std::string &library_id : group_order) {
+    if (ctx.stopped()) {
+      return R::failure(ctx.stop_error());
+    }
+    const std::vector<std::size_t> &indices = groups[library_id];
+    std::vector<TrackRef> group_refs;
+    group_refs.reserve(indices.size());
+    for (const std::size_t index : indices) {
+      group_refs.push_back(refs[index]);
+    }
+
+    auto lease =
+        registry_->acquire(library_id, CapabilityId::CatalogRead, now_ms(), ctx);
+    if (!lease.ok()) {
+      const bool stopped = ctx.stopped();
+      const Error error = lease.error();
+      if (stopped) {
+        return R::failure(ctx.stop_error());
+      }
+      for (const std::size_t index : indices) {
+        out[index] = TrackBatchItem::failure(error);
+      }
+      continue;
+    }
+
+    auto library = lease.value().library();
+    auto reader = library->capability<CatalogReader>();
+    if (!reader.has_value()) {
+      Error error = Error::make(ErrorCode::Unsupported, "no catalog reader");
+      error.library_id = library_id;
+      lease.value().finish(error);
+      for (const std::size_t index : indices) {
+        out[index] = TrackBatchItem::failure(error);
+      }
+      continue;
+    }
+
+    auto batch = reader->get().get_tracks(group_refs, ctx);
+    if (!batch.ok()) {
+      const bool stopped = ctx.stopped();
+      Error error = batch.error();
+      lease.value().finish(error);
+      if (stopped) {
+        return R::failure(ctx.stop_error());
+      }
+      for (const std::size_t index : indices) {
+        out[index] = TrackBatchItem::failure(error);
+      }
+      continue;
+    }
+
+    auto items = std::move(batch).value();
+    if (items.size() != indices.size()) {
+      Error error = Error::make(
+          ErrorCode::Internal, "catalog batch returned wrong item count");
+      error.library_id = library_id;
+      lease.value().finish(error);
+      for (const std::size_t index : indices) {
+        out[index] = TrackBatchItem::failure(error);
+      }
+      continue;
+    }
+
+    const Error *health_error = nullptr;
+    for (std::size_t i = 0; i < indices.size(); ++i) {
+      out[indices[i]] = std::move(items[i]);
+      const TrackBatchItem &item = out[indices[i]];
+      if (!item.ok() && item.error().code != ErrorCode::NotFound &&
+          health_error == nullptr) {
+        health_error = &item.error();
+      }
+    }
+    lease.value().finish(
+        health_error != nullptr ? std::optional<Error>(*health_error)
+                                : std::nullopt);
+  }
+
+  return R::success(std::move(out));
+}
+
 Result<Album> Router::get_album(const AlbumRef &ref, const CallContext &ctx) {
   auto lease = registry_->acquire(ref.library_id, CapabilityId::CatalogRead, now_ms(), ctx);
   if (!lease.ok()) {

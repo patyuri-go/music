@@ -560,8 +560,30 @@ LocalLibrary::build_artists(const std::vector<repo::Artist> &rows) {
   return out;
 }
 
-Result<Track> LocalLibrary::get_track(const TrackRef &ref,
-                                      const CallContext &ctx) {
+Result<std::vector<TrackBatchItem>>
+LocalLibrary::get_tracks(const std::vector<TrackRef> &refs,
+                         const CallContext &ctx) {
+  using R = Result<std::vector<TrackBatchItem>>;
+  for (const TrackRef &ref : refs) {
+    if (ref.entity_type != EntityType::Track ||
+        ref.library_id != library_id_) {
+      Error error = Error::make(ErrorCode::InvalidRequest,
+                                "invalid track reference: " + to_string(ref));
+      error.library_id = library_id_;
+      return R::failure(std::move(error));
+    }
+  }
+
+  std::vector<TrackBatchItem> out;
+  out.reserve(refs.size());
+  for (const TrackRef &ref : refs) {
+    out.push_back(load_track(ref, ctx));
+  }
+  return R::success(std::move(out));
+}
+
+Result<Track> LocalLibrary::load_track(const TrackRef &ref,
+                                       const CallContext &ctx) {
   using R = Result<Track>;
   // 先校验引用，避免非法请求命中缓存。
   if (ref.entity_type != EntityType::Track || ref.library_id != library_id_) {

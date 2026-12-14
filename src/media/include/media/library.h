@@ -136,8 +136,26 @@ struct CapabilitySet {
 class CatalogReader {
 public:
   virtual ~CatalogReader() = default;
-  virtual Result<Track> get_track(const TrackRef &ref,
-                                  const CallContext &ctx) = 0;
+
+  // 批量读取曲目。refs 必须同属本库；外层 Result 只表达请求级失败，
+  // 内层逐项表达每首曲目的成功或失败，返回顺序与 refs 一一对应。
+  // 重复 ref 合法，实现应保留重复位置。
+  virtual Result<std::vector<TrackBatchItem>>
+  get_tracks(const std::vector<TrackRef> &refs, const CallContext &ctx) = 0;
+
+  // 单曲便捷入口：内部包装成单元素批量，保持既有调用方不变。
+  Result<Track> get_track(const TrackRef &ref, const CallContext &ctx) {
+    auto batch = get_tracks(std::vector<TrackRef>{ref}, ctx);
+    if (!batch.ok()) {
+      return Result<Track>::failure(batch.error());
+    }
+    if (batch.value().size() != 1) {
+      return Result<Track>::failure(Error::make(
+          ErrorCode::Internal, "catalog batch returned wrong item count"));
+    }
+    return batch.value().front();
+  }
+
   virtual Result<Album> get_album(const AlbumRef &ref,
                                   const CallContext &ctx) = 0;
   virtual Result<Artist> get_artist(const ArtistRef &ref,

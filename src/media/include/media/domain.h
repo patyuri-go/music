@@ -78,6 +78,10 @@ struct Track {
   AudioInfo audio;
 };
 
+// 批量曲目读取的逐项结果：外层 Result 表达请求级失败，内层每项表达该曲目
+// 成功或失败。顺序与输入引用一一对应。
+using TrackBatchItem = Result<Track>;
+
 struct Album {
   AlbumRef ref;
   std::string title;

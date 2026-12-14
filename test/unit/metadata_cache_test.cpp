@@ -839,4 +839,372 @@ TEST(MetadataCacheTest, NullPoolReturnsNull) {
   EXPECT_EQ(media_library::make_metadata_cache(nullptr), nullptr);
 }
 
+TEST(MetadataCacheTest, BatchFetchFillsMissesAndPreservesDuplicates) {
+  TestContext ctx;
+  const std::vector<media_library::MetadataCacheKey> keys = {
+      make_key("lib", "a"), make_key("lib", "b"), make_key("lib", "a")};
+
+  int fetch_calls = 0;
+  std::size_t first_batch_size = 0;
+  auto batch_fetch = [&](const std::vector<media_library::MetadataCacheKey> &req)
+      -> media_library::Result<std::vector<media_library::TrackBatchItem>> {
+    ++fetch_calls;
+    if (fetch_calls == 1) {
+      first_batch_size = req.size();
+    }
+    std::vector<media_library::TrackBatchItem> items;
+    for (const auto &key : req) {
+      items.push_back(media_library::TrackBatchItem::success(
+          make_track(key.id, "title-" + key.id)));
+    }
+    return media_library::Result<std::vector<media_library::TrackBatchItem>>::
+        success(std::move(items));
+  };
+  auto batch_revalidate =
+      [](const std::vector<media_library::MetadataCacheKey> &,
+         musicd::RequestCancel &)
+      -> media_library::Result<std::vector<media_library::TrackBatchItem>> {
+    return media_library::Result<std::vector<media_library::TrackBatchItem>>::
+        success({});
+  };
+
+  auto first = ctx.cache->get_tracks(keys, make_config(1000), batch_fetch,
+                                     batch_revalidate);
+  ASSERT_TRUE(first.ok()) << first.error().message;
+  ASSERT_EQ(first.value().size(), 3u);
+  EXPECT_EQ(fetch_calls, 1);
+  EXPECT_EQ(first_batch_size, 2u);
+  EXPECT_EQ(first.value()[0].value().title, "title-a");
+  EXPECT_EQ(first.value()[1].value().title, "title-b");
+  EXPECT_EQ(first.value()[2].value().title, "title-a");
+  EXPECT_EQ(first.value()[2].value().ref.entity_id, "a");
+
+  auto second = ctx.cache->get_tracks(keys, make_config(1000), batch_fetch,
+                                      batch_revalidate);
+  ASSERT_TRUE(second.ok()) << second.error().message;
+  ASSERT_EQ(second.value().size(), 3u);
+  EXPECT_EQ(fetch_calls, 1);
+  EXPECT_EQ(second.value()[0].value().title, "title-a");
+  EXPECT_EQ(second.value()[2].value().title, "title-a");
+}
+
+TEST(MetadataCacheTest, BatchStaleReturnsOldAndValidatesOnce) {
+  TestContext ctx;
+  const std::vector<media_library::MetadataCacheKey> keys = {
+      make_key("lib", "a"), make_key("lib", "b")};
+
+  auto old_fetch = [](const std::vector<media_library::MetadataCacheKey> &req)
+      -> media_library::Result<std::vector<media_library::TrackBatchItem>> {
+    std::vector<media_library::TrackBatchItem> items;
+    for (const auto &key : req) {
+      items.push_back(media_library::TrackBatchItem::success(
+          make_track(key.id, key.id + "-old")));
+    }
+    return media_library::Result<std::vector<media_library::TrackBatchItem>>::
+        success(std::move(items));
+  };
+  auto ignore_revalidate =
+      [](const std::vector<media_library::MetadataCacheKey> &,
+         musicd::RequestCancel &)
+      -> media_library::Result<std::vector<media_library::TrackBatchItem>> {
+    return media_library::Result<std::vector<media_library::TrackBatchItem>>::
+        success({});
+  };
+
+  auto initial = ctx.cache->get_tracks(keys, make_config(1000), old_fetch,
+                                       ignore_revalidate);
+  ASSERT_TRUE(initial.ok()) << initial.error().message;
+  ctx.advance(1000);
+
+  int fetch_calls = 0;
+  int revalidate_calls = 0;
+  std::size_t revalidate_batch_size = 0;
+  auto failing_fetch =
+      [&](const std::vector<media_library::MetadataCacheKey> &)
+      -> media_library::Result<std::vector<media_library::TrackBatchItem>> {
+    ++fetch_calls;
+    return media_library::Result<std::vector<media_library::TrackBatchItem>>::
+        failure(media_library::Error::make(media_library::ErrorCode::Internal,
+                                           "must not fetch"));
+  };
+  auto batch_revalidate =
+      [&](const std::vector<media_library::MetadataCacheKey> &req,
+          musicd::RequestCancel &)
+      -> media_library::Result<std::vector<media_library::TrackBatchItem>> {
+    ++revalidate_calls;
+    revalidate_batch_size = req.size();
+    std::vector<media_library::TrackBatchItem> items;
+    for (const auto &key : req) {
+      items.push_back(media_library::TrackBatchItem::success(
+          make_track(key.id, key.id + "-new")));
+    }
+    return media_library::Result<std::vector<media_library::TrackBatchItem>>::
+        success(std::move(items));
+  };
+
+  auto stale = ctx.cache->get_tracks(keys, make_config(1000), failing_fetch,
+                                     batch_revalidate);
+  ASSERT_TRUE(stale.ok()) << stale.error().message;
+  ASSERT_EQ(stale.value().size(), 2u);
+  EXPECT_EQ(stale.value()[0].value().title, "a-old");
+  EXPECT_EQ(stale.value()[1].value().title, "b-old");
+  EXPECT_EQ(fetch_calls, 0);
+  EXPECT_EQ(revalidate_calls, 0);
+  ASSERT_EQ(ctx.pool->queued(), 1u);
+
+  ASSERT_TRUE(ctx.pool->run_next());
+  EXPECT_EQ(revalidate_calls, 1);
+  EXPECT_EQ(revalidate_batch_size, 2u);
+  EXPECT_EQ(ctx.pool->queued(), 0u);
+
+  auto fresh = ctx.cache->get_tracks(keys, make_config(1000), failing_fetch,
+                                     batch_revalidate);
+  ASSERT_TRUE(fresh.ok()) << fresh.error().message;
+  EXPECT_EQ(fresh.value()[0].value().title, "a-new");
+  EXPECT_EQ(fresh.value()[1].value().title, "b-new");
+  EXPECT_EQ(fetch_calls, 0);
+}
+
+TEST(MetadataCacheTest, BatchPartialFetchFailureKeepsOtherItems) {
+  TestContext ctx;
+  const std::vector<media_library::MetadataCacheKey> keys = {
+      make_key("lib", "a"), make_key("lib", "b"),
+      make_key("lib", "c")};
+
+  auto batch_fetch = [](const std::vector<media_library::MetadataCacheKey> &req)
+      -> media_library::Result<std::vector<media_library::TrackBatchItem>> {
+    std::vector<media_library::TrackBatchItem> items;
+    for (const auto &key : req) {
+      if (key.id == "b") {
+        items.push_back(media_library::TrackBatchItem::failure(
+            media_library::Error::make(media_library::ErrorCode::NotFound,
+                                       "missing b")));
+      } else {
+        items.push_back(media_library::TrackBatchItem::success(
+            make_track(key.id, key.id + "-title")));
+      }
+    }
+    return media_library::Result<std::vector<media_library::TrackBatchItem>>::
+        success(std::move(items));
+  };
+  auto batch_revalidate =
+      [](const std::vector<media_library::MetadataCacheKey> &,
+         musicd::RequestCancel &)
+      -> media_library::Result<std::vector<media_library::TrackBatchItem>> {
+    return media_library::Result<std::vector<media_library::TrackBatchItem>>::
+        success({});
+  };
+
+  auto result = ctx.cache->get_tracks(keys, make_config(1000), batch_fetch,
+                                      batch_revalidate);
+  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_EQ(result.value().size(), 3u);
+  EXPECT_TRUE(result.value()[0].ok());
+  ASSERT_FALSE(result.value()[1].ok());
+  EXPECT_EQ(result.value()[1].error().code, media_library::ErrorCode::NotFound);
+  EXPECT_TRUE(result.value()[2].ok());
+  EXPECT_EQ(result.value()[2].value().title, "c-title");
+}
+
+TEST(MetadataCacheTest, BatchFetchOverallFailureMarksMissesOnly) {
+  TestContext ctx;
+  const std::vector<media_library::MetadataCacheKey> keys = {
+      make_key("lib", "a"), make_key("lib", "b")};
+
+  auto batch_fetch = [](const std::vector<media_library::MetadataCacheKey> &)
+      -> media_library::Result<std::vector<media_library::TrackBatchItem>> {
+    return media_library::Result<std::vector<media_library::TrackBatchItem>>::
+        failure(media_library::Error::make(
+            media_library::ErrorCode::ProviderUnavailable, "upstream down"));
+  };
+  auto batch_revalidate =
+      [](const std::vector<media_library::MetadataCacheKey> &,
+         musicd::RequestCancel &)
+      -> media_library::Result<std::vector<media_library::TrackBatchItem>> {
+    return media_library::Result<std::vector<media_library::TrackBatchItem>>::
+        success({});
+  };
+
+  auto result = ctx.cache->get_tracks(keys, make_config(1000), batch_fetch,
+                                      batch_revalidate);
+  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_EQ(result.value().size(), 2u);
+  for (const auto &item : result.value()) {
+    ASSERT_FALSE(item.ok());
+    EXPECT_EQ(item.error().code,
+              media_library::ErrorCode::ProviderUnavailable);
+    EXPECT_EQ(item.error().message, "upstream down");
+  }
+}
+
+TEST(MetadataCacheTest, BatchDisabledConfigBypassesCacheAndRevalidate) {
+  TestContext ctx;
+  const std::vector<media_library::MetadataCacheKey> keys = {
+      make_key("lib", "a"), make_key("lib", "a")};
+
+  int fetch_calls = 0;
+  int revalidate_calls = 0;
+  auto batch_fetch =
+      [&](const std::vector<media_library::MetadataCacheKey> &req)
+      -> media_library::Result<std::vector<media_library::TrackBatchItem>> {
+    ++fetch_calls;
+    std::vector<media_library::TrackBatchItem> items;
+    for (const auto &key : req) {
+      items.push_back(media_library::TrackBatchItem::success(
+          make_track(key.id, key.id + "-bypass")));
+    }
+    return media_library::Result<std::vector<media_library::TrackBatchItem>>::
+        success(std::move(items));
+  };
+  auto batch_revalidate =
+      [&](const std::vector<media_library::MetadataCacheKey> &,
+          musicd::RequestCancel &)
+      -> media_library::Result<std::vector<media_library::TrackBatchItem>> {
+    ++revalidate_calls;
+    return media_library::Result<std::vector<media_library::TrackBatchItem>>::
+        success({});
+  };
+
+  for (int round = 0; round < 2; ++round) {
+    auto result = ctx.cache->get_tracks(keys, make_config(1000, false),
+                                        batch_fetch, batch_revalidate);
+    ASSERT_TRUE(result.ok()) << result.error().message;
+    ASSERT_EQ(result.value().size(), 2u);
+    EXPECT_EQ(result.value()[0].value().title, "a-bypass");
+    EXPECT_EQ(result.value()[1].value().title, "a-bypass");
+  }
+  EXPECT_EQ(fetch_calls, 2);
+  EXPECT_EQ(revalidate_calls, 0);
+  EXPECT_EQ(ctx.pool->queued(), 0u);
+}
+
+TEST(MetadataCacheTest, BatchPartialRevalidateKeepsFailedKeysOld) {
+  TestContext ctx;
+  const std::vector<media_library::MetadataCacheKey> keys = {
+      make_key("lib", "a"), make_key("lib", "b")};
+
+  auto old_fetch = [](const std::vector<media_library::MetadataCacheKey> &req)
+      -> media_library::Result<std::vector<media_library::TrackBatchItem>> {
+    std::vector<media_library::TrackBatchItem> items;
+    for (const auto &key : req) {
+      items.push_back(media_library::TrackBatchItem::success(
+          make_track(key.id, key.id + "-old")));
+    }
+    return media_library::Result<std::vector<media_library::TrackBatchItem>>::
+        success(std::move(items));
+  };
+  auto ignore_revalidate =
+      [](const std::vector<media_library::MetadataCacheKey> &,
+         musicd::RequestCancel &)
+      -> media_library::Result<std::vector<media_library::TrackBatchItem>> {
+    return media_library::Result<std::vector<media_library::TrackBatchItem>>::
+        success({});
+  };
+
+  auto initial = ctx.cache->get_tracks(keys, make_config(1000), old_fetch,
+                                       ignore_revalidate);
+  ASSERT_TRUE(initial.ok()) << initial.error().message;
+  ctx.advance(1000);
+
+  auto batch_revalidate =
+      [](const std::vector<media_library::MetadataCacheKey> &req,
+         musicd::RequestCancel &)
+      -> media_library::Result<std::vector<media_library::TrackBatchItem>> {
+    std::vector<media_library::TrackBatchItem> items;
+    for (const auto &key : req) {
+      if (key.id == "b") {
+        items.push_back(media_library::TrackBatchItem::failure(
+            media_library::Error::make(media_library::ErrorCode::Timeout,
+                                       "refresh timeout")));
+      } else {
+        items.push_back(media_library::TrackBatchItem::success(
+            make_track(key.id, key.id + "-new")));
+      }
+    }
+    return media_library::Result<std::vector<media_library::TrackBatchItem>>::
+        success(std::move(items));
+  };
+  auto failing_fetch =
+      [](const std::vector<media_library::MetadataCacheKey> &)
+      -> media_library::Result<std::vector<media_library::TrackBatchItem>> {
+    return media_library::Result<std::vector<media_library::TrackBatchItem>>::
+        failure(media_library::Error::make(media_library::ErrorCode::Internal,
+                                           "must not fetch"));
+  };
+
+  auto stale = ctx.cache->get_tracks(keys, make_config(1000), failing_fetch,
+                                     batch_revalidate);
+  ASSERT_TRUE(stale.ok()) << stale.error().message;
+  ASSERT_EQ(ctx.pool->queued(), 1u);
+  ASSERT_TRUE(ctx.pool->run_next());
+
+  auto after = ctx.cache->get_tracks(keys, make_config(1000), failing_fetch,
+                                     batch_revalidate);
+  ASSERT_TRUE(after.ok()) << after.error().message;
+  EXPECT_EQ(after.value()[0].value().title, "a-new");
+  EXPECT_EQ(after.value()[1].value().title, "b-old");
+}
+
+TEST(MetadataCacheTest, BatchCancelledRevalidateKeepsOldValues) {
+  TestContext ctx;
+  const std::vector<media_library::MetadataCacheKey> keys = {
+      make_key("lib", "a")};
+
+  auto old_fetch = [](const std::vector<media_library::MetadataCacheKey> &req)
+      -> media_library::Result<std::vector<media_library::TrackBatchItem>> {
+    std::vector<media_library::TrackBatchItem> items;
+    for (const auto &key : req) {
+      items.push_back(media_library::TrackBatchItem::success(
+          make_track(key.id, key.id + "-old")));
+    }
+    return media_library::Result<std::vector<media_library::TrackBatchItem>>::
+        success(std::move(items));
+  };
+  auto ignore_revalidate =
+      [](const std::vector<media_library::MetadataCacheKey> &,
+         musicd::RequestCancel &)
+      -> media_library::Result<std::vector<media_library::TrackBatchItem>> {
+    return media_library::Result<std::vector<media_library::TrackBatchItem>>::
+        success({});
+  };
+  auto initial = ctx.cache->get_tracks(keys, make_config(1000), old_fetch,
+                                       ignore_revalidate);
+  ASSERT_TRUE(initial.ok()) << initial.error().message;
+  ctx.advance(1000);
+
+  int revalidate_calls = 0;
+  auto batch_revalidate =
+      [&](const std::vector<media_library::MetadataCacheKey> &req,
+          musicd::RequestCancel &)
+      -> media_library::Result<std::vector<media_library::TrackBatchItem>> {
+    ++revalidate_calls;
+    std::vector<media_library::TrackBatchItem> items;
+    for (const auto &key : req) {
+      items.push_back(media_library::TrackBatchItem::success(
+          make_track(key.id, key.id + "-new")));
+    }
+    return media_library::Result<std::vector<media_library::TrackBatchItem>>::
+        success(std::move(items));
+  };
+
+  auto stale = ctx.cache->get_tracks(keys, make_config(1000), old_fetch,
+                                     batch_revalidate);
+  ASSERT_TRUE(stale.ok()) << stale.error().message;
+  ASSERT_TRUE(ctx.pool->run_next_cancelled());
+  EXPECT_EQ(revalidate_calls, 0);
+
+  auto after = ctx.cache->get_tracks(keys, make_config(1000), old_fetch,
+                                     batch_revalidate);
+  ASSERT_TRUE(after.ok()) << after.error().message;
+  EXPECT_EQ(after.value()[0].value().title, "a-old");
+}
+
+TEST(MetadataCacheTest, BatchEmptyKeysDoesNotCallCallbacks) {
+  TestContext ctx;
+  auto result = ctx.cache->get_tracks({}, make_config(1000), {}, {});
+  ASSERT_TRUE(result.ok()) << result.error().message;
+  EXPECT_TRUE(result.value().empty());
+  EXPECT_EQ(ctx.pool->queued(), 0u);
+}
+
 } // namespace

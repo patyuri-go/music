@@ -10,6 +10,8 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace media_library {
 
@@ -41,6 +43,13 @@ struct MetadataCacheOptions {
   std::function<std::chrono::steady_clock::time_point()> now;
 };
 
+using BatchFetch =
+    std::function<Result<std::vector<TrackBatchItem>>(
+        const std::vector<MetadataCacheKey> &)>;
+using BatchRevalidate =
+    std::function<Result<std::vector<TrackBatchItem>>(
+        const std::vector<MetadataCacheKey> &, musicd::RequestCancel &)>;
+
 // 读穿式元数据缓存。每个 get_* 的语义一致：
 //   - 返回不可变快照；后台验证替换条目时，已经返回的快照仍然有效。
 //   - config.enabled == false：完全绕过缓存，直接调用 fetch。
@@ -62,6 +71,14 @@ public:
   get_track(const MetadataCacheKey &key, const MetadataCacheConfig &config,
             std::function<Result<Track>()> fetch,
             std::function<Result<Track>(musicd::RequestCancel &)> revalidate) = 0;
+
+  // 批量读取曲目。外层 Result 只表达请求级失败；内层逐项表达该 key 的
+  // 成功或失败，顺序与 keys 一一对应。实现必须一次分流 + 一次批量回源，
+  // 不得退化成逐 key 调用 get_track。
+  virtual Result<std::vector<TrackBatchItem>>
+  get_tracks(const std::vector<MetadataCacheKey> &keys,
+             const MetadataCacheConfig &config, BatchFetch batch_fetch,
+             BatchRevalidate batch_revalidate) = 0;
 
   virtual Result<std::shared_ptr<const Album>>
   get_album(const MetadataCacheKey &key, const MetadataCacheConfig &config,

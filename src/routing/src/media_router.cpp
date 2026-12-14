@@ -73,6 +73,9 @@ public:
 
   Result<Sourced<Track>> get_track(const TrackRef &ref,
                                    const CallContext &ctx) override;
+  Result<std::vector<Result<Sourced<Track>>>>
+  get_tracks(const std::vector<TrackRef> &refs,
+             const CallContext &ctx) override;
   Result<Sourced<Album>> get_album(const AlbumRef &ref,
                                    const CallContext &ctx) override;
   Result<Sourced<Artist>> get_artist(const ArtistRef &ref,
@@ -158,6 +161,34 @@ Result<Sourced<Track>> MediaRouterImpl::get_track(const TrackRef &ref,
   }
   return Result<Sourced<Track>>::success(
       sourced_single(std::move(result).value(), ref, current_ms() - started));
+}
+
+Result<std::vector<Result<Sourced<Track>>>>
+MediaRouterImpl::get_tracks(const std::vector<TrackRef> &refs,
+                            const CallContext &ctx) {
+  using Batch = Result<std::vector<Result<Sourced<Track>>>>;
+  const std::int64_t started = current_ms();
+  Result<std::vector<TrackBatchItem>> result = router_->get_tracks(refs, ctx);
+  if (!result.ok()) {
+    return Batch::failure(result.error());
+  }
+  auto items = std::move(result).value();
+  if (items.size() != refs.size()) {
+    return Batch::failure(Error::make(
+        ErrorCode::Internal, "catalog batch returned wrong item count"));
+  }
+  const std::int64_t elapsed = current_ms() - started;
+  std::vector<Result<Sourced<Track>>> out;
+  out.reserve(items.size());
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    if (!items[i].ok()) {
+      out.push_back(Result<Sourced<Track>>::failure(items[i].error()));
+      continue;
+    }
+    out.push_back(Result<Sourced<Track>>::success(
+        sourced_single(std::move(items[i]).value(), refs[i], elapsed)));
+  }
+  return Batch::success(std::move(out));
 }
 
 Result<Sourced<Album>> MediaRouterImpl::get_album(const AlbumRef &ref,

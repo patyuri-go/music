@@ -108,6 +108,10 @@ public:
   // ---- 5.3.2 单源路由 ---------------------------------------------------
   // 调用方已指定 library_id；不做任何选择、不读任何优先级、不回退。
   Result<Track> get_track(const TrackRef &ref, const CallContext &ctx);
+  // 批量读取。按 library_id 分组，每组一次 CatalogRead lease；返回与输入
+  // 等长同序，组级失败只标该组曲目，请求级取消返回外层失败。
+  Result<std::vector<TrackBatchItem>>
+  get_tracks(const std::vector<TrackRef> &refs, const CallContext &ctx);
   Result<Album> get_album(const AlbumRef &ref, const CallContext &ctx);
   Result<Artist> get_artist(const ArtistRef &ref, const CallContext &ctx);
   Result<Playlist> get_playlist(const PlaylistRef &ref,

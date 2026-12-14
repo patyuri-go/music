@@ -17,6 +17,7 @@
 #include <iostream>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -441,9 +442,44 @@ Artist NeteaseLibrary::artist_from_brief(
   return artist;
 }
 
-Result<Track> NeteaseLibrary::get_track(const TrackRef &ref,
-                                        const CallContext &ctx) {
-  using R = Result<Track>;
+Result<std::vector<TrackBatchItem>>
+NeteaseLibrary::get_tracks(const std::vector<TrackRef> &refs,
+                           const CallContext &ctx) {
+  using R = Result<std::vector<TrackBatchItem>>;
+  if (refs.empty()) {
+    return R::success(std::vector<TrackBatchItem>{});
+  }
+
+  std::vector<std::int64_t> unique_ids;
+  std::vector<TrackRef> unique_refs;
+  std::vector<std::size_t> input_to_unique;
+  std::unordered_map<std::int64_t, std::size_t> index_of;
+  unique_ids.reserve(refs.size());
+  unique_refs.reserve(refs.size());
+  input_to_unique.reserve(refs.size());
+
+  for (const TrackRef &ref : refs) {
+    if (ref.entity_type != EntityType::Track ||
+        ref.library_id != library_id_) {
+      Error error = Error::make(ErrorCode::InvalidRequest,
+                                "invalid track reference: " + to_string(ref));
+      error.library_id = library_id_;
+      return R::failure(std::move(error));
+    }
+    const auto id = api_enhanced::parse_platform_id(ref.entity_id);
+    if (!id.ok()) {
+      Error error = id.error();
+      error.library_id = library_id_;
+      return R::failure(std::move(error));
+    }
+    const auto inserted = index_of.emplace(id.value(), unique_ids.size());
+    if (inserted.second) {
+      unique_ids.push_back(id.value());
+      unique_refs.push_back(ref);
+    }
+    input_to_unique.push_back(inserted.first->second);
+  }
+
   std::shared_ptr<api_enhanced::NeteaseClient> client;
   std::shared_ptr<IMetadataCache> cache;
   {
@@ -455,56 +491,136 @@ Result<Track> NeteaseLibrary::get_track(const TrackRef &ref,
     return R::failure(Error::make(ErrorCode::ProviderUnavailable,
                                   "netease client is closed"));
   }
+
   if (cache == nullptr || metadata_ttl_.count() <= 0) {
-    return fetch_track(client, ref, ctx);
+    auto fetched = fetch_tracks(client, unique_ids, ctx);
+    if (!fetched.ok()) {
+      return R::failure(fetched.error());
+    }
+    auto items = std::move(fetched).value();
+    if (items.size() != unique_ids.size()) {
+      return R::failure(Error::make(
+          ErrorCode::Internal, "netease batch returned wrong item count"));
+    }
+    std::vector<TrackBatchItem> out;
+    out.reserve(input_to_unique.size());
+    for (const std::size_t index : input_to_unique) {
+      out.push_back(items[index]);
+    }
+    return R::success(std::move(out));
+  }
+
+  std::vector<MetadataCacheKey> cache_keys;
+  cache_keys.reserve(unique_refs.size());
+  auto id_by_cache_id =
+      std::make_shared<std::unordered_map<std::string, std::int64_t>>();
+  id_by_cache_id->reserve(unique_refs.size());
+  for (std::size_t i = 0; i < unique_refs.size(); ++i) {
+    const std::string cache_id = to_string(unique_refs[i]);
+    cache_keys.push_back(MetadataCacheKey{"track", cache_id});
+    id_by_cache_id->emplace(cache_id, unique_ids[i]);
   }
 
   auto self = shared_from_this();
-  auto fetch = [self, client, ref, ctx] {
-    return self->fetch_track(client, ref, ctx);
+  auto ids_by_key =
+      std::shared_ptr<const std::unordered_map<std::string, std::int64_t>>(
+          std::move(id_by_cache_id));
+  auto batch_fetch =
+      [self, client, ids_by_key, ctx](
+          const std::vector<MetadataCacheKey> &keys)
+      -> Result<std::vector<TrackBatchItem>> {
+    std::vector<std::int64_t> ids;
+    ids.reserve(keys.size());
+    for (const MetadataCacheKey &key : keys) {
+      const auto it = ids_by_key->find(key.id);
+      if (it == ids_by_key->end()) {
+        return Result<std::vector<TrackBatchItem>>::failure(Error::make(
+            ErrorCode::Internal, "unknown track cache key: " + key.id));
+      }
+      ids.push_back(it->second);
+    }
+    return self->fetch_tracks(client, ids, ctx);
   };
-  auto revalidate = [self, client, ref](RequestCancel &cancel) {
-    return self->fetch_track(client, ref, background_context(cancel));
+  auto batch_revalidate =
+      [self, client, ids_by_key](
+          const std::vector<MetadataCacheKey> &keys,
+          RequestCancel &cancel) -> Result<std::vector<TrackBatchItem>> {
+    std::vector<std::int64_t> ids;
+    ids.reserve(keys.size());
+    for (const MetadataCacheKey &key : keys) {
+      const auto it = ids_by_key->find(key.id);
+      if (it == ids_by_key->end()) {
+        return Result<std::vector<TrackBatchItem>>::failure(Error::make(
+            ErrorCode::Internal, "unknown track cache key: " + key.id));
+      }
+      ids.push_back(it->second);
+    }
+    return self->fetch_tracks(client, ids, background_context(cancel));
   };
-  auto cached = cache->get_track(
-      MetadataCacheKey{"track", to_string(ref)},
-      MetadataCacheConfig(metadata_ttl_), std::move(fetch),
-      std::move(revalidate));
+
+  auto cached = cache->get_tracks(
+      cache_keys, MetadataCacheConfig(metadata_ttl_), std::move(batch_fetch),
+      std::move(batch_revalidate));
   if (!cached.ok()) {
     return R::failure(cached.error());
   }
-  return R::success(*cached.value());
+  auto items = std::move(cached).value();
+  if (items.size() != unique_ids.size()) {
+    return R::failure(Error::make(
+        ErrorCode::Internal, "metadata cache returned wrong item count"));
+  }
+  std::vector<TrackBatchItem> out;
+  out.reserve(input_to_unique.size());
+  for (const std::size_t index : input_to_unique) {
+    out.push_back(items[index]);
+  }
+  return R::success(std::move(out));
 }
 
-Result<Track> NeteaseLibrary::fetch_track(
+Result<std::vector<TrackBatchItem>> NeteaseLibrary::fetch_tracks(
     const std::shared_ptr<api_enhanced::NeteaseClient> &client,
-    const TrackRef &ref, const CallContext &ctx) const {
-  using R = Result<Track>;
-  if (ref.entity_type != EntityType::Track || ref.library_id != library_id_) {
-    return R::failure(
-        Error::make(ErrorCode::InvalidRequest, "invalid track reference"));
-  }
-  const auto id = api_enhanced::parse_platform_id(ref.entity_id);
-  if (!id.ok()) {
-    return R::failure(id.error());
+    const std::vector<std::int64_t> &ids, const CallContext &ctx) const {
+  using R = Result<std::vector<TrackBatchItem>>;
+  if (ids.empty()) {
+    return R::success(std::vector<TrackBatchItem>{});
   }
 
-  auto songs = client->song_detail({id.value()}, ctx);
+  auto songs = client->song_detail(ids, ctx);
   if (!songs.ok()) {
     return R::failure(songs.error());
   }
-  const auto &list = songs.value();
-  const auto it = std::find_if(list.begin(), list.end(),
-                               [&id](const api_enhanced::NeteaseSong &song) {
-                                 return song.id == id.value();
-                               });
-  if (it == list.end()) {
-    return R::failure(
-        Error::make(ErrorCode::NotFound, "netease track not found"));
+  std::unordered_map<std::int64_t, const api_enhanced::NeteaseSong *> by_id;
+  by_id.reserve(songs.value().size());
+  for (const api_enhanced::NeteaseSong &song : songs.value()) {
+    by_id.emplace(song.id, &song);
   }
 
-  // 不再为专辑艺术家额外反查 /album：曲目只带自己的艺术家。
-  return R::success(track_from_song(*it, ctx));
+  std::string missing;
+  for (const std::int64_t id : ids) {
+    if (by_id.find(id) != by_id.end()) {
+      continue;
+    }
+    if (!missing.empty()) {
+      missing += ", ";
+    }
+    missing += std::to_string(id);
+  }
+
+  std::vector<TrackBatchItem> out;
+  out.reserve(ids.size());
+  for (const std::int64_t id : ids) {
+    const auto it = by_id.find(id);
+    if (it == by_id.end()) {
+      Error error = Error::make(
+          ErrorCode::NotFound, "netease tracks not found: " + missing);
+      error.library_id = library_id_;
+      out.push_back(TrackBatchItem::failure(std::move(error)));
+      continue;
+    }
+    // 不再为专辑艺术家额外反查 /album：曲目只带自己的艺术家。
+    out.push_back(TrackBatchItem::success(track_from_song(*it->second, ctx)));
+  }
+  return R::success(std::move(out));
 }
 
 Result<Album> NeteaseLibrary::get_album(const AlbumRef &ref,
