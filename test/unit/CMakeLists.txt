@@ -73,6 +73,7 @@ target_link_libraries(unit_tests PRIVATE
   musicd::core
   musicd::plugin
   musicd::plugin_media
+  unofficial::lua::lua
   GTest::gtest_main
   Drogon::Drogon
   JsonCpp::JsonCpp

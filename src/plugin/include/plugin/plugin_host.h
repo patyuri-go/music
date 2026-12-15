@@ -4,6 +4,7 @@
 #include "core/error.h"
 
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -14,13 +15,43 @@ struct lua_State;
 
 namespace musicd::plugin {
 
-// runner 线程的最小句柄。扩展模块可以把 Lua 回调与这个句柄绑定，
-// 用来判断插件是否仍然存活；后续需要把调用投递回 runner 线程时，
-// 在这里增加 post()，不要直接跨线程操作 lua_State。
+// 一次异步等待。核心只关心“是否就绪 / 如何把结果压栈 / 如何取消”，
+// 具体请求类型（HTTP、未来的其他 IO）由扩展模块实现。
+//
+// 线程约定：
+// - ready()/cancel() 可能被 runner 线程与工作线程同时调用，必须线程安全；
+// - cancel() 返回后 ready() 必须为 true，并且如果取消发生在 await 之后，
+//   实现应调用 executor->post() 唤醒调度器；
+// - push_results() 只在 runner 线程、ready() 为 true 时调用，负责把
+//   await 的返回值压入协程栈并返回压栈数量。
+class PluginAwaitable {
+public:
+  virtual ~PluginAwaitable() = default;
+  virtual bool ready() const noexcept = 0;
+  virtual int push_results(lua_State *co) = 0;
+  virtual void cancel() noexcept = 0;
+};
+
+// runner 线程的句柄。扩展模块跨线程操作 Lua 时只能通过这里：
+// post() 把任务投递回 runner 线程，track()/await() 只能在 runner 线程的
+// Lua C 函数内使用；工作线程永远不直接接触 lua_State。
 class PluginExecutor {
 public:
   virtual ~PluginExecutor() = default;
   virtual bool alive() const noexcept = 0;
+
+  // 把任务投递到 runner 线程；插件已关闭/销毁时返回 false。
+  // 任务执行后调度器会重新检查所有等待中的 awaitable。
+  virtual bool post(std::function<void()> task) = 0;
+
+  // 登记到当前宿主→Lua 调用。该调用结束时，仍未就绪的 awaitable 会被取消。
+  // 当前没有正在执行的调用时（例如模块 commit），awaitable 会被立即取消。
+  virtual void track(std::shared_ptr<PluginAwaitable> awaitable) = 0;
+
+  // 只能在 runner 线程、当前调用的 Lua C 函数内调用：
+  // - 已就绪：压入结果并返回压栈数量；
+  // - 未就绪：登记为当前等待对象并挂起协程（内部 lua_yield，不返回）。
+  virtual int await(std::shared_ptr<PluginAwaitable> awaitable) = 0;
 };
 
 // 单个插件的扩展上下文。install/commit/discard 都在该插件的 runner

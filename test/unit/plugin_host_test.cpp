@@ -7,16 +7,20 @@
 #include "plugin/plugin_host.h"
 
 #include <gtest/gtest.h>
+#include <lua.hpp>
 
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -132,6 +136,212 @@ public:
 
 private:
   std::mutex mutex_;
+};
+
+// 测试用 awaitable：完成/取消都只改自己的状态，push_results 把
+// (value, nil) 或 (nil, "cancelled") 压入协程。
+class FakeAwaitable final : public musicd::plugin::PluginAwaitable {
+public:
+  explicit FakeAwaitable(std::string value) : value_(std::move(value)) {}
+
+  bool ready() const noexcept override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return ready_;
+  }
+
+  int push_results(lua_State *co) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++pushes_;
+    if (cancelled_) {
+      lua_pushnil(co);
+      lua_pushliteral(co, "cancelled");
+      return 2;
+    }
+    lua_pushlstring(co, value_.data(), value_.size());
+    lua_pushnil(co);
+    return 2;
+  }
+
+  void cancel() noexcept override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!cancelled_) {
+      ++cancels_;
+    }
+    cancelled_ = true;
+    ready_ = true;
+  }
+
+  void complete() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ready_ = true;
+  }
+
+  bool cancelled() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return cancelled_;
+  }
+
+  int cancels() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return cancels_;
+  }
+
+  int pushes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return pushes_;
+  }
+
+private:
+  mutable std::mutex mutex_;
+  std::string value_;
+  bool ready_ = false;
+  bool cancelled_ = false;
+  int cancels_ = 0;
+  int pushes_ = 0;
+};
+
+// 向 host 表注入 await_* 函数，验证核心协程等待机制。
+class AwaitModule final : public PluginHostModule {
+public:
+  struct PluginState {
+    std::shared_ptr<musicd::plugin::PluginExecutor> executor;
+    mutable std::mutex mutex;
+    std::vector<std::shared_ptr<FakeAwaitable>> awaitables;
+  };
+
+  Status install(const PluginModuleContext &ctx) override {
+    auto state = std::make_shared<PluginState>();
+    state->executor = ctx.executor;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      states_[ctx.plugin_id] = state;
+    }
+    lua_State *L = ctx.lua;
+    lua_rawgeti(L, LUA_REGISTRYINDEX, ctx.host_table_ref);
+    add_function(L, state.get(), "await_ready", &AwaitModule::await_ready);
+    add_function(L, state.get(), "await_pending", &AwaitModule::await_pending);
+    add_function(L, state.get(), "await_cancelled",
+                 &AwaitModule::await_cancelled);
+    add_function(L, state.get(), "track_pending", &AwaitModule::track_pending);
+    add_function(L, state.get(), "await_forever", &AwaitModule::await_forever);
+    add_function(L, state.get(), "raw_yield", &AwaitModule::raw_yield);
+    lua_pop(L, 1);
+    return Status::success();
+  }
+
+  Status commit(const PluginModuleContext &ctx) override {
+    if (!track_in_commit) {
+      return Status::success();
+    }
+    std::shared_ptr<PluginState> state;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      const auto it = states_.find(ctx.plugin_id);
+      if (it != states_.end()) {
+        state = it->second;
+      }
+    }
+    if (!state) {
+      return Status::success();
+    }
+    auto awaitable = std::make_shared<FakeAwaitable>("commit-tracked");
+    record(state.get(), awaitable);
+    ctx.executor->track(awaitable);
+    return Status::success();
+  }
+
+  void discard(const PluginModuleContext &) noexcept override {}
+
+  // 保留状态供测试在宿主关闭后检查；模块对象析构时整体释放。
+  void close() noexcept override {}
+
+  std::shared_ptr<FakeAwaitable> awaitable_for(const std::string &plugin_id,
+                                               std::size_t index = 0) {
+    std::shared_ptr<PluginState> state;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      const auto it = states_.find(plugin_id);
+      if (it == states_.end()) {
+        return nullptr;
+      }
+      state = it->second;
+    }
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (index >= state->awaitables.size()) {
+      return nullptr;
+    }
+    return state->awaitables[index];
+  }
+
+  bool track_in_commit = false;
+
+private:
+  static void add_function(lua_State *L, PluginState *state, const char *name,
+                           lua_CFunction fn) {
+    lua_pushlightuserdata(L, state);
+    lua_pushcclosure(L, fn, 1);
+    lua_setfield(L, -2, name);
+  }
+
+  static PluginState *state_of(lua_State *L) {
+    return static_cast<PluginState *>(
+        lua_touserdata(L, lua_upvalueindex(1)));
+  }
+
+  static void record(PluginState *state,
+                     std::shared_ptr<FakeAwaitable> awaitable) {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    state->awaitables.push_back(std::move(awaitable));
+  }
+
+  static int await_ready(lua_State *L) {
+    PluginState *state = state_of(L);
+    auto awaitable = std::make_shared<FakeAwaitable>("ready-value");
+    awaitable->complete();
+    record(state, awaitable);
+    return state->executor->await(awaitable);
+  }
+
+  static int await_pending(lua_State *L) {
+    PluginState *state = state_of(L);
+    auto awaitable = std::make_shared<FakeAwaitable>("pending-value");
+    record(state, awaitable);
+    auto executor = state->executor;
+    std::thread([awaitable, executor]() {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      awaitable->complete();
+      executor->post([] {});
+    }).detach();
+    return executor->await(awaitable);
+  }
+
+  static int await_cancelled(lua_State *L) {
+    PluginState *state = state_of(L);
+    auto awaitable = std::make_shared<FakeAwaitable>("never");
+    awaitable->cancel();
+    record(state, awaitable);
+    return state->executor->await(awaitable);
+  }
+
+  static int track_pending(lua_State *L) {
+    PluginState *state = state_of(L);
+    auto awaitable = std::make_shared<FakeAwaitable>("tracked");
+    record(state, awaitable);
+    state->executor->track(awaitable);
+    return 0;
+  }
+
+  static int await_forever(lua_State *L) {
+    PluginState *state = state_of(L);
+    auto awaitable = std::make_shared<FakeAwaitable>("forever");
+    record(state, awaitable);
+    return state->executor->await(awaitable);
+  }
+
+  static int raw_yield(lua_State *L) { return lua_yield(L, 0); }
+
+  std::mutex mutex_;
+  std::map<std::string, std::shared_ptr<PluginState>> states_;
 };
 
 PluginHostOptions options_for(const TempTree &tree,
@@ -610,4 +820,128 @@ TEST(PluginHostTest, EntryWithoutSetupFunctionFails) {
 
   ASSERT_FALSE(result.ok());
   EXPECT_NE(result.error().message.find("setup"), std::string::npos);
+}
+
+TEST(PluginHostTest, AwaitReturnsImmediatelyReadyValue) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", R"(
+local value, err = host.await_ready()
+if value ~= "ready-value" or err ~= nil then
+  error("unexpected await result")
+end
+)");
+  auto module = std::make_shared<AwaitModule>();
+  PluginHost host(options_for(tree, {module}));
+  auto result = host.load_all();
+
+  ASSERT_TRUE(result.ok());
+  ASSERT_EQ(result.value().plugins.size(), 1u);
+  EXPECT_TRUE(result.value().errors.empty());
+  ASSERT_NE(module->awaitable_for("demo-id"), nullptr);
+  EXPECT_EQ(module->awaitable_for("demo-id")->pushes(), 1);
+}
+
+TEST(PluginHostTest, AwaitResumesAfterWorkerThreadCompletes) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", R"(
+local before = host.time.monotonic_ms()
+local value, err = host.await_pending()
+local after = host.time.monotonic_ms()
+if value ~= "pending-value" or err ~= nil then
+  error("unexpected await result")
+end
+if after - before < 10 then
+  error("await did not suspend")
+end
+)");
+  auto module = std::make_shared<AwaitModule>();
+  PluginHost host(options_for(tree, {module}));
+  auto result = host.load_all();
+
+  ASSERT_TRUE(result.ok());
+  ASSERT_EQ(result.value().plugins.size(), 1u);
+  EXPECT_TRUE(result.value().errors.empty());
+}
+
+TEST(PluginHostTest, AwaitReturnsCancelledError) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", R"(
+local value, err = host.await_cancelled()
+if value ~= nil or err ~= "cancelled" then
+  error("unexpected cancelled result")
+end
+)");
+  auto module = std::make_shared<AwaitModule>();
+  PluginHost host(options_for(tree, {module}));
+  auto result = host.load_all();
+
+  ASSERT_TRUE(result.ok());
+  ASSERT_EQ(result.value().plugins.size(), 1u);
+  EXPECT_TRUE(result.value().errors.empty());
+}
+
+TEST(PluginHostTest, TrackedAwaitableIsCancelledWhenInvocationEnds) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", "host.track_pending()");
+  auto module = std::make_shared<AwaitModule>();
+  PluginHost host(options_for(tree, {module}));
+  auto result = host.load_all();
+
+  ASSERT_TRUE(result.ok());
+  ASSERT_EQ(result.value().plugins.size(), 1u);
+  auto awaitable = module->awaitable_for("demo-id");
+  ASSERT_NE(awaitable, nullptr);
+  EXPECT_TRUE(awaitable->cancelled());
+  EXPECT_EQ(awaitable->cancels(), 1);
+}
+
+TEST(PluginHostTest, TrackWithoutInvocationCancelsImmediately) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", "");
+  auto module = std::make_shared<AwaitModule>();
+  module->track_in_commit = true;
+  PluginHost host(options_for(tree, {module}));
+  auto result = host.load_all();
+
+  ASSERT_TRUE(result.ok());
+  ASSERT_EQ(result.value().plugins.size(), 1u);
+  auto awaitable = module->awaitable_for("demo-id");
+  ASSERT_NE(awaitable, nullptr);
+  EXPECT_TRUE(awaitable->cancelled());
+  EXPECT_EQ(awaitable->cancels(), 1);
+}
+
+TEST(PluginHostTest, RawYieldWithoutAwaitableFailsOnlyThatPlugin) {
+  TempTree tree;
+  tree.add_plugin("01-good", "good", "");
+  tree.add_plugin("02-bad", "bad", "host.raw_yield()");
+  auto module = std::make_shared<AwaitModule>();
+  PluginHost host(options_for(tree, {module}));
+  auto result = host.load_all();
+
+  ASSERT_TRUE(result.ok());
+  ASSERT_EQ(result.value().plugins.size(), 1u);
+  EXPECT_EQ(result.value().plugins[0].id, "good");
+  ASSERT_EQ(result.value().errors.size(), 1u);
+  EXPECT_NE(result.value().errors[0].find("挂起"), std::string::npos);
+}
+
+TEST(PluginHostTest, CloseAwaitIsCancelledAfterTimeout) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", R"(
+function close()
+  host.await_forever()
+end
+)");
+  auto module = std::make_shared<AwaitModule>();
+  PluginHost host(options_for(tree, {module}));
+  auto result = host.load_all();
+
+  ASSERT_TRUE(result.ok());
+  ASSERT_EQ(result.value().plugins.size(), 1u);
+  host.close();
+
+  auto awaitable = module->awaitable_for("demo-id");
+  ASSERT_NE(awaitable, nullptr);
+  EXPECT_TRUE(awaitable->cancelled());
 }

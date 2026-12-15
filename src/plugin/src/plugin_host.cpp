@@ -17,6 +17,7 @@
 #include <condition_variable>
 #include <cctype>
 #include <cstdint>
+#include <deque>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -526,8 +527,26 @@ int create_host_table(lua_State *L, const std::string &plugin_id) {
   return luaL_ref(L, LUA_REGISTRYINDEX);
 }
 
+constexpr std::int64_t kCloseDrainTimeoutMs = 2000;
+constexpr std::int64_t kCloseForcedDrainMs = 200;
+
+std::int64_t steady_now_ms() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+class Runner;
+
+// runner 线程与其它线程共享的状态。扩展模块只通过 Executor 投递任务，
+// 因此即使模块把 executor 持有到 runner 销毁之后，也只会得到 post=false。
 struct ExecutorState {
   std::atomic<bool> alive{true};
+  std::atomic<bool> finished{false};
+  std::mutex mutex;
+  std::condition_variable cv;
+  std::deque<std::function<void()>> inbox;
+  std::atomic<Runner *> runner{nullptr};
 };
 
 class Executor final : public PluginExecutor {
@@ -538,6 +557,25 @@ public:
   bool alive() const noexcept override {
     return state_->alive.load(std::memory_order_relaxed);
   }
+
+  bool post(std::function<void()> task) override {
+    if (!task) {
+      return !state_->finished.load(std::memory_order_acquire);
+    }
+    {
+      std::lock_guard<std::mutex> lock(state_->mutex);
+      if (state_->finished.load(std::memory_order_relaxed)) {
+        return false;
+      }
+      state_->inbox.push_back(std::move(task));
+    }
+    state_->cv.notify_all();
+    return true;
+  }
+
+  void track(std::shared_ptr<PluginAwaitable> awaitable) override;
+
+  int await(std::shared_ptr<PluginAwaitable> awaitable) override;
 
 private:
   std::shared_ptr<ExecutorState> state_;
@@ -558,20 +596,21 @@ public:
   }
 
   void wait_setup() {
-    std::unique_lock<std::mutex> lock(mutex_);
-    cv_.wait(lock, [this]() { return setup_done_; });
+    std::unique_lock<std::mutex> lock(executor_state_->mutex);
+    executor_state_->cv.wait(lock, [this]() { return setup_done_; });
   }
 
   Status commit() {
-    std::unique_lock<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(executor_state_->mutex);
     if (finished_ || !setup_ok_) {
       return Status::failure(Error::make(
           ErrorCode::Internal,
           setup_error_.empty() ? "plugin setup failed" : setup_error_));
     }
     command_ = Command::Commit;
-    cv_.notify_all();
-    cv_.wait(lock, [this]() { return commit_done_ || finished_; });
+    executor_state_->cv.notify_all();
+    executor_state_->cv.wait(lock,
+                             [this]() { return commit_done_ || finished_; });
     if (commit_done_ && commit_ok_) {
       return Status::success();
     }
@@ -582,12 +621,12 @@ public:
 
   void request_close() {
     {
-      std::lock_guard<std::mutex> lock(mutex_);
+      std::lock_guard<std::mutex> lock(executor_state_->mutex);
       if (!finished_) {
         command_ = Command::Close;
       }
     }
-    cv_.notify_all();
+    executor_state_->cv.notify_all();
   }
 
   void join() {
@@ -597,12 +636,12 @@ public:
   }
 
   bool setup_ok() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(executor_state_->mutex);
     return setup_ok_;
   }
 
   std::string error() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(executor_state_->mutex);
     if (!setup_error_.empty()) {
       return setup_error_;
     }
@@ -615,62 +654,305 @@ public:
   }
 
 private:
+  friend class Executor;
+
   enum class Command { None, Commit, Close };
+
+  // 一次宿主→Lua 调用。每个调用都有独立的 Lua 协程，因此同一个 Lua
+  // 状态可以交错执行多个媒体库回调；挂起中的调用不阻塞其它调用。
+  struct Coroutine {
+    lua_State *co = nullptr;
+    int ref = LUA_NOREF;
+    bool started = false;
+    bool done = false;
+    bool failed = false;
+    bool queued = false;
+    int initial_args = 0;
+    int result_count = 0;
+    std::string error;
+    std::shared_ptr<PluginAwaitable> waiting;
+    std::vector<std::shared_ptr<PluginAwaitable>> tracked;
+  };
 
   PluginModuleContext context() const {
     return PluginModuleContext{spec_.id, spec_.directory, lua_, host_table_ref_,
                                executor_};
   }
 
+  // Executor::track 的落点。只允许 runner 线程调用。
+  void track(std::shared_ptr<PluginAwaitable> awaitable) {
+    if (!awaitable) {
+      return;
+    }
+    if (current_ == nullptr || current_->done) {
+      awaitable->cancel();
+      return;
+    }
+    if (awaitable->ready()) {
+      return;
+    }
+    current_->tracked.push_back(std::move(awaitable));
+  }
+
+  // Executor::await 的落点。只允许 runner 线程、当前调用的 Lua C 函数内调用。
+  int await_here(std::shared_ptr<PluginAwaitable> awaitable) {
+    if (!awaitable) {
+      if (current_ != nullptr && !current_->done) {
+        return luaL_error(current_->co, "await 需要等待对象");
+      }
+      return 0;
+    }
+    if (current_ == nullptr || current_->done) {
+      awaitable->cancel();
+      return 0;
+    }
+    if (current_->waiting) {
+      return luaL_error(current_->co, "同一协程只能有一个正在等待的对象");
+    }
+    if (awaitable->ready()) {
+      return awaitable->push_results(current_->co);
+    }
+    current_->waiting = std::move(awaitable);
+    return lua_yield(current_->co, 0);
+  }
+
+  Coroutine *new_coroutine() {
+    lua_State *co = lua_newthread(lua_);
+    const int ref = luaL_ref(lua_, LUA_REGISTRYINDEX);
+    auto call = std::make_unique<Coroutine>();
+    call->co = co;
+    call->ref = ref;
+    coroutines_.push_back(std::move(call));
+    return coroutines_.back().get();
+  }
+
+  void release_coroutine(Coroutine &call) noexcept {
+    if (lua_ != nullptr && call.ref != LUA_NOREF) {
+      luaL_unref(lua_, LUA_REGISTRYINDEX, call.ref);
+    }
+    call.ref = LUA_NOREF;
+    call.co = nullptr;
+  }
+
+  void cancel_waiting(Coroutine &call) noexcept {
+    if (call.waiting) {
+      call.waiting->cancel();
+    }
+    for (auto &tracked : call.tracked) {
+      if (tracked && !tracked->ready()) {
+        tracked->cancel();
+      }
+    }
+  }
+
+  // 调用结束：仍未就绪的 awaitable 全部取消，等待对象清空。
+  void finish_coroutine(Coroutine &call) noexcept {
+    cancel_waiting(call);
+    call.waiting.reset();
+    call.tracked.clear();
+  }
+
+  void resume_coroutine(Coroutine &call) {
+    if (call.done) {
+      return;
+    }
+    int nargs = 0;
+    if (call.started) {
+      std::shared_ptr<PluginAwaitable> waiting = std::move(call.waiting);
+      call.waiting.reset();
+      if (waiting) {
+        nargs = waiting->push_results(call.co);
+        if (nargs < 0) {
+          nargs = 0;
+        }
+      }
+    } else {
+      call.started = true;
+      nargs = call.initial_args;
+    }
+
+    current_ = &call;
+    int result_count = 0;
+    const int status = lua_resume(call.co, nullptr, nargs, &result_count);
+    current_ = nullptr;
+    call.result_count = result_count;
+
+    if (status == LUA_YIELD) {
+      if (!call.waiting) {
+        call.failed = true;
+        call.done = true;
+        call.error = "协程挂起时没有等待对象";
+      }
+    } else if (status == LUA_OK) {
+      call.done = true;
+    } else {
+      const char *message = lua_tostring(call.co, -1);
+      const std::string base =
+          message != nullptr ? message : "unknown Lua error";
+      luaL_traceback(call.co, call.co, base.c_str(), 1);
+      call.error = take_lua_error(call.co);
+      call.failed = true;
+      call.done = true;
+    }
+
+    if (call.done) {
+      finish_coroutine(call);
+    }
+  }
+
+  void queue_ready_waiters() {
+    for (auto &call : coroutines_) {
+      if (call->done || call->queued || !call->waiting) {
+        continue;
+      }
+      if (call->waiting->ready()) {
+        call->queued = true;
+        runnable_.push_back(call.get());
+      }
+    }
+  }
+
+  static void run_tasks(std::deque<std::function<void()>> &tasks) noexcept {
+    for (auto &task : tasks) {
+      try {
+        task();
+      } catch (...) {
+      }
+    }
+  }
+
+  void run_inbox_tasks() noexcept {
+    for (;;) {
+      std::deque<std::function<void()>> tasks;
+      {
+        std::lock_guard<std::mutex> lock(executor_state_->mutex);
+        if (executor_state_->inbox.empty()) {
+          return;
+        }
+        tasks.swap(executor_state_->inbox);
+      }
+      run_tasks(tasks);
+    }
+  }
+
+  bool wait_for_event(std::int64_t deadline_ms) {
+    std::unique_lock<std::mutex> lock(executor_state_->mutex);
+    auto awakened = [this]() {
+      if (executor_state_->finished.load(std::memory_order_relaxed)) {
+        return true;
+      }
+      if (!executor_state_->inbox.empty()) {
+        return true;
+      }
+      for (const auto &call : coroutines_) {
+        if (call->waiting && call->waiting->ready()) {
+          return true;
+        }
+      }
+      return false;
+    };
+    if (deadline_ms <= 0) {
+      executor_state_->cv.wait(lock, awakened);
+      return true;
+    }
+    const auto limit = std::chrono::steady_clock::time_point(
+        std::chrono::milliseconds(deadline_ms));
+    return executor_state_->cv.wait_until(lock, limit, awakened);
+  }
+
+  // 驱动调度循环，直到 target 完成（或到达绝对截止时间）。
+  // target 为空时只清空一次就绪队列与 inbox，用于纯任务投递。
+  bool pump(Coroutine *target, std::int64_t deadline_ms) {
+    if (target != nullptr && !target->started && !target->queued) {
+      target->queued = true;
+      runnable_.push_back(target);
+    }
+    for (;;) {
+      run_inbox_tasks();
+      if (target != nullptr && target->done) {
+        return true;
+      }
+      queue_ready_waiters();
+      if (!runnable_.empty()) {
+        Coroutine *next = runnable_.front();
+        runnable_.pop_front();
+        next->queued = false;
+        resume_coroutine(*next);
+        continue;
+      }
+      if (target == nullptr) {
+        return true;
+      }
+      if (target->done) {
+        return true;
+      }
+      if (!wait_for_event(deadline_ms)) {
+        return false;
+      }
+    }
+  }
+
   void thread_main() {
+    executor_state_->runner.store(this, std::memory_order_release);
     const bool ok = run_setup();
     {
-      std::lock_guard<std::mutex> lock(mutex_);
+      std::lock_guard<std::mutex> lock(executor_state_->mutex);
       setup_ok_ = ok;
       setup_done_ = true;
     }
-    cv_.notify_all();
+    executor_state_->cv.notify_all();
     if (!ok) {
-      std::lock_guard<std::mutex> lock(mutex_);
+      std::lock_guard<std::mutex> lock(executor_state_->mutex);
       finished_ = true;
-      cv_.notify_all();
+      executor_state_->cv.notify_all();
       return;
     }
 
     for (;;) {
       Command command = Command::None;
+      std::deque<std::function<void()>> tasks;
       {
-        std::unique_lock<std::mutex> lock(mutex_);
-        cv_.wait(lock,
-                 [this]() { return command_ != Command::None || finished_; });
-        if (finished_) {
+        std::unique_lock<std::mutex> lock(executor_state_->mutex);
+        executor_state_->cv.wait(lock, [this]() {
+          return command_ != Command::None || finished_ ||
+                 !executor_state_->inbox.empty();
+        });
+        if (!executor_state_->inbox.empty()) {
+          tasks.swap(executor_state_->inbox);
+        } else if (finished_) {
           return;
+        } else {
+          command = command_;
+          command_ = Command::None;
         }
-        command = command_;
-        command_ = Command::None;
+      }
+
+      if (!tasks.empty()) {
+        run_tasks(tasks);
+        continue;
       }
 
       if (command == Command::Commit) {
         const bool committed = run_commit();
         {
-          std::lock_guard<std::mutex> lock(mutex_);
+          std::lock_guard<std::mutex> lock(executor_state_->mutex);
           commit_ok_ = committed;
           commit_done_ = true;
           if (!committed) {
             finished_ = true;
           }
         }
-        cv_.notify_all();
+        executor_state_->cv.notify_all();
         if (!committed) {
           return;
         }
       } else if (command == Command::Close) {
         run_close();
         {
-          std::lock_guard<std::mutex> lock(mutex_);
+          std::lock_guard<std::mutex> lock(executor_state_->mutex);
           finished_ = true;
         }
-        cv_.notify_all();
+        executor_state_->cv.notify_all();
         return;
       }
     }
@@ -753,59 +1035,54 @@ private:
 
   bool run_setup_coroutine(std::string &error) {
     const int stack_top = lua_gettop(lua_);
-    lua_State *co = lua_newthread(lua_);
-    const int co_ref = luaL_ref(lua_, LUA_REGISTRYINDEX);
+    Coroutine *call = new_coroutine();
 
     lua_getglobal(lua_, "setup");
-    lua_xmove(lua_, co, 1);
+    lua_xmove(lua_, call->co, 1);
     lua_rawgeti(lua_, LUA_REGISTRYINDEX, host_table_ref_);
-    lua_xmove(lua_, co, 1);
+    lua_xmove(lua_, call->co, 1);
     if (!push_json(lua_, spec_.settings, 0, error)) {
       lua_settop(lua_, stack_top);
-      luaL_unref(lua_, LUA_REGISTRYINDEX, co_ref);
+      release_coroutine(*call);
       return false;
     }
-    lua_xmove(lua_, co, 1);
+    lua_xmove(lua_, call->co, 1);
+    call->initial_args = 2;
 
-    int result_count = 0;
-    const int status = lua_resume(co, nullptr, 2, &result_count);
-    if (status == LUA_YIELD) {
-      error = "setup 尝试挂起；本阶段 host.http 尚未提供";
+    if (!pump(call, 0)) {
+      error = "setup 等待超时";
+      cancel_waiting(*call);
       lua_settop(lua_, stack_top);
-      luaL_unref(lua_, LUA_REGISTRYINDEX, co_ref);
+      release_coroutine(*call);
       return false;
     }
-    if (status != LUA_OK) {
-      const char *message = lua_tostring(co, -1);
-      const std::string base =
-          message != nullptr ? message : "unknown Lua error";
-      luaL_traceback(co, co, base.c_str(), 1);
-      error = "setup 失败: " + take_lua_error(co);
+    if (call->failed) {
+      error = "setup 失败: " + call->error;
       lua_settop(lua_, stack_top);
-      luaL_unref(lua_, LUA_REGISTRYINDEX, co_ref);
+      release_coroutine(*call);
       return false;
     }
 
-    if (result_count >= 1) {
-      const int type = lua_type(co, 1);
+    if (call->result_count >= 1) {
+      const int type = lua_type(call->co, 1);
       const bool false_result =
           type == LUA_TNIL ||
-          (type == LUA_TBOOLEAN && lua_toboolean(co, 1) == 0);
+          (type == LUA_TBOOLEAN && lua_toboolean(call->co, 1) == 0);
       if (false_result) {
         std::string message = "setup 返回 false";
-        if (result_count >= 2 && lua_type(co, 2) == LUA_TSTRING) {
-          message = lua_tostring(co, 2);
+        if (call->result_count >= 2 && lua_type(call->co, 2) == LUA_TSTRING) {
+          message = lua_tostring(call->co, 2);
         }
         error = "setup 失败: " + message;
         lua_settop(lua_, stack_top);
-        luaL_unref(lua_, LUA_REGISTRYINDEX, co_ref);
+        release_coroutine(*call);
         return false;
       }
     }
 
-    lua_settop(co, 0);
+    lua_settop(call->co, 0);
     lua_settop(lua_, stack_top);
-    luaL_unref(lua_, LUA_REGISTRYINDEX, co_ref);
+    release_coroutine(*call);
     return true;
   }
 
@@ -834,14 +1111,32 @@ private:
   }
 
   void run_close() {
+    // close 阶段不再允许新的异步操作，但在途请求的取消仍需要 post 唤醒，
+    // 因此只关 alive，finished 留到 cleanup_lua。
+    executor_state_->alive.store(false, std::memory_order_relaxed);
     if (lua_ != nullptr) {
       lua_getglobal(lua_, "close");
       if (lua_isfunction(lua_, -1)) {
-        if (lua_pcall(lua_, 0, 0, 0) != LUA_OK) {
-          std::cerr << "[plugin:" << spec_.id
-                    << "] [warn] close 失败: " << take_lua_error(lua_)
-                    << "\n";
+        Coroutine *call = new_coroutine();
+        lua_xmove(lua_, call->co, 1);
+        call->initial_args = 0;
+
+        bool completed = pump(call, steady_now_ms() + kCloseDrainTimeoutMs);
+        if (!completed) {
+          cancel_waiting(*call);
+          completed = pump(call, steady_now_ms() + kCloseForcedDrainMs);
         }
+        if (!completed) {
+          std::cerr << "[plugin:" << spec_.id
+                    << "] [warn] close 未能在超时前完成\n";
+        } else if (call->failed) {
+          std::cerr << "[plugin:" << spec_.id
+                    << "] [warn] close 失败: " << call->error << "\n";
+        }
+        if (call->co != nullptr) {
+          lua_settop(call->co, 0);
+        }
+        release_coroutine(*call);
       } else {
         lua_pop(lua_, 1);
       }
@@ -870,8 +1165,18 @@ private:
 
   void cleanup_lua() noexcept {
     if (executor_state_) {
+      {
+        std::lock_guard<std::mutex> lock(executor_state_->mutex);
+        executor_state_->finished.store(true, std::memory_order_release);
+        executor_state_->runner.store(nullptr, std::memory_order_release);
+        executor_state_->inbox.clear();
+      }
       executor_state_->alive.store(false, std::memory_order_relaxed);
+      executor_state_->cv.notify_all();
     }
+    current_ = nullptr;
+    coroutines_.clear();
+    runnable_.clear();
     if (lua_ != nullptr) {
       if (host_table_ref_ != LUA_NOREF) {
         luaL_unref(lua_, LUA_REGISTRYINDEX, host_table_ref_);
@@ -888,8 +1193,10 @@ private:
   std::shared_ptr<Executor> executor_;
 
   std::thread thread_;
-  std::mutex mutex_;
-  std::condition_variable cv_;
+  std::deque<std::unique_ptr<Coroutine>> coroutines_;
+  std::deque<Coroutine *> runnable_;
+  Coroutine *current_ = nullptr;
+
   bool setup_done_ = false;
   bool setup_ok_ = false;
   bool commit_done_ = false;
@@ -903,6 +1210,28 @@ private:
   lua_State *lua_ = nullptr;
   int host_table_ref_ = LUA_NOREF;
 };
+
+void Executor::track(std::shared_ptr<PluginAwaitable> awaitable) {
+  Runner *runner = state_->runner.load(std::memory_order_acquire);
+  if (runner == nullptr) {
+    if (awaitable) {
+      awaitable->cancel();
+    }
+    return;
+  }
+  runner->track(std::move(awaitable));
+}
+
+int Executor::await(std::shared_ptr<PluginAwaitable> awaitable) {
+  Runner *runner = state_->runner.load(std::memory_order_acquire);
+  if (runner == nullptr) {
+    if (awaitable) {
+      awaitable->cancel();
+    }
+    return 0;
+  }
+  return runner->await_here(std::move(awaitable));
+}
 
 } // namespace
 
@@ -989,13 +1318,15 @@ struct PluginHost::Impl {
     for (auto &runner : runners) {
       runner->join();
     }
-    runners.clear();
+    // 先关闭模块，再销毁 runner：模块可能仍持有 executor，
+    // 销毁后 post 只会返回 false，不会访问已释放的 runner。
     for (auto it = options.modules.rbegin(); it != options.modules.rend(); ++it) {
       try {
         (*it)->close();
       } catch (...) {
       }
     }
+    runners.clear();
   }
 
   PluginHostOptions options;
