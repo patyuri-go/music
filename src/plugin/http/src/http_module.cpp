@@ -4,7 +4,8 @@
 #include "url_resolve.h"
 #include "worker_pool.h"
 
-#include <lua.hpp>
+#include <sol/sol.hpp>
+#include <sol/utility/is_integer.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -73,28 +74,23 @@ std::int64_t steady_now_ms() {
       .count();
 }
 
-void push_error_table(lua_State *L, const char *code, const std::string &message,
-                      bool retryable) {
-  lua_createtable(L, 0, 3);
-  lua_pushstring(L, code);
-  lua_setfield(L, -2, "code");
-  lua_pushlstring(L, message.data(), message.size());
-  lua_setfield(L, -2, "message");
-  lua_pushboolean(L, retryable ? 1 : 0);
-  lua_setfield(L, -2, "retryable");
-}
-
-// 清空当前 C 函数栈并返回 nil, err。
+// host.http.request 的失败返回值：nil, {code, message, retryable}。
+// raw lua_CFunction 只取栈顶 2 个值作为返回值，因此不必清空栈。
 int reject(lua_State *L, const char *code, const std::string &message,
            bool retryable = false) {
-  lua_settop(L, 0);
-  lua_pushnil(L);
-  push_error_table(L, code, message, retryable);
+  sol::state_view view(L);
+  sol::table error = view.create_table(0, 3);
+  error["code"] = std::string(code);
+  error["message"] = message;
+  error["retryable"] = retryable;
+  sol::stack::push(L, sol::lua_nil);
+  sol::stack::push(L, error);
   return 2;
 }
 
 using PendingPtr = std::shared_ptr<PendingRequest>;
 
+// 按 metatable 名取回请求句柄；sol2 没有等价的 testudata 封装。
 PendingPtr *pending_at(lua_State *L, int index) {
   void *memory = luaL_testudata(L, index, kPendingMeta);
   if (memory == nullptr) {
@@ -104,13 +100,19 @@ PendingPtr *pending_at(lua_State *L, int index) {
 }
 
 int push_handle(lua_State *L, PendingPtr pending) {
+  // 句柄是 full userdata，内部用 placement new 放 shared_ptr；
+  // __gc 元方法负责析构，保持与 sol::usertype 无关的稳定地址。
   void *memory = lua_newuserdatauv(L, sizeof(PendingPtr), 0);
   new (memory) PendingPtr(std::move(pending));
-  luaL_getmetatable(L, kPendingMeta);
+  sol::state_view view(L);
+  sol::object metatable = view.registry()[kPendingMeta];
+  sol::stack::push(L, metatable);
   lua_setmetatable(L, -2);
   return 1;
 }
 
+// 会 yield 的函数保持 raw lua_CFunction：Lua 5.5 在 yield 后直接把恢复值
+// 当作该 C 函数的返回值，不能经过 sol2 的 lambda trampoline。
 int lua_pending_await(lua_State *L) {
   PendingPtr *slot = pending_at(L, 1);
   if (slot == nullptr || !*slot) {
@@ -125,7 +127,7 @@ int lua_pending_await(lua_State *L) {
     count = pending->executor()->await(pending);
   }
   if (count == 0 && pending->ready()) {
-    count = pending->push_results(L);
+    count = pending->push_results(sol::state_view(L));
   }
   pending->clear_awaiting();
   if (count == 0) {
@@ -134,6 +136,7 @@ int lua_pending_await(lua_State *L) {
   return count;
 }
 
+// 只读写 userdata 句柄；由 metatable 直接注册为 raw 方法。
 int lua_pending_cancel(lua_State *L) {
   PendingPtr *slot = pending_at(L, 1);
   if (slot != nullptr && *slot) {
@@ -142,6 +145,8 @@ int lua_pending_cancel(lua_State *L) {
   return 0;
 }
 
+// __gc 元方法：Lua 5.5 在回收时直接调用，保留 raw 实现以精确控制
+// shared_ptr 的析构与请求取消顺序。
 int lua_pending_gc(lua_State *L) {
   PendingPtr *slot = pending_at(L, 1);
   if (slot != nullptr) {
@@ -153,20 +158,19 @@ int lua_pending_gc(lua_State *L) {
   return 0;
 }
 
-void ensure_pending_metatable(lua_State *L) {
-  if (luaL_newmetatable(L, kPendingMeta) != 0) {
-    lua_pushcclosure(L, &lua_pending_await, 0);
-    lua_setfield(L, -2, "await");
-    lua_pushcclosure(L, &lua_pending_cancel, 0);
-    lua_setfield(L, -2, "cancel");
-    lua_pushvalue(L, -1);
-    lua_setfield(L, -2, "__index");
-    lua_pushcclosure(L, &lua_pending_gc, 0);
-    lua_setfield(L, -2, "__gc");
-    lua_pushstring(L, kPendingMeta);
-    lua_setfield(L, -2, "__metatable");
+void ensure_pending_metatable(sol::state_view view) {
+  sol::table registry = view.registry();
+  const sol::object existing = registry.get<sol::object>(kPendingMeta);
+  if (existing.get_type() == sol::type::table) {
+    return;
   }
-  lua_pop(L, 1);
+  sol::table metatable = view.create_table();
+  metatable["await"] = &lua_pending_await;
+  metatable["cancel"] = &lua_pending_cancel;
+  metatable["__index"] = metatable;
+  metatable["__gc"] = &lua_pending_gc;
+  metatable["__metatable"] = std::string(kPendingMeta);
+  registry[kPendingMeta] = metatable;
 }
 
 bool is_redirect_status(long status) {
@@ -208,7 +212,8 @@ struct HttpModule::Impl {
   }
 
   Status install(const PluginModuleContext &ctx) {
-    if (ctx.lua == nullptr || ctx.host_table_ref < 0 || !ctx.executor) {
+    sol::table host = ctx.host_table;
+    if (!host.valid() || !ctx.executor) {
       return Status::failure(
           Error::make(ErrorCode::Internal, "无效的插件模块上下文"));
     }
@@ -225,23 +230,15 @@ struct HttpModule::Impl {
       states_.emplace(ctx.plugin_id, state);
     }
 
-    lua_State *L = ctx.lua;
-    const int top = lua_gettop(L);
-    lua_rawgeti(L, LUA_REGISTRYINDEX, ctx.host_table_ref);
-    if (!lua_istable(L, -1)) {
-      lua_settop(L, top);
-      std::lock_guard<std::mutex> lock(states_mutex_);
-      states_.erase(ctx.plugin_id);
-      return Status::failure(
-          Error::make(ErrorCode::Internal, "host 表无效"));
-    }
-    ensure_pending_metatable(L);
-    lua_newtable(L);
-    lua_pushlightuserdata(L, state.get());
-    lua_pushcclosure(L, &Impl::lua_request, 1);
-    lua_setfield(L, -2, "request");
-    lua_setfield(L, -2, "http");
-    lua_settop(L, top);
+    sol::state_view lua = ctx.lua;
+    ensure_pending_metatable(lua);
+    PluginState *raw = state.get();
+    sol::table http = lua.create_table();
+    http["request"] = [raw](sol::this_state ts,
+                            sol::variadic_args args) -> sol::variadic_results {
+      return lua_request(ts.lua_state(), raw, args);
+    };
+    host["http"] = http;
     return Status::success();
   }
 
@@ -425,111 +422,122 @@ struct HttpModule::Impl {
     }
   }
 
-  static int lua_request(lua_State *L) {
-    PluginState *raw =
-        static_cast<PluginState *>(lua_touserdata(L, lua_upvalueindex(1)));
+  static sol::variadic_results reject_view(sol::state_view view,
+                                           const char *code,
+                                           const std::string &message,
+                                           bool retryable = false) {
+    sol::variadic_results out;
+    out.push_back(sol::object(view.lua_state(), sol::lua_nil));
+    sol::table error = view.create_table(0, 3);
+    error["code"] = std::string(code);
+    error["message"] = message;
+    error["retryable"] = retryable;
+    out.push_back(error);
+    return out;
+  }
+
+  static sol::variadic_results request_handle(lua_State *L,
+                                              PendingPtr pending) {
+    push_handle(L, std::move(pending));
+    sol::variadic_results out;
+    out.push_back(sol::stack::pop<sol::object>(L));
+    return out;
+  }
+
+  static sol::variadic_results lua_request(lua_State *L, PluginState *raw,
+                                           sol::variadic_args args) {
+    sol::state_view view(L);
     if (raw == nullptr) {
-      return reject(L, "internal", "缺少插件状态");
+      return reject_view(view, "internal", "缺少插件状态");
     }
-    if (!lua_istable(L, 1)) {
-      return reject(L, "invalid_request", "http.request 需要一个表参数");
+    if (args.size() < 1) {
+      return reject_view(view, "invalid_request",
+                         "http.request 需要一个表参数");
     }
+    const sol::object arg0 = args[0];
+    if (arg0.get_type() != sol::type::table) {
+      return reject_view(view, "invalid_request",
+                         "http.request 需要一个表参数");
+    }
+    const sol::table spec = arg0.as<sol::table>();
 
     PendingRequest::Request request;
 
-    lua_getfield(L, 1, "method");
-    if (lua_isnil(L, -1)) {
+    const sol::object method_obj = spec.get<sol::object>("method");
+    if (method_obj.get_type() == sol::type::lua_nil) {
       request.method = "GET";
-    } else if (lua_type(L, -1) == LUA_TSTRING) {
-      std::size_t length = 0;
-      const char *text = lua_tolstring(L, -1, &length);
-      request.method.assign(text, length);
+    } else if (method_obj.get_type() == sol::type::string) {
+      request.method = method_obj.as<std::string>();
     } else {
-      return reject(L, "invalid_request", "method 必须是字符串");
+      return reject_view(view, "invalid_request", "method 必须是字符串");
     }
-    lua_pop(L, 1);
     if (!valid_token(request.method)) {
-      return reject(L, "invalid_request", "method 非法");
+      return reject_view(view, "invalid_request", "method 非法");
     }
 
-    lua_getfield(L, 1, "url");
-    if (lua_type(L, -1) != LUA_TSTRING) {
-      return reject(L, "invalid_request", "url 必须是字符串");
+    const sol::object url_obj = spec.get<sol::object>("url");
+    if (url_obj.get_type() != sol::type::string) {
+      return reject_view(view, "invalid_request", "url 必须是字符串");
     }
-    {
-      std::size_t length = 0;
-      const char *text = lua_tolstring(L, -1, &length);
-      request.url.assign(text, length);
-    }
-    lua_pop(L, 1);
+    request.url = url_obj.as<std::string>();
     if (request.url.empty() || has_disallowed_url_char(request.url)) {
-      return reject(L, "invalid_request", "url 非法");
+      return reject_view(view, "invalid_request", "url 非法");
     }
     {
       http_client::Url parsed;
       if (!http_client::isHttpUrl(request.url) ||
           !http_client::parseUrl(request.url, parsed) ||
           parsed.host.empty()) {
-        return reject(L, "invalid_request",
+        return reject_view(view, "invalid_request",
                       "url 必须是有效的 http/https URL");
       }
     }
 
-    lua_getfield(L, 1, "headers");
-    if (lua_isnil(L, -1)) {
-      lua_pop(L, 1);
-    } else if (!lua_istable(L, -1)) {
-      return reject(L, "invalid_request", "headers 必须是表");
+    const sol::object headers_obj = spec.get<sol::object>("headers");
+    if (headers_obj.get_type() == sol::type::lua_nil) {
+      // 未提供请求头。
+    } else if (headers_obj.get_type() != sol::type::table) {
+      return reject_view(view, "invalid_request", "headers 必须是表");
     } else {
-      const int headers_index = lua_gettop(L);
-      lua_pushnil(L);
-      while (lua_next(L, headers_index) != 0) {
-        if (lua_type(L, -2) != LUA_TSTRING ||
-            lua_type(L, -1) != LUA_TSTRING) {
-          return reject(L, "invalid_request",
+      const sol::table headers = headers_obj.as<sol::table>();
+      for (const auto &entry : headers) {
+        const sol::object &key_obj = entry.first;
+        const sol::object &value_obj = entry.second;
+        if (key_obj.get_type() != sol::type::string ||
+            value_obj.get_type() != sol::type::string) {
+          return reject_view(view, "invalid_request",
                         "headers 的键和值必须是字符串");
         }
-        std::size_t key_length = 0;
-        const char *key_text = lua_tolstring(L, -2, &key_length);
-        std::string key(key_text, key_length);
-        std::size_t value_length = 0;
-        const char *value_text = lua_tolstring(L, -1, &value_length);
-        std::string value(value_text, value_length);
+        const std::string key = key_obj.as<std::string>();
+        const std::string value = value_obj.as<std::string>();
         if (!valid_token(key)) {
-          return reject(L, "invalid_request", "请求头名称非法");
+          return reject_view(view, "invalid_request", "请求头名称非法");
         }
         if (contains_crlf(value)) {
-          return reject(L, "invalid_request", "请求头值不能包含换行");
+          return reject_view(view, "invalid_request", "请求头值不能包含换行");
         }
         request.headers.push_back(key + ": " + value);
-        lua_pop(L, 1);
       }
-      lua_pop(L, 1);
     }
 
-    lua_getfield(L, 1, "body");
-    if (lua_isnil(L, -1)) {
-      lua_pop(L, 1);
-    } else if (lua_type(L, -1) == LUA_TSTRING) {
-      std::size_t length = 0;
-      const char *text = lua_tolstring(L, -1, &length);
-      request.body.assign(text, length);
-      lua_pop(L, 1);
+    const sol::object body_obj = spec.get<sol::object>("body");
+    if (body_obj.get_type() == sol::type::lua_nil) {
+      // 无请求体。
+    } else if (body_obj.get_type() == sol::type::string) {
+      request.body = body_obj.as<std::string>();
     } else {
-      return reject(L, "invalid_request", "body 必须是字符串");
+      return reject_view(view, "invalid_request", "body 必须是字符串");
     }
 
-    lua_getfield(L, 1, "timeout_ms");
-    if (lua_isnil(L, -1)) {
+    const sol::object timeout_obj = spec.get<sol::object>("timeout_ms");
+    if (timeout_obj.get_type() == sol::type::lua_nil) {
       request.timeout_ms = 10000;
-      lua_pop(L, 1);
-    } else if (!lua_isinteger(L, -1)) {
-      return reject(L, "invalid_request", "timeout_ms 必须是正整数");
+    } else if (!sol::utility::is_integer(timeout_obj)) {
+      return reject_view(view, "invalid_request", "timeout_ms 必须是正整数");
     } else {
-      const lua_Integer timeout = lua_tointeger(L, -1);
-      lua_pop(L, 1);
+      const lua_Integer timeout = timeout_obj.as<lua_Integer>();
       if (timeout <= 0) {
-        return reject(L, "invalid_request", "timeout_ms 必须是正整数");
+        return reject_view(view, "invalid_request", "timeout_ms 必须是正整数");
       }
       request.timeout_ms = static_cast<std::int64_t>(timeout);
     }
@@ -538,7 +546,7 @@ struct HttpModule::Impl {
     try {
       state = raw->shared_from_this();
     } catch (...) {
-      return reject(L, "internal", "插件状态已失效");
+      return reject_view(view, "internal", "插件状态已失效");
     }
 
     bool accepted = false;
@@ -549,7 +557,7 @@ struct HttpModule::Impl {
       if (!closed) {
         if (state->inflight >=
             state->owner->options_.max_pending_per_plugin) {
-          return reject(L, "rate_limited", "未完成的 HTTP 请求过多", true);
+          return reject_view(view, "rate_limited", "未完成的 HTTP 请求过多", true);
         }
         ++state->inflight;
         accepted = true;
@@ -559,7 +567,7 @@ struct HttpModule::Impl {
     if (!accepted) {
       auto pending = std::make_shared<PendingRequest>(state->executor, nullptr);
       pending->cancel();
-      return push_handle(L, std::move(pending));
+      return request_handle(L, std::move(pending));
     }
 
     std::weak_ptr<PluginState> weak_state = state;
@@ -580,7 +588,7 @@ struct HttpModule::Impl {
       if (state->inflight > 0) {
         --state->inflight;
       }
-      return reject(L, "internal", "创建请求失败");
+      return reject_view(view, "internal", "创建请求失败");
     }
     {
       std::lock_guard<std::mutex> lock(state->mutex);
@@ -607,7 +615,7 @@ struct HttpModule::Impl {
       pending->cancel();
     }
     state->executor->track(pending);
-    return push_handle(L, std::move(pending));
+    return request_handle(L, std::move(pending));
   }
 
   Options options_;

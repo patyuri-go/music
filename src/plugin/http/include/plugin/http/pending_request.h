@@ -45,7 +45,7 @@ public:
   ~PendingRequest() override = default;
 
   bool ready() const noexcept override;
-  int push_results(lua_State *co) override;
+  int push_results(sol::state_view co) override;
   void cancel() noexcept override;
 
   bool is_cancelled() const noexcept;

@@ -1,6 +1,6 @@
 #include "plugin/http/pending_request.h"
 
-#include <lua.hpp>
+#include <sol/sol.hpp>
 
 #include <exception>
 #include <utility>
@@ -8,14 +8,13 @@
 namespace musicd::plugin {
 namespace {
 
-void push_error_table(lua_State *L, const PendingRequest::ErrorInfo &error) {
-  lua_createtable(L, 0, 3);
-  lua_pushlstring(L, error.code.data(), error.code.size());
-  lua_setfield(L, -2, "code");
-  lua_pushlstring(L, error.message.data(), error.message.size());
-  lua_setfield(L, -2, "message");
-  lua_pushboolean(L, error.retryable ? 1 : 0);
-  lua_setfield(L, -2, "retryable");
+sol::table make_error_table(sol::state_view co,
+                            const PendingRequest::ErrorInfo &error) {
+  sol::table table = co.create_table(0, 3);
+  table["code"] = error.code;
+  table["message"] = error.message;
+  table["retryable"] = error.retryable;
+  return table;
 }
 
 } // namespace
@@ -102,7 +101,7 @@ void PendingRequest::clear_awaiting() noexcept {
   awaiting_.store(false, std::memory_order_release);
 }
 
-int PendingRequest::push_results(lua_State *co) {
+int PendingRequest::push_results(sol::state_view co) {
   Result result;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -110,28 +109,26 @@ int PendingRequest::push_results(lua_State *co) {
   }
   awaiting_.store(false, std::memory_order_release);
 
+  lua_State *L = co.lua_state();
   if (result.ok) {
     const Response &response = result.response;
-    lua_createtable(co, 0, 4);
-    lua_pushinteger(co, static_cast<lua_Integer>(response.status));
-    lua_setfield(co, -2, "status");
-    lua_createtable(co, 0, static_cast<int>(response.headers.size()));
+    sol::table resp = co.create_table(0, 4);
+    resp["status"] = static_cast<lua_Integer>(response.status);
+    sol::table headers =
+        co.create_table(0, static_cast<int>(response.headers.size()));
     for (const auto &entry : response.headers) {
-      lua_pushlstring(co, entry.first.data(), entry.first.size());
-      lua_pushlstring(co, entry.second.data(), entry.second.size());
-      lua_settable(co, -3);
+      headers[entry.first] = entry.second;
     }
-    lua_setfield(co, -2, "headers");
-    lua_pushlstring(co, response.body.data(), response.body.size());
-    lua_setfield(co, -2, "body");
-    lua_pushlstring(co, response.final_url.data(), response.final_url.size());
-    lua_setfield(co, -2, "final_url");
-    lua_pushnil(co);
+    resp["headers"] = headers;
+    resp["body"] = response.body;
+    resp["final_url"] = response.final_url;
+    sol::stack::push(L, resp);
+    sol::stack::push(L, sol::lua_nil);
     return 2;
   }
 
-  lua_pushnil(co);
-  push_error_table(co, result.error);
+  sol::stack::push(L, sol::lua_nil);
+  sol::stack::push(L, make_error_table(co, result.error));
   return 2;
 }
 
