@@ -281,7 +281,18 @@ musicd_component(plugin plugin
   ./src/plugin/src/plugin_host.cpp
 )
 target_link_libraries(plugin
-  PUBLIC musicd::core musicd::runtime
+  PUBLIC musicd::core
+  PRIVATE unofficial::lua::lua sol2::sol2
+)
+
+# 媒体库扩展：把 host.register_library 接到 media_library::LibraryRegistry。
+# 核心 plugin 组件不依赖 media，后续其他扩展（如 host.http）也按同样方式拆分。
+musicd_component(plugin_media plugin/media
+  ./src/plugin/media/src/lua_library.cpp
+  ./src/plugin/media/src/media_library_module.cpp
+)
+target_link_libraries(plugin_media
+  PUBLIC musicd::plugin musicd::media
   PRIVATE unofficial::lua::lua sol2::sol2
 )
 
@@ -348,6 +359,7 @@ target_link_libraries(musicd PRIVATE
   musicd::io
   musicd::core
   musicd::plugin
+  musicd::plugin_media
   Drogon::Drogon
   JsonCpp::JsonCpp
   SOCI::SOCI

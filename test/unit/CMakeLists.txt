@@ -43,6 +43,8 @@ add_executable(unit_tests
   ./track_batch_router_test.cpp
   ./media_runtime_options_test.cpp
   ./component_headers_test.cpp
+  ./plugin_host_test.cpp
+  ./plugin_media_module_test.cpp
 )
 
 target_include_directories(unit_tests PRIVATE
@@ -70,6 +72,7 @@ target_link_libraries(unit_tests PRIVATE
   musicd::io
   musicd::core
   musicd::plugin
+  musicd::plugin_media
   GTest::gtest_main
   Drogon::Drogon
   JsonCpp::JsonCpp
