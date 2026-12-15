@@ -8,7 +8,7 @@
 #include "plugin/plugin_host.h"
 
 #include <gtest/gtest.h>
-#include <lua.hpp>
+#include <sol/sol.hpp>
 
 #include <unistd.h>
 
@@ -241,19 +241,16 @@ public:
   }
   void discard(const PluginModuleContext &ctx) noexcept override {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (ctx.lua == nullptr) {
+    if (ctx.lua.lua_state() == nullptr) {
       close_status = "<null>";
       return;
     }
-    lua_State *L = ctx.lua;
-    const int top = lua_gettop(L);
-    lua_getglobal(L, "close_status");
-    if (lua_type(L, -1) == LUA_TSTRING) {
-      close_status = lua_tostring(L, -1);
+    const sol::object status = ctx.lua.get<sol::object>("close_status");
+    if (status.get_type() == sol::type::string) {
+      close_status = status.as<std::string>();
     } else {
       close_status = "<none>";
     }
-    lua_settop(L, top);
   }
   void close() noexcept override {}
 

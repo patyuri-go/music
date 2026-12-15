@@ -7,7 +7,7 @@
 #include "plugin/plugin_host.h"
 
 #include <gtest/gtest.h>
-#include <lua.hpp>
+#include <sol/sol.hpp>
 
 #include <unistd.h>
 
@@ -93,8 +93,8 @@ private:
 class RecordingModule final : public PluginHostModule {
 public:
   Status install(const PluginModuleContext &ctx) override {
-    if (ctx.lua == nullptr || ctx.host_table_ref < 0 || !ctx.executor ||
-        !ctx.executor->alive()) {
+    if (ctx.lua.lua_state() == nullptr || !ctx.host_table.valid() ||
+        !ctx.executor || !ctx.executor->alive()) {
       return Status::failure(musicd::Error::make(
           ErrorCode::Internal, "invalid module context"));
     }
@@ -149,16 +149,17 @@ public:
     return ready_;
   }
 
-  int push_results(lua_State *co) override {
+  int push_results(sol::state_view co) override {
     std::lock_guard<std::mutex> lock(mutex_);
     ++pushes_;
+    lua_State *L = co.lua_state();
     if (cancelled_) {
-      lua_pushnil(co);
-      lua_pushliteral(co, "cancelled");
+      sol::stack::push(L, sol::lua_nil);
+      sol::stack::push(L, std::string("cancelled"));
       return 2;
     }
-    lua_pushlstring(co, value_.data(), value_.size());
-    lua_pushnil(co);
+    sol::stack::push(L, value_);
+    sol::stack::push(L, sol::lua_nil);
     return 2;
   }
 
@@ -216,16 +217,18 @@ public:
       std::lock_guard<std::mutex> lock(mutex_);
       states_[ctx.plugin_id] = state;
     }
-    lua_State *L = ctx.lua;
-    lua_rawgeti(L, LUA_REGISTRYINDEX, ctx.host_table_ref);
-    add_function(L, state.get(), "await_ready", &AwaitModule::await_ready);
-    add_function(L, state.get(), "await_pending", &AwaitModule::await_pending);
-    add_function(L, state.get(), "await_cancelled",
+    lua_State *L = ctx.lua.lua_state();
+    sol::table host = ctx.host_table;
+    add_function(L, host, state.get(), "await_ready", &AwaitModule::await_ready);
+    add_function(L, host, state.get(), "await_pending",
+                 &AwaitModule::await_pending);
+    add_function(L, host, state.get(), "await_cancelled",
                  &AwaitModule::await_cancelled);
-    add_function(L, state.get(), "track_pending", &AwaitModule::track_pending);
-    add_function(L, state.get(), "await_forever", &AwaitModule::await_forever);
-    add_function(L, state.get(), "raw_yield", &AwaitModule::raw_yield);
-    lua_pop(L, 1);
+    add_function(L, host, state.get(), "track_pending",
+                 &AwaitModule::track_pending);
+    add_function(L, host, state.get(), "await_forever",
+                 &AwaitModule::await_forever);
+    add_function(L, host, state.get(), "raw_yield", &AwaitModule::raw_yield);
     return Status::success();
   }
 
@@ -276,16 +279,17 @@ public:
   bool track_in_commit = false;
 
 private:
-  static void add_function(lua_State *L, PluginState *state, const char *name,
-                           lua_CFunction fn) {
-    lua_pushlightuserdata(L, state);
-    lua_pushcclosure(L, fn, 1);
-    lua_setfield(L, -2, name);
+  // 这些函数可能经 executor->await 触发 lua_yield，因此保持 raw
+  // lua_CFunction，只通过 sol2 注册闭包并读取 upvalue。
+  static void add_function(lua_State *L, sol::table &host, PluginState *state,
+                           const char *name, lua_CFunction fn) {
+    sol::stack::push(L, sol::make_closure(fn, static_cast<void *>(state)));
+    host[name] = sol::stack::pop<sol::object>(L);
   }
 
   static PluginState *state_of(lua_State *L) {
     return static_cast<PluginState *>(
-        lua_touserdata(L, lua_upvalueindex(1)));
+        sol::stack::get<void *>(L, lua_upvalueindex(1)));
   }
 
   static void record(PluginState *state,
@@ -338,6 +342,7 @@ private:
     return state->executor->await(awaitable);
   }
 
+  // 裸 yield 原语：用于验证没有等待对象时宿主拒绝非 await 挂起。
   static int raw_yield(lua_State *L) { return lua_yield(L, 0); }
 
   std::mutex mutex_;

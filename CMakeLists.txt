@@ -281,8 +281,8 @@ musicd_component(plugin plugin
   ./src/plugin/src/plugin_host.cpp
 )
 target_link_libraries(plugin
-  PUBLIC musicd::core
-  PRIVATE unofficial::lua::lua sol2::sol2
+  PUBLIC musicd::core sol2::sol2
+  PRIVATE unofficial::lua::lua
 )
 
 # 媒体库扩展：把 host.register_library 接到 media_library::LibraryRegistry。
@@ -292,8 +292,8 @@ musicd_component(plugin_media plugin/media
   ./src/plugin/media/src/media_library_module.cpp
 )
 target_link_libraries(plugin_media
-  PUBLIC musicd::plugin musicd::media
-  PRIVATE unofficial::lua::lua sol2::sol2
+  PUBLIC musicd::plugin musicd::media sol2::sol2
+  PRIVATE unofficial::lua::lua
 )
 
 # HTTP 扩展：向插件注入 host.http。
@@ -304,8 +304,8 @@ musicd_component(plugin_http plugin/http
   ./src/plugin/http/src/worker_pool.cpp
 )
 target_link_libraries(plugin_http
-  PUBLIC musicd::plugin musicd::net
-  PRIVATE unofficial::lua::lua sol2::sol2
+  PUBLIC musicd::plugin musicd::net sol2::sol2
+  PRIVATE unofficial::lua::lua
 )
 
 musicd_component(streaming streaming
