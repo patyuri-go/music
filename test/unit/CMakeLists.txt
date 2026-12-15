@@ -45,6 +45,7 @@ add_executable(unit_tests
   ./component_headers_test.cpp
   ./plugin_host_test.cpp
   ./plugin_media_module_test.cpp
+  ./plugin_http_module_test.cpp
 )
 
 target_include_directories(unit_tests PRIVATE
@@ -73,6 +74,7 @@ target_link_libraries(unit_tests PRIVATE
   musicd::core
   musicd::plugin
   musicd::plugin_media
+  musicd::plugin_http
   unofficial::lua::lua
   GTest::gtest_main
   Drogon::Drogon

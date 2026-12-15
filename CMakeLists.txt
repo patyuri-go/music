@@ -296,6 +296,18 @@ target_link_libraries(plugin_media
   PRIVATE unofficial::lua::lua sol2::sol2
 )
 
+# HTTP 扩展：向插件注入 host.http。
+musicd_component(plugin_http plugin/http
+  ./src/plugin/http/src/http_module.cpp
+  ./src/plugin/http/src/pending_request.cpp
+  ./src/plugin/http/src/url_resolve.cpp
+  ./src/plugin/http/src/worker_pool.cpp
+)
+target_link_libraries(plugin_http
+  PUBLIC musicd::plugin musicd::net
+  PRIVATE unofficial::lua::lua sol2::sol2
+)
+
 musicd_component(streaming streaming
   ./src/streaming/src/stream_http.cpp
   ./src/streaming/src/stream_plan.cpp
@@ -360,6 +372,7 @@ target_link_libraries(musicd PRIVATE
   musicd::core
   musicd::plugin
   musicd::plugin_media
+  musicd::plugin_http
   Drogon::Drogon
   JsonCpp::JsonCpp
   SOCI::SOCI
