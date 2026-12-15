@@ -5,6 +5,8 @@
 #include "media/library.h"
 #include "plugin/plugin_host.h"
 
+#include <sol/sol.hpp>
+
 #include <memory>
 #include <string>
 #include <vector>
@@ -17,13 +19,13 @@ class LuaCatalogReader;
 
 class LuaLibrary final : public media_library::Library {
 public:
-  // Lua registry 中的函数引用。-1 表示未设置。
+  // Lua 回调函数引用；默认构造表示未设置。
   struct Callbacks {
-    int get_tracks = -1;
-    int get_album = -1;
-    int get_artist = -1;
-    int list_album_tracks = -1;
-    int list_artist_albums = -1;
+    sol::protected_function get_tracks;
+    sol::protected_function get_album;
+    sol::protected_function get_artist;
+    sol::protected_function list_album_tracks;
+    sol::protected_function list_artist_albums;
   };
   // 库与 reader 共享同一份引用，discard 时一处失效即可。
   using CallbacksPtr = std::shared_ptr<Callbacks>;
@@ -37,9 +39,9 @@ public:
   media_library::CapabilitySet capabilities() const override;
   void close() noexcept override;
 
-  // 只能在插件 runner 线程、lua_State 仍然有效时调用。释放后所有回调
-  // 引用变为 -1；库对象本身可能仍被 registry 持有。
-  void release_callbacks(lua_State *lua);
+  // 只能在插件 runner 线程、Lua 状态仍然有效时调用。释放后所有回调
+  // 失效；库对象本身可能仍被 registry 持有。
+  void release_callbacks();
 
 private:
   std::string library_id_;

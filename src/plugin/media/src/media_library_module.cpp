@@ -1,6 +1,7 @@
 #include "plugin/media/media_library_module.h"
 
-#include <lua.hpp>
+#include <sol/sol.hpp>
+#include <sol/utility/is_integer.hpp>
 
 #include <iostream>
 #include <string>
@@ -16,25 +17,12 @@ constexpr const char *kCatalogFunctions[] = {
     "get_tracks", "get_album", "get_artist", "list_album_tracks",
     "list_artist_albums"};
 
-void release_callbacks(lua_State *L, LuaLibrary::Callbacks &callbacks) {
-  if (L == nullptr) {
-    return;
-  }
-  int *refs[] = {&callbacks.get_tracks, &callbacks.get_album,
-                 &callbacks.get_artist, &callbacks.list_album_tracks,
-                 &callbacks.list_artist_albums};
-  for (int *ref : refs) {
-    if (*ref >= 0) {
-      luaL_unref(L, LUA_REGISTRYINDEX, *ref);
-      *ref = -1;
-    }
-  }
-}
-
-int register_error(lua_State *L, const std::string &message) {
-  lua_pushnil(L);
-  lua_pushlstring(L, message.data(), message.size());
-  return 2;
+// host.register_library 的失败返回值：nil, message。
+sol::variadic_results register_error(lua_State *L, const std::string &message) {
+  sol::variadic_results out;
+  out.push_back(sol::object(L, sol::lua_nil));
+  out.push_back(sol::make_object(L, message));
+  return out;
 }
 
 bool is_known_v1_capability(const std::string &name) {
@@ -59,141 +47,129 @@ Status MediaLibraryModule::install(const PluginModuleContext &ctx) {
   auto state = std::make_unique<PluginState>();
   state->plugin_id = ctx.plugin_id;
   state->directory = ctx.directory;
-  state->lua = ctx.lua;
   state->executor = ctx.executor;
   PluginState *raw = state.get();
   states_.emplace(ctx.plugin_id, std::move(state));
 
-  lua_rawgeti(ctx.lua, LUA_REGISTRYINDEX, ctx.host_table_ref);
-  if (!lua_istable(ctx.lua, -1)) {
-    lua_pop(ctx.lua, 1);
+  sol::table host = ctx.host_table;
+  if (!host.valid()) {
     states_.erase(ctx.plugin_id);
     return Status::failure(media_library::Error::make(
         media_library::ErrorCode::Internal, "host table is not a table"));
   }
-  lua_pushlightuserdata(ctx.lua, raw);
-  lua_pushcclosure(ctx.lua, &MediaLibraryModule::lua_register_library, 1);
-  lua_setfield(ctx.lua, -2, "register_library");
-  lua_pop(ctx.lua, 1);
+
+  host["register_library"] =
+      [raw](sol::this_state ts, sol::variadic_args args)
+      -> sol::variadic_results {
+    lua_State *L = ts.lua_state();
+    if (raw == nullptr) {
+      return register_error(L, "internal error: missing plugin state");
+    }
+    if (args.size() < 1) {
+      return register_error(L, "register_library 需要一个表参数");
+    }
+    const sol::object arg0 = args[0];
+    if (arg0.get_type() != sol::type::table) {
+      return register_error(L, "register_library 需要一个表参数");
+    }
+    const sol::table spec = arg0.as<sol::table>();
+
+    const sol::object id_obj = spec.get<sol::object>("id");
+    if (id_obj.get_type() != sol::type::string) {
+      return register_error(L, "register_library.id 必须是字符串");
+    }
+    const std::string library_id = id_obj.as<std::string>();
+    if (library_id.empty()) {
+      return register_error(L, "register_library.id 不能为空");
+    }
+    for (const auto &pending : raw->pending) {
+      if (pending.library_id == library_id) {
+        return register_error(L, "重复的库 id: " + library_id);
+      }
+    }
+
+    std::string display_name = library_id;
+    const sol::object display_obj = spec.get<sol::object>("display_name");
+    if (display_obj.get_type() == sol::type::string) {
+      display_name = display_obj.as<std::string>();
+    } else if (display_obj.get_type() != sol::type::lua_nil) {
+      return register_error(L, "register_library.display_name 必须是字符串");
+    }
+
+    int priority = 0;
+    const sol::object priority_obj = spec.get<sol::object>("priority");
+    if (sol::utility::is_integer(priority_obj)) {
+      priority = static_cast<int>(priority_obj.as<lua_Integer>());
+    } else if (priority_obj.get_type() != sol::type::lua_nil) {
+      return register_error(L, "register_library.priority 必须是整数");
+    }
+
+    bool has_catalog_read = false;
+    const sol::object caps_obj = spec.get<sol::object>("capabilities");
+    if (caps_obj.get_type() == sol::type::lua_nil) {
+      // 未声明能力：允许，稍后告警。
+    } else if (caps_obj.get_type() != sol::type::table) {
+      return register_error(L, "register_library.capabilities 必须是数组");
+    } else {
+      const sol::table caps = caps_obj.as<sol::table>();
+      const lua_Integer count = static_cast<lua_Integer>(caps.size());
+      for (lua_Integer i = 1; i <= count; ++i) {
+        const sol::object item = caps.get<sol::object>(i);
+        if (item.get_type() != sol::type::string) {
+          return register_error(L, "capabilities 的元素必须是字符串");
+        }
+        const std::string capability = item.as<std::string>();
+        if (capability == kCatalogRead) {
+          has_catalog_read = true;
+        } else if (is_known_v1_capability(capability)) {
+          return register_error(L, "能力 '" + capability + "' 本阶段尚未支持");
+        } else {
+          return register_error(L, "未知能力 '" + capability + "'");
+        }
+      }
+    }
+
+    auto callbacks = std::make_shared<LuaLibrary::Callbacks>();
+    if (has_catalog_read) {
+      sol::protected_function *refs[] = {
+          &callbacks->get_tracks, &callbacks->get_album,
+          &callbacks->get_artist, &callbacks->list_album_tracks,
+          &callbacks->list_artist_albums};
+      for (std::size_t i = 0;
+           i < sizeof(kCatalogFunctions) / sizeof(kCatalogFunctions[0]); ++i) {
+        const sol::object fn = spec.get<sol::object>(kCatalogFunctions[i]);
+        if (fn.get_type() != sol::type::function) {
+          // 已存入的回调由 callbacks 析构时释放（此时 lua_State 仍有效）。
+          return register_error(
+              L, "能力 catalog_read 需要函数 " +
+                     std::string(kCatalogFunctions[i]));
+        }
+        *refs[i] = sol::protected_function(fn);
+      }
+    } else {
+      std::cerr << "[plugin:" << raw->plugin_id << "] [warn] library '"
+                << library_id << "' 没有声明任何能力\n";
+    }
+
+    media_library::CapabilitySet capabilities;
+    if (has_catalog_read) {
+      media_library::CapabilityState capability;
+      capability.id = media_library::CapabilityId::CatalogRead;
+      capability.supported = true;
+      capability.available = true;
+      capabilities.items.push_back(capability);
+    }
+
+    auto instance = std::make_shared<LuaLibrary>(
+        library_id, display_name, std::move(capabilities), raw->executor,
+        std::move(callbacks));
+    raw->pending.push_back(PendingLibrary{library_id, display_name, priority,
+                                          std::move(instance)});
+    sol::variadic_results out;
+    out.push_back(sol::make_object(L, true));
+    return out;
+  };
   return Status::success();
-}
-
-int MediaLibraryModule::lua_register_library(lua_State *L) {
-  auto *state = static_cast<PluginState *>(
-      lua_touserdata(L, lua_upvalueindex(1)));
-  if (state == nullptr) {
-    return register_error(L, "internal error: missing plugin state");
-  }
-  if (!lua_istable(L, 1)) {
-    return register_error(L, "register_library 需要一个表参数");
-  }
-
-  lua_getfield(L, 1, "id");
-  if (lua_type(L, -1) != LUA_TSTRING) {
-    lua_pop(L, 1);
-    return register_error(L, "register_library.id 必须是字符串");
-  }
-  const std::string library_id = lua_tostring(L, -1);
-  lua_pop(L, 1);
-  if (library_id.empty()) {
-    return register_error(L, "register_library.id 不能为空");
-  }
-  for (const auto &pending : state->pending) {
-    if (pending.library_id == library_id) {
-      return register_error(L, "重复的库 id: " + library_id);
-    }
-  }
-
-  std::string display_name = library_id;
-  lua_getfield(L, 1, "display_name");
-  if (lua_type(L, -1) == LUA_TSTRING) {
-    display_name = lua_tostring(L, -1);
-  } else if (!lua_isnil(L, -1)) {
-    lua_pop(L, 1);
-    return register_error(L, "register_library.display_name 必须是字符串");
-  }
-  lua_pop(L, 1);
-
-  int priority = 0;
-  lua_getfield(L, 1, "priority");
-  if (lua_isinteger(L, -1)) {
-    priority = static_cast<int>(lua_tointeger(L, -1));
-  } else if (!lua_isnil(L, -1)) {
-    lua_pop(L, 1);
-    return register_error(L, "register_library.priority 必须是整数");
-  }
-  lua_pop(L, 1);
-
-  bool has_catalog_read = false;
-  lua_getfield(L, 1, "capabilities");
-  if (lua_isnil(L, -1)) {
-    lua_pop(L, 1);
-  } else if (!lua_istable(L, -1)) {
-    lua_pop(L, 1);
-    return register_error(L, "register_library.capabilities 必须是数组");
-  } else {
-    const int capabilities_index = lua_gettop(L);
-    const lua_Integer count = luaL_len(L, capabilities_index);
-    for (lua_Integer i = 1; i <= count; ++i) {
-      lua_rawgeti(L, capabilities_index, i);
-      if (lua_type(L, -1) != LUA_TSTRING) {
-        lua_pop(L, 2);
-        return register_error(L, "capabilities 的元素必须是字符串");
-      }
-      const std::string capability = lua_tostring(L, -1);
-      lua_pop(L, 1);
-      if (capability == kCatalogRead) {
-        has_catalog_read = true;
-      } else if (is_known_v1_capability(capability)) {
-        lua_pop(L, 1);
-        return register_error(L, "能力 '" + capability +
-                                      "' 本阶段尚未支持");
-      } else {
-        lua_pop(L, 1);
-        return register_error(L, "未知能力 '" + capability + "'");
-      }
-    }
-    lua_pop(L, 1);
-  }
-
-  auto callbacks = std::make_shared<LuaLibrary::Callbacks>();
-  if (has_catalog_read) {
-    int *refs[] = {&callbacks->get_tracks, &callbacks->get_album,
-                   &callbacks->get_artist, &callbacks->list_album_tracks,
-                   &callbacks->list_artist_albums};
-    for (std::size_t i = 0;
-         i < sizeof(kCatalogFunctions) / sizeof(kCatalogFunctions[0]); ++i) {
-      lua_getfield(L, 1, kCatalogFunctions[i]);
-      if (!lua_isfunction(L, -1)) {
-        lua_pop(L, 1);
-        release_callbacks(L, *callbacks);
-        return register_error(
-            L, "能力 catalog_read 需要函数 " +
-                   std::string(kCatalogFunctions[i]));
-      }
-      *refs[i] = luaL_ref(L, LUA_REGISTRYINDEX);
-    }
-  } else {
-    std::cerr << "[plugin:" << state->plugin_id << "] [warn] library '"
-              << library_id << "' 没有声明任何能力\n";
-  }
-
-  media_library::CapabilitySet capabilities;
-  if (has_catalog_read) {
-    media_library::CapabilityState capability;
-    capability.id = media_library::CapabilityId::CatalogRead;
-    capability.supported = true;
-    capability.available = true;
-    capabilities.items.push_back(capability);
-  }
-
-  auto instance = std::make_shared<LuaLibrary>(
-      library_id, display_name, std::move(capabilities), state->executor,
-      std::move(callbacks));
-  state->pending.push_back(
-      PendingLibrary{library_id, display_name, priority, std::move(instance)});
-  lua_pushboolean(L, 1);
-  return 1;
 }
 
 Status MediaLibraryModule::commit(const PluginModuleContext &ctx) {
@@ -273,7 +249,7 @@ void MediaLibraryModule::discard(const PluginModuleContext &ctx) noexcept {
   }
   for (auto &library : state->pending) {
     if (library.instance) {
-      library.instance->release_callbacks(ctx.lua);
+      library.instance->release_callbacks();
     }
   }
   state->pending.clear();

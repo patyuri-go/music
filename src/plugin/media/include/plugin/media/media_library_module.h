@@ -27,8 +27,6 @@ public:
   void close() noexcept override;
 
 private:
-  static int lua_register_library(lua_State *L);
-
   struct PendingLibrary {
     std::string library_id;
     std::string display_name;
@@ -39,7 +37,6 @@ private:
   struct PluginState {
     std::string plugin_id;
     std::filesystem::path directory;
-    lua_State *lua = nullptr;
     std::shared_ptr<PluginExecutor> executor;
     std::vector<PendingLibrary> pending;
     bool committed = false;

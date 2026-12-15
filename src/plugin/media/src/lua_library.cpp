@@ -1,7 +1,5 @@
 #include "plugin/media/lua_library.h"
 
-#include <lua.hpp>
-
 #include <utility>
 
 namespace musicd::plugin {
@@ -41,19 +39,15 @@ void LuaLibrary::close() noexcept {
   // 生命周期由 PluginHost 统一管理；这里不碰 Lua state。
 }
 
-void LuaLibrary::release_callbacks(lua_State *lua) {
-  if (lua == nullptr || !callbacks_) {
+void LuaLibrary::release_callbacks() {
+  if (!callbacks_) {
     return;
   }
-  int *refs[] = {&callbacks_->get_tracks, &callbacks_->get_album,
-                 &callbacks_->get_artist, &callbacks_->list_album_tracks,
-                 &callbacks_->list_artist_albums};
-  for (int *ref : refs) {
-    if (*ref >= 0) {
-      luaL_unref(lua, LUA_REGISTRYINDEX, *ref);
-      *ref = -1;
-    }
-  }
+  callbacks_->get_tracks = sol::protected_function();
+  callbacks_->get_album = sol::protected_function();
+  callbacks_->get_artist = sol::protected_function();
+  callbacks_->list_album_tracks = sol::protected_function();
+  callbacks_->list_artist_albums = sol::protected_function();
 }
 
 LuaCatalogReader::LuaCatalogReader(std::shared_ptr<PluginExecutor> executor,
