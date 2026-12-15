@@ -3,15 +3,13 @@
 
 #include "core/error.h"
 
+#include <sol/sol.hpp>
+
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
 #include <vector>
-
-// Lua C API 的前向声明。宿主核心不把 Lua 头文件暴露给使用方；
-// 需要操作 Lua 状态的扩展模块由 plugin_media 之类的独立组件提供。
-struct lua_State;
 
 namespace musicd::plugin {
 
@@ -28,7 +26,7 @@ class PluginAwaitable {
 public:
   virtual ~PluginAwaitable() = default;
   virtual bool ready() const noexcept = 0;
-  virtual int push_results(lua_State *co) = 0;
+  virtual int push_results(sol::state_view co) = 0;
   virtual void cancel() noexcept = 0;
 };
 
@@ -57,10 +55,17 @@ public:
 // 单个插件的扩展上下文。install/commit/discard 都在该插件的 runner
 // 线程上调用，因此模块可以安全地读写 ctx.lua。
 struct PluginModuleContext {
+  PluginModuleContext(std::string plugin_id_, std::filesystem::path directory_,
+                      sol::state_view lua_, sol::table host_table_,
+                      std::shared_ptr<PluginExecutor> executor_)
+      : plugin_id(std::move(plugin_id_)), directory(std::move(directory_)),
+        lua(std::move(lua_)), host_table(std::move(host_table_)),
+        executor(std::move(executor_)) {}
+
   std::string plugin_id;                  // manifest.id
   std::filesystem::path directory;        // 插件目录
-  lua_State *lua = nullptr;               // 插件自己的 Lua 状态
-  int host_table_ref = -1;                // host 表在 Lua registry 中的引用
+  sol::state_view lua;                    // 插件自己的 Lua 状态
+  sol::table host_table;                  // 传给 setup 的 host 表
   std::shared_ptr<PluginExecutor> executor;
 };
 

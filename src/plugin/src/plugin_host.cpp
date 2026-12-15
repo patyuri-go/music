@@ -1,15 +1,17 @@
 // 通用 Lua 插件宿主。核心只负责：扫描插件目录、manifest/settings 校验、
 // 沙箱、每插件 runner 线程与生命周期。媒体库、HTTP 等能力由扩展模块注入。
 //
-// 本文件不 include 任何 media 头文件；Lua 只在这里出现，扩展模块通过
-// PluginModuleContext 拿到 lua_State*，但所有 install/commit/discard 都在
-// 插件自己的 runner 线程上调用。
+// 本文件不 include 任何 media 头文件；除协程调度等必须保留的 Lua C API
+// 原语（已就地注释）外全部使用 sol2。扩展模块通过 PluginModuleContext
+// 拿到 sol::state_view 与 host 表，但所有 install/commit/discard 都在插件
+// 自己的 runner 线程上调用。
 
 #include "plugin/plugin_host.h"
 
 #include "core/json_util.h"
 
-#include <lua.hpp>
+#include <sol/sol.hpp>
+#include <sol/utility/is_integer.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -233,191 +235,181 @@ ScanResult scan_plugins(const std::filesystem::path &root) {
 }
 
 std::string take_lua_error(lua_State *L) {
-  const char *message = lua_tostring(L, -1);
-  std::string out = message != nullptr ? message : "unknown Lua error";
+  const sol::object error = sol::stack::get<sol::object>(L, -1);
+  const std::string out = error.get_type() == sol::type::string
+                              ? error.as<std::string>()
+                              : "unknown Lua error";
+  sol::stack::pop<sol::object>(L);
+  return out;
+}
+
+// sol2 没有 luaL_tolstring 的等价封装（需要 __tostring 元方法语义），
+// 这里集中保留这一处 raw 调用，供 host.log 与 JSON 数字键转换共用。
+std::string tostring_at(lua_State *L, int index) {
+  std::size_t length = 0;
+  const char *text = luaL_tolstring(L, index, &length);
+  std::string out = text != nullptr ? std::string(text, length) : std::string();
   lua_pop(L, 1);
   return out;
 }
 
-bool open_sandbox(lua_State *L) {
-  luaL_requiref(L, "_G", luaopen_base, 1);
-  lua_pop(L, 1);
-  luaL_requiref(L, "string", luaopen_string, 1);
-  lua_pop(L, 1);
-  luaL_requiref(L, "table", luaopen_table, 1);
-  lua_pop(L, 1);
-  luaL_requiref(L, "math", luaopen_math, 1);
-  lua_pop(L, 1);
-  luaL_requiref(L, "utf8", luaopen_utf8, 1);
-  lua_pop(L, 1);
+std::string tostring_object(lua_State *L, const sol::object &value) {
+  sol::stack::push(L, value);
+  const std::string out = tostring_at(L, -1);
+  sol::stack::pop<sol::object>(L);
+  return out;
+}
 
-  const char *forbidden[] = {
-      "print", "collectgarbage", "dofile", "loadfile", "load",
-      "require", "package", "io", "os", "debug", "coroutine", "warn"};
+bool open_sandbox(sol::state_view view) {
+  view.open_libraries(sol::lib::base, sol::lib::string, sol::lib::table,
+                      sol::lib::math, sol::lib::utf8);
+  // open_libraries 还会把 base 本身注册成全局变量，一并清掉。
+  const char *forbidden[] = {"base",   "print", "collectgarbage", "dofile",
+                             "loadfile", "load", "require", "package",
+                             "io",     "os",    "debug",        "coroutine",
+                             "warn"};
   for (const char *name : forbidden) {
-    lua_pushnil(L);
-    lua_setglobal(L, name);
+    view[name] = sol::nil;
   }
   return true;
 }
 
-bool push_json(lua_State *L, const Json::Value &value, int depth,
-               std::string &error) {
+sol::object json_to_lua(sol::state_view view, const Json::Value &value,
+                        int depth, std::string &error) {
+  lua_State *L = view.lua_state();
   if (depth > kMaxJsonDepth) {
     error = "JSON 嵌套层级过深";
-    return false;
+    return sol::object(L, sol::lua_nil);
   }
   switch (value.type()) {
   case Json::nullValue:
-    lua_pushnil(L);
-    return true;
+    return sol::object(L, sol::lua_nil);
   case Json::booleanValue:
-    lua_pushboolean(L, value.asBool() ? 1 : 0);
-    return true;
+    return sol::make_object(L, value.asBool());
   case Json::intValue:
-    lua_pushinteger(L, static_cast<lua_Integer>(value.asInt64()));
-    return true;
+    return sol::make_object(L, static_cast<lua_Integer>(value.asInt64()));
   case Json::uintValue: {
     const auto number = value.asUInt64();
     if (number <= static_cast<Json::UInt64>(LUA_MAXINTEGER)) {
-      lua_pushinteger(L, static_cast<lua_Integer>(number));
-    } else {
-      lua_pushnumber(L, static_cast<lua_Number>(number));
+      return sol::make_object(L, static_cast<lua_Integer>(number));
     }
-    return true;
+    return sol::make_object(L, static_cast<double>(number));
   }
   case Json::realValue:
-    lua_pushnumber(L, value.asDouble());
-    return true;
-  case Json::stringValue: {
-    const std::string text = value.asString();
-    lua_pushlstring(L, text.data(), text.size());
-    return true;
-  }
+    return sol::make_object(L, value.asDouble());
+  case Json::stringValue:
+    return sol::make_object(L, value.asString());
   case Json::arrayValue: {
     const auto size = value.size();
-    lua_createtable(L, static_cast<int>(size), 0);
+    sol::table table = view.create_table(static_cast<int>(size), 0);
     for (Json::ArrayIndex i = 0; i < size; ++i) {
-      if (!push_json(L, value[i], depth + 1, error)) {
-        return false;
+      const sol::object item = json_to_lua(view, value[i], depth + 1, error);
+      if (!error.empty()) {
+        return sol::object(L, sol::lua_nil);
       }
-      lua_rawseti(L, -2, static_cast<lua_Integer>(i) + 1);
+      table[static_cast<lua_Integer>(i) + 1] = item;
     }
-    return true;
+    return table;
   }
   case Json::objectValue: {
     const auto names = value.getMemberNames();
-    lua_createtable(L, 0, static_cast<int>(names.size()));
+    sol::table table = view.create_table(0, static_cast<int>(names.size()));
     for (const auto &name : names) {
-      lua_pushlstring(L, name.data(), name.size());
-      if (!push_json(L, value[name], depth + 1, error)) {
-        return false;
+      const sol::object item = json_to_lua(view, value[name], depth + 1, error);
+      if (!error.empty()) {
+        return sol::object(L, sol::lua_nil);
       }
-      lua_rawset(L, -3);
+      table[name] = item;
     }
-    return true;
+    return table;
   }
   }
   error = "未知的 JSON 类型";
-  return false;
+  return sol::object(L, sol::lua_nil);
 }
 
-bool lua_to_json(lua_State *L, int index, Json::Value &out, int depth,
+bool lua_to_json(const sol::object &value, Json::Value &out, int depth,
                  std::unordered_set<const void *> &seen, std::string &error) {
   if (depth > kMaxJsonDepth) {
     error = "Lua 表嵌套层级过深";
     return false;
   }
-  const int absolute = lua_absindex(L, index);
-  switch (lua_type(L, absolute)) {
-  case LUA_TNIL:
+  switch (value.get_type()) {
+  case sol::type::lua_nil:
     out = Json::Value();
     return true;
-  case LUA_TBOOLEAN:
-    out = Json::Value(lua_toboolean(L, absolute) != 0);
+  case sol::type::boolean:
+    out = Json::Value(value.as<bool>());
     return true;
-  case LUA_TNUMBER:
-    if (lua_isinteger(L, absolute)) {
-      out = Json::Value(static_cast<Json::Int64>(lua_tointeger(L, absolute)));
+  case sol::type::number:
+    if (sol::utility::is_integer(value)) {
+      out = Json::Value(static_cast<Json::Int64>(value.as<lua_Integer>()));
     } else {
-      out = Json::Value(static_cast<double>(lua_tonumber(L, absolute)));
+      out = Json::Value(static_cast<double>(value.as<double>()));
     }
     return true;
-  case LUA_TSTRING: {
-    std::size_t length = 0;
-    const char *text = lua_tolstring(L, absolute, &length);
-    out = Json::Value(std::string(text, length));
+  case sol::type::string:
+    out = Json::Value(value.as<std::string>());
     return true;
-  }
-  case LUA_TTABLE: {
-    const void *identity = lua_topointer(L, absolute);
+  case sol::type::table: {
+    const void *identity = value.pointer();
     if (!seen.insert(identity).second) {
       error = "Lua 表存在循环引用";
       return false;
     }
+    const sol::table table = value.as<sol::table>();
 
     bool all_integer_keys = true;
     lua_Integer count = 0;
     lua_Integer maximum = 0;
-    lua_pushnil(L);
-    while (lua_next(L, absolute) != 0) {
-      if (lua_type(L, -2) == LUA_TNUMBER && lua_isinteger(L, -2)) {
-        const lua_Integer key = lua_tointeger(L, -2);
-        if (key <= 0) {
+    for (const auto &entry : table) {
+      const sol::object &key = entry.first;
+      if (key.get_type() == sol::type::number &&
+          sol::utility::is_integer(key)) {
+        const lua_Integer number = key.as<lua_Integer>();
+        if (number <= 0) {
           all_integer_keys = false;
         }
         ++count;
-        if (key > maximum) {
-          maximum = key;
+        if (number > maximum) {
+          maximum = number;
         }
       } else {
         all_integer_keys = false;
       }
-      lua_pop(L, 1);
     }
 
     if (all_integer_keys && count == maximum && maximum > 0) {
       out = Json::Value(Json::arrayValue);
       for (lua_Integer i = 1; i <= maximum; ++i) {
-        lua_rawgeti(L, absolute, i);
+        const sol::object item_object = table.get<sol::object>(i);
         Json::Value item;
-        if (!lua_to_json(L, -1, item, depth + 1, seen, error)) {
-          lua_pop(L, 1);
+        if (!lua_to_json(item_object, item, depth + 1, seen, error)) {
           seen.erase(identity);
           return false;
         }
-        lua_pop(L, 1);
         out.append(std::move(item));
       }
     } else {
       out = Json::Value(Json::objectValue);
-      lua_pushnil(L);
-      while (lua_next(L, absolute) != 0) {
-        std::string key;
-        if (lua_type(L, -2) == LUA_TSTRING) {
-          std::size_t length = 0;
-          const char *text = lua_tolstring(L, -2, &length);
-          key.assign(text, length);
-        } else if (lua_type(L, -2) == LUA_TNUMBER) {
-          lua_pushvalue(L, -2);
-          std::size_t length = 0;
-          const char *text = lua_tolstring(L, -1, &length);
-          key.assign(text, length);
-          lua_pop(L, 1);
+      for (const auto &entry : table) {
+        const sol::object &key = entry.first;
+        std::string key_name;
+        if (key.get_type() == sol::type::string) {
+          key_name = key.as<std::string>();
+        } else if (key.get_type() == sol::type::number) {
+          key_name = tostring_object(value.lua_state(), key);
         } else {
           error = "Lua 表的键必须是字符串或数字";
-          lua_pop(L, 2);
           seen.erase(identity);
           return false;
         }
         Json::Value item;
-        if (!lua_to_json(L, -1, item, depth + 1, seen, error)) {
-          lua_pop(L, 2);
+        if (!lua_to_json(entry.second, item, depth + 1, seen, error)) {
           seen.erase(identity);
           return false;
         }
-        out[key] = std::move(item);
-        lua_pop(L, 1);
+        out[key_name] = std::move(item);
       }
     }
     seen.erase(identity);
@@ -429,102 +421,91 @@ bool lua_to_json(lua_State *L, int index, Json::Value &out, int depth,
   }
 }
 
-int host_log(lua_State *L) {
-  const char *level = lua_tostring(L, lua_upvalueindex(1));
-  const char *plugin_id = lua_tostring(L, lua_upvalueindex(2));
-  std::size_t length = 0;
-  const char *message = luaL_tolstring(L, 1, &length);
-  std::cerr << "[plugin:" << (plugin_id != nullptr ? plugin_id : "?")
-            << "] [" << (level != nullptr ? level : "info") << "] "
-            << std::string(message != nullptr ? message : "", length) << "\n";
-  lua_pop(L, 1);
-  return 0;
-}
+sol::table create_host_table(sol::state_view view, const std::string &plugin_id) {
+  lua_State *L = view.lua_state();
+  sol::table host = view.create_table();
 
-void push_log_function(lua_State *L, const std::string &plugin_id,
-                       const char *level) {
-  lua_pushstring(L, level);
-  lua_pushlstring(L, plugin_id.data(), plugin_id.size());
-  lua_pushcclosure(L, host_log, 2);
-}
+  const auto make_log = [plugin_id](const char *level) {
+    return [plugin_id, level](sol::this_state ts) {
+      std::cerr << "[plugin:" << plugin_id << "] [" << level << "] "
+                << tostring_at(ts.lua_state(), 1) << "\n";
+    };
+  };
 
-int host_time_now_ms(lua_State *L) {
-  const auto now = std::chrono::system_clock::now().time_since_epoch();
-  const auto millis =
-      std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
-  lua_pushinteger(L, static_cast<lua_Integer>(millis));
-  return 1;
-}
+  sol::table log = view.create_table();
+  log["debug"] = make_log("debug");
+  log["info"] = make_log("info");
+  log["warn"] = make_log("warn");
+  log["error"] = make_log("error");
+  host["log"] = log;
 
-int host_time_monotonic_ms(lua_State *L) {
-  const auto now = std::chrono::steady_clock::now().time_since_epoch();
-  const auto millis =
-      std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
-  lua_pushinteger(L, static_cast<lua_Integer>(millis));
-  return 1;
-}
+  sol::table time = view.create_table();
+  time["now_ms"] = []() -> lua_Integer {
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    return static_cast<lua_Integer>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+  };
+  time["monotonic_ms"] = []() -> lua_Integer {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return static_cast<lua_Integer>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+  };
+  host["time"] = time;
 
-int host_json_decode(lua_State *L) {
-  std::size_t length = 0;
-  const char *text = luaL_checklstring(L, 1, &length);
-  auto parsed = json_util::parse(std::string_view(text, length));
-  if (!parsed) {
-    lua_pushnil(L);
-    lua_pushstring(L, "invalid JSON");
-    return 2;
-  }
-  std::string error;
-  if (!push_json(L, *parsed, 0, error)) {
-    lua_pushnil(L);
-    lua_pushlstring(L, error.data(), error.size());
-    return 2;
-  }
-  return 1;
-}
+  sol::table json = view.create_table();
+  json["decode"] = [](sol::this_state ts, sol::variadic_args args)
+      -> sol::variadic_results {
+    lua_State *state = ts.lua_state();
+    sol::variadic_results out;
+    if (args.size() < 1) {
+      throw std::runtime_error("host.json.decode 需要字符串参数");
+    }
+    const sol::object input = args[0];
+    if (input.get_type() != sol::type::string &&
+        input.get_type() != sol::type::number) {
+      throw std::runtime_error("host.json.decode 需要字符串参数");
+    }
+    auto parsed = json_util::parse(input.as<std::string>());
+    if (!parsed) {
+      out.push_back(sol::object(state, sol::lua_nil));
+      out.push_back(sol::make_object(state, std::string("invalid JSON")));
+      return out;
+    }
+    std::string error;
+    sol::object value = json_to_lua(sol::state_view(state), *parsed, 0, error);
+    if (!error.empty()) {
+      out.push_back(sol::object(state, sol::lua_nil));
+      out.push_back(sol::make_object(state, error));
+      return out;
+    }
+    out.push_back(std::move(value));
+    return out;
+  };
+  json["encode"] = [](sol::this_state ts, sol::variadic_args args)
+      -> sol::variadic_results {
+    lua_State *state = ts.lua_state();
+    sol::variadic_results out;
+    if (args.size() < 1) {
+      out.push_back(sol::object(state, sol::lua_nil));
+      out.push_back(
+          sol::make_object(state, std::string("Lua 值无法转换为 JSON")));
+      return out;
+    }
+    Json::Value value;
+    std::unordered_set<const void *> seen;
+    std::string error;
+    const sol::object input = args[0];
+    if (!lua_to_json(input, value, 0, seen, error)) {
+      out.push_back(sol::object(state, sol::lua_nil));
+      out.push_back(sol::make_object(state, error));
+      return out;
+    }
+    out.push_back(sol::make_object(state, json_util::dump(value)));
+    return out;
+  };
+  host["json"] = json;
 
-int host_json_encode(lua_State *L) {
-  Json::Value value;
-  std::unordered_set<const void *> seen;
-  std::string error;
-  if (!lua_to_json(L, 1, value, 0, seen, error)) {
-    lua_pushnil(L);
-    lua_pushlstring(L, error.data(), error.size());
-    return 2;
-  }
-  const std::string text = json_util::dump(value);
-  lua_pushlstring(L, text.data(), text.size());
-  return 1;
-}
-
-int create_host_table(lua_State *L, const std::string &plugin_id) {
-  lua_newtable(L);
-
-  lua_newtable(L);
-  push_log_function(L, plugin_id, "debug");
-  lua_setfield(L, -2, "debug");
-  push_log_function(L, plugin_id, "info");
-  lua_setfield(L, -2, "info");
-  push_log_function(L, plugin_id, "warn");
-  lua_setfield(L, -2, "warn");
-  push_log_function(L, plugin_id, "error");
-  lua_setfield(L, -2, "error");
-  lua_setfield(L, -2, "log");
-
-  lua_newtable(L);
-  lua_pushcfunction(L, host_time_now_ms);
-  lua_setfield(L, -2, "now_ms");
-  lua_pushcfunction(L, host_time_monotonic_ms);
-  lua_setfield(L, -2, "monotonic_ms");
-  lua_setfield(L, -2, "time");
-
-  lua_newtable(L);
-  lua_pushcfunction(L, host_json_decode);
-  lua_setfield(L, -2, "decode");
-  lua_pushcfunction(L, host_json_encode);
-  lua_setfield(L, -2, "encode");
-  lua_setfield(L, -2, "json");
-
-  return luaL_ref(L, LUA_REGISTRYINDEX);
+  return host;
 }
 
 constexpr std::int64_t kCloseDrainTimeoutMs = 2000;
@@ -675,8 +656,8 @@ private:
   };
 
   PluginModuleContext context() const {
-    return PluginModuleContext{spec_.id, spec_.directory, lua_, host_table_ref_,
-                               executor_};
+    return PluginModuleContext{spec_.id, spec_.directory, sol::state_view(lua_),
+                               host_table_, executor_};
   }
 
   // Executor::track 的落点。只允许 runner 线程调用。
@@ -695,6 +676,8 @@ private:
   }
 
   // Executor::await 的落点。只允许 runner 线程、当前调用的 Lua C 函数内调用。
+  // luaL_error 需要长跳回当前 Lua 调用栈，lua_yield 是协程调度原语，
+  // sol2 没有等价封装，保留原始调用。
   int await_here(std::shared_ptr<PluginAwaitable> awaitable) {
     if (!awaitable) {
       if (current_ != nullptr && !current_->done) {
@@ -710,13 +693,16 @@ private:
       return luaL_error(current_->co, "同一协程只能有一个正在等待的对象");
     }
     if (awaitable->ready()) {
-      return awaitable->push_results(current_->co);
+      return awaitable->push_results(sol::state_view(current_->co));
     }
     current_->waiting = std::move(awaitable);
+    // 协程原语：sol2 没有与手动调度器等价的 yield/resume 封装。
     return lua_yield(current_->co, 0);
   }
 
   Coroutine *new_coroutine() {
+    // 协程原语：宿主自己调度协程，sol2 的 coroutine/thread 封装不提供
+    // 这种手动 resume/yield 控制，因此集中在这里用 Lua C API。
     lua_State *co = lua_newthread(lua_);
     const int ref = luaL_ref(lua_, LUA_REGISTRYINDEX);
     auto call = std::make_unique<Coroutine>();
@@ -728,6 +714,7 @@ private:
 
   void release_coroutine(Coroutine &call) noexcept {
     if (lua_ != nullptr && call.ref != LUA_NOREF) {
+      // 与 new_coroutine 的 luaL_ref 配对；协程生命周期由宿主手动管理。
       luaL_unref(lua_, LUA_REGISTRYINDEX, call.ref);
     }
     call.ref = LUA_NOREF;
@@ -761,7 +748,7 @@ private:
       std::shared_ptr<PluginAwaitable> waiting = std::move(call.waiting);
       call.waiting.reset();
       if (waiting) {
-        nargs = waiting->push_results(call.co);
+        nargs = waiting->push_results(sol::state_view(call.co));
         if (nargs < 0) {
           nargs = 0;
         }
@@ -773,6 +760,7 @@ private:
 
     current_ = &call;
     int result_count = 0;
+    // 协程调度原语：宿主手动 resume/yield，集中保留 Lua C API。
     const int status = lua_resume(call.co, nullptr, nargs, &result_count);
     current_ = nullptr;
     call.result_count = result_count;
@@ -786,9 +774,11 @@ private:
     } else if (status == LUA_OK) {
       call.done = true;
     } else {
-      const char *message = lua_tostring(call.co, -1);
-      const std::string base =
-          message != nullptr ? message : "unknown Lua error";
+      const sol::object message = sol::stack::get<sol::object>(call.co, -1);
+      const std::string base = message.get_type() == sol::type::string
+                                   ? message.as<std::string>()
+                                   : "unknown Lua error";
+      // sol2 没有 luaL_traceback 的等价封装，这里保留原始调用。
       luaL_traceback(call.co, call.co, base.c_str(), 1);
       call.error = take_lua_error(call.co);
       call.failed = true;
@@ -959,16 +949,33 @@ private:
   }
 
   bool run_setup() {
+    // 自定义沙箱只打开部分库，因此不走 sol::state 的全量构造；这里保留
+    // 原始 luaL_newstate，与 cleanup_lua 的 lua_close 配对。
     lua_ = luaL_newstate();
     if (lua_ == nullptr) {
       setup_error_ = "无法创建 Lua state";
       cleanup_lua();
       return false;
     }
-    open_sandbox(lua_);
-    host_table_ref_ = create_host_table(lua_, spec_.id);
+    {
+      const sol::state_view view(lua_);
+      open_sandbox(view);
+      host_table_ = create_host_table(view, spec_.id);
+    }
+    bool ok = false;
+    {
+      // ctx 持有 sol::state_view / sol::table（析构会 unref），必须在
+      // cleanup_lua 关闭 lua_State 之前销毁。
+      const PluginModuleContext ctx = context();
+      ok = run_setup_steps(ctx);
+    }
+    if (!ok) {
+      cleanup_lua();
+    }
+    return ok;
+  }
 
-    const PluginModuleContext ctx = context();
+  bool run_setup_steps(const PluginModuleContext &ctx) {
     std::size_t installed = 0;
     for (; installed < modules_.size(); ++installed) {
       Status status = Status::success();
@@ -985,7 +992,6 @@ private:
           setup_error_ = "模块 install 失败: " + status.error().message;
         }
         discard_modules(ctx, installed + 1);
-        cleanup_lua();
         return false;
       }
     }
@@ -994,13 +1000,11 @@ private:
     if (!load_entry(error)) {
       setup_error_ = error;
       discard_modules(ctx, modules_.size());
-      cleanup_lua();
       return false;
     }
     if (!run_setup_coroutine(error)) {
       setup_error_ = error;
       discard_modules(ctx, modules_.size());
-      cleanup_lua();
       return false;
     }
     return true;
@@ -1012,41 +1016,44 @@ private:
       return false;
     }
     const std::string chunk_name = "@" + spec_.entry.string();
-    int status = luaL_loadbufferx(lua_, source.data(), source.size(),
-                                  chunk_name.c_str(), "t");
-    if (status != LUA_OK) {
-      error = "加载入口失败: " + take_lua_error(lua_);
+    sol::state_view view(lua_);
+    sol::load_result loaded =
+        view.load(source, chunk_name, sol::load_mode::text);
+    if (!loaded.valid()) {
+      error = "加载入口失败: " + std::string(loaded.get<sol::error>().what());
       return false;
     }
-    status = lua_pcall(lua_, 0, 0, 0);
-    if (status != LUA_OK) {
-      error = "执行入口失败: " + take_lua_error(lua_);
+    const sol::protected_function chunk = loaded.get<sol::protected_function>();
+    const sol::protected_function_result result = chunk();
+    if (!result.valid()) {
+      error = "执行入口失败: " + std::string(result.get<sol::error>().what());
       return false;
     }
-    lua_getglobal(lua_, "setup");
-    if (!lua_isfunction(lua_, -1)) {
-      lua_pop(lua_, 1);
+    const sol::object setup_fn = view["setup"];
+    if (setup_fn.get_type() != sol::type::function) {
       error = "入口没有定义 setup(host, settings)";
       return false;
     }
-    lua_pop(lua_, 1);
     return true;
   }
 
   bool run_setup_coroutine(std::string &error) {
+    // lua_gettop/lua_settop 用于保存并清理主状态与协程栈顶；sol2 没有
+    // 等价的 set_top 封装（栈清理必须精确恢复到指定高度）。
     const int stack_top = lua_gettop(lua_);
+    const sol::state_view view(lua_);
     Coroutine *call = new_coroutine();
 
-    lua_getglobal(lua_, "setup");
-    lua_xmove(lua_, call->co, 1);
-    lua_rawgeti(lua_, LUA_REGISTRYINDEX, host_table_ref_);
-    lua_xmove(lua_, call->co, 1);
-    if (!push_json(lua_, spec_.settings, 0, error)) {
+    const sol::object setup_fn = view["setup"];
+    const sol::object settings = json_to_lua(view, spec_.settings, 0, error);
+    if (!error.empty()) {
       lua_settop(lua_, stack_top);
       release_coroutine(*call);
       return false;
     }
-    lua_xmove(lua_, call->co, 1);
+    sol::stack::push(call->co, setup_fn);
+    sol::stack::push(call->co, host_table_);
+    sol::stack::push(call->co, settings);
     call->initial_args = 2;
 
     if (!pump(call, 0)) {
@@ -1064,14 +1071,17 @@ private:
     }
 
     if (call->result_count >= 1) {
-      const int type = lua_type(call->co, 1);
+      const sol::object first = sol::stack::get<sol::object>(call->co, 1);
       const bool false_result =
-          type == LUA_TNIL ||
-          (type == LUA_TBOOLEAN && lua_toboolean(call->co, 1) == 0);
+          first.get_type() == sol::type::lua_nil ||
+          (first.get_type() == sol::type::boolean && !first.as<bool>());
       if (false_result) {
         std::string message = "setup 返回 false";
-        if (call->result_count >= 2 && lua_type(call->co, 2) == LUA_TSTRING) {
-          message = lua_tostring(call->co, 2);
+        if (call->result_count >= 2) {
+          const sol::object second = sol::stack::get<sol::object>(call->co, 2);
+          if (second.get_type() == sol::type::string) {
+            message = second.as<std::string>();
+          }
         }
         error = "setup 失败: " + message;
         lua_settop(lua_, stack_top);
@@ -1087,7 +1097,18 @@ private:
   }
 
   bool run_commit() {
-    const PluginModuleContext ctx = context();
+    bool ok = false;
+    {
+      const PluginModuleContext ctx = context();
+      ok = run_commit_steps(ctx);
+    }
+    if (!ok) {
+      cleanup_lua();
+    }
+    return ok;
+  }
+
+  bool run_commit_steps(const PluginModuleContext &ctx) {
     for (const auto &module : modules_) {
       Status status = Status::success();
       try {
@@ -1103,7 +1124,6 @@ private:
           commit_error_ = "模块 commit 失败: " + status.error().message;
         }
         discard_modules(ctx, modules_.size());
-        cleanup_lua();
         return false;
       }
     }
@@ -1114,36 +1134,44 @@ private:
     // close 阶段不再允许新的异步操作，但在途请求的取消仍需要 post 唤醒，
     // 因此只关 alive，finished 留到 cleanup_lua。
     executor_state_->alive.store(false, std::memory_order_relaxed);
-    if (lua_ != nullptr) {
-      lua_getglobal(lua_, "close");
-      if (lua_isfunction(lua_, -1)) {
-        Coroutine *call = new_coroutine();
-        lua_xmove(lua_, call->co, 1);
-        call->initial_args = 0;
-
-        bool completed = pump(call, steady_now_ms() + kCloseDrainTimeoutMs);
-        if (!completed) {
-          cancel_waiting(*call);
-          completed = pump(call, steady_now_ms() + kCloseForcedDrainMs);
-        }
-        if (!completed) {
-          std::cerr << "[plugin:" << spec_.id
-                    << "] [warn] close 未能在超时前完成\n";
-        } else if (call->failed) {
-          std::cerr << "[plugin:" << spec_.id
-                    << "] [warn] close 失败: " << call->error << "\n";
-        }
-        if (call->co != nullptr) {
-          lua_settop(call->co, 0);
-        }
-        release_coroutine(*call);
-      } else {
-        lua_pop(lua_, 1);
-      }
+    run_close_script();
+    {
+      // ctx 持有 sol2 引用，必须在 cleanup_lua 关闭 lua_State 前销毁。
+      const PluginModuleContext ctx = context();
+      discard_modules(ctx, modules_.size());
     }
-    const PluginModuleContext ctx = context();
-    discard_modules(ctx, modules_.size());
     cleanup_lua();
+  }
+
+  void run_close_script() {
+    if (lua_ == nullptr) {
+      return;
+    }
+    const sol::state_view view(lua_);
+    const sol::object close_fn = view["close"];
+    if (close_fn.get_type() != sol::type::function) {
+      return;
+    }
+    Coroutine *call = new_coroutine();
+    sol::stack::push(call->co, close_fn);
+    call->initial_args = 0;
+
+    bool completed = pump(call, steady_now_ms() + kCloseDrainTimeoutMs);
+    if (!completed) {
+      cancel_waiting(*call);
+      completed = pump(call, steady_now_ms() + kCloseForcedDrainMs);
+    }
+    if (!completed) {
+      std::cerr << "[plugin:" << spec_.id
+                << "] [warn] close 未能在超时前完成\n";
+    } else if (call->failed) {
+      std::cerr << "[plugin:" << spec_.id
+                << "] [warn] close 失败: " << call->error << "\n";
+    }
+    if (call->co != nullptr) {
+      lua_settop(call->co, 0);
+    }
+    release_coroutine(*call);
   }
 
   void discard_modules(const PluginModuleContext &ctx,
@@ -1178,10 +1206,9 @@ private:
     coroutines_.clear();
     runnable_.clear();
     if (lua_ != nullptr) {
-      if (host_table_ref_ != LUA_NOREF) {
-        luaL_unref(lua_, LUA_REGISTRYINDEX, host_table_ref_);
-        host_table_ref_ = LUA_NOREF;
-      }
+      // host_table_ 是 sol::table（持有 registry 引用），必须在关闭状态前释放。
+      host_table_ = sol::table();
+      // 与 run_setup 的 luaL_newstate 配对；此时 sol2 引用均已销毁。
       lua_close(lua_);
       lua_ = nullptr;
     }
@@ -1208,7 +1235,7 @@ private:
   std::string commit_error_;
 
   lua_State *lua_ = nullptr;
-  int host_table_ref_ = LUA_NOREF;
+  sol::table host_table_;
 };
 
 void Executor::track(std::shared_ptr<PluginAwaitable> awaitable) {
