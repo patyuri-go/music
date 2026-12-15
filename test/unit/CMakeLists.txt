@@ -32,6 +32,7 @@ add_executable(unit_tests
   ./storage_reader_test.cpp
   ./netease_live_test.cpp
   ./http_transport_injection_test.cpp
+  ./http_client_transport_error_test.cpp
   ./metadata_cache_test.cpp
   ./config_store_test.cpp
   ./config_file_test.cpp

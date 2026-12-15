@@ -225,6 +225,33 @@ int request_progress_cb(void *user, curl_off_t, curl_off_t, curl_off_t,
   return (*hook)() ? 1 : 0;
 }
 
+TransportError transport_error_from_curl(CURLcode code, bool cancelled) {
+  switch (code) {
+  case CURLE_OK:
+    return TransportError::None;
+  case CURLE_OPERATION_TIMEDOUT:
+    return TransportError::Timeout;
+  case CURLE_ABORTED_BY_CALLBACK:
+    return cancelled ? TransportError::Cancelled : TransportError::Other;
+  case CURLE_COULDNT_RESOLVE_PROXY:
+  case CURLE_COULDNT_RESOLVE_HOST:
+    return TransportError::Dns;
+  case CURLE_COULDNT_CONNECT:
+    return TransportError::Connect;
+  case CURLE_SSL_CONNECT_ERROR:
+  case CURLE_PEER_FAILED_VERIFICATION:
+  case CURLE_SSL_CERTPROBLEM:
+  case CURLE_SSL_CIPHER:
+  case CURLE_SSL_CACERT_BADFILE:
+  case CURLE_SSL_CRL_BADFILE:
+  case CURLE_SSL_ISSUER_ERROR:
+  case CURLE_SSL_SHUTDOWN_FAILED:
+    return TransportError::Tls;
+  default:
+    return TransportError::Other;
+  }
+}
+
 } // namespace
 
 bool isHttpUrl(const std::string &url) {
@@ -361,11 +388,20 @@ Response Client::request(const std::string &method, const std::string &path,
                      static_cast<long>(timeout_ms));
   }
   // 取消钩子按值拷进局部变量：调用方可能在 request() 返回前就析构原对象。
-  std::function<bool()> cancel = cancelled;
+  CancelHook cancel = cancelled;
+  std::atomic<bool> cancelled_by_hook{false};
+  CancelHook progress;
   if (cancel) {
+    progress = [&cancel, &cancelled_by_hook]() {
+      if (cancel()) {
+        cancelled_by_hook.store(true);
+        return true;
+      }
+      return false;
+    };
     curl_easy_setopt(handle, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(handle, CURLOPT_XFERINFOFUNCTION, request_progress_cb);
-    curl_easy_setopt(handle, CURLOPT_XFERINFODATA, &cancel);
+    curl_easy_setopt(handle, CURLOPT_XFERINFODATA, &progress);
   }
 
   const CURLcode code = curl_easy_perform(handle);
@@ -373,6 +409,9 @@ Response Client::request(const std::string &method, const std::string &path,
     long status = 0;
     curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &status);
     out.status = status;
+  } else {
+    out.transport_error =
+        transport_error_from_curl(code, cancelled_by_hook.load());
   }
   out.headers = std::move(header_sink.headers);
   out.set_cookie = std::move(header_sink.set_cookie);

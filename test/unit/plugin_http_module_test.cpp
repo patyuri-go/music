@@ -602,6 +602,56 @@ TEST(PluginHttpModuleTest, NetworkFailureIsRetryableProviderUnavailable) {
   host.close();
 }
 
+TEST(PluginHttpModuleTest, MapsTransportErrorsToPluginErrors) {
+  TempTree tree;
+  auto state = std::make_shared<FakeState>();
+  state->set_responder([](const CapturedRequest &request) {
+    http_client::Response response;
+    response.status = 0;
+    if (request.path == "/timeout") {
+      response.transport_error = http_client::TransportError::Timeout;
+    } else if (request.path == "/cancelled") {
+      response.transport_error = http_client::TransportError::Cancelled;
+    } else if (request.path == "/dns") {
+      response.transport_error = http_client::TransportError::Dns;
+    } else if (request.path == "/connect") {
+      response.transport_error = http_client::TransportError::Connect;
+    } else if (request.path == "/tls") {
+      response.transport_error = http_client::TransportError::Tls;
+    } else {
+      response.transport_error = http_client::TransportError::Other;
+    }
+    return ScriptedResponse{std::move(response), 0, false};
+  });
+  auto module = make_http_module(state);
+  tree.add_plugin("demo", "demo", R"LUA(
+    local function expect(path, code, retryable)
+      local resp, err = host.http.request{
+        url = "https://example.test" .. path,
+      }:await()
+      assert(resp == nil, path .. " 不应成功")
+      assert(type(err) == "table", path .. " 缺少错误表")
+      assert(err.code == code,
+             path .. " 错误码应为 " .. code .. "，实际 " .. tostring(err.code))
+      assert(err.retryable == retryable,
+             path .. " retryable 应为 " .. tostring(retryable))
+    end
+    expect("/timeout", "timeout", true)
+    expect("/cancelled", "cancelled", false)
+    expect("/dns", "provider_unavailable", true)
+    expect("/connect", "provider_unavailable", true)
+    expect("/tls", "provider_unavailable", true)
+    expect("/other", "provider_unavailable", true)
+  )LUA");
+
+  PluginHost host(options_for(tree, {module}));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok());
+  ASSERT_TRUE(result.value().errors.empty()) << first_error(result.value());
+  host.close();
+  EXPECT_EQ(state->requests.size(), 6u);
+}
+
 TEST(PluginHttpModuleTest, TimesOutAndReportsTimeout) {
   TempTree tree;
   auto state = std::make_shared<FakeState>();
