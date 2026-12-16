@@ -30,6 +30,10 @@ public:
   virtual void cancel() noexcept = 0;
 };
 
+// 通用 Lua 调用结果。核心不关心具体能力，只区分调用成功、调用方已放弃
+// 和脚本/结果转换失败。
+enum class LuaCallStatus { Ok, Stopped, Error };
+
 // runner 线程的句柄。扩展模块跨线程操作 Lua 时只能通过这里：
 // post() 把任务投递回 runner 线程，track()/await() 只能在 runner 线程的
 // Lua C 函数内使用；工作线程永远不直接接触 lua_State。
@@ -50,6 +54,24 @@ public:
   // - 已就绪：压入结果并返回压栈数量；
   // - 未就绪：登记为当前等待对象并挂起协程（内部 lua_yield，不返回）。
   virtual int await(std::shared_ptr<PluginAwaitable> awaitable) = 0;
+
+  // 在 runner 线程上以独立协程调用一个 Lua 函数，并同步等待调用结束。
+  // 回调内可以正常使用 await()，多个 call_lua 调用可交错挂起。
+  //
+  // - push_call：在 runner 线程、协程栈上执行，先压入函数再压入参数，
+  //   返回参数个数；返回负数表示无法构造调用。
+  // - read_results：调用结束后在同一协程栈上执行，result_count 为返回值
+  //   个数；返回 false 表示结果非法，error 写入原因。
+  // - should_stop：只查询调用方的取消状态，返回 true 表示调用方已放弃。
+  //   为空表示不可取消。核心不解释其含义。
+  //
+  // 返回 Stopped 表示调用方已放弃或插件已关闭；此时结果不可用。
+  // 调用方不能在 runner 线程上调用本函数（会等待自己）。
+  virtual LuaCallStatus call_lua(
+      const std::function<int(sol::state_view)> &push_call,
+      const std::function<bool(sol::state_view, int, std::string &)>
+          &read_results,
+      const std::function<bool()> &should_stop, std::string &error) = 0;
 };
 
 // 单个插件的扩展上下文。install/commit/discard 都在该插件的 runner

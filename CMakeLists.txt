@@ -288,6 +288,7 @@ target_link_libraries(plugin
 # 媒体库扩展：把 host.register_library 接到 media_library::LibraryRegistry。
 # 核心 plugin 组件不依赖 media，后续其他扩展（如 host.http）也按同样方式拆分。
 musicd_component(plugin_media plugin/media
+  ./src/plugin/media/src/lua_catalog_reader.cpp
   ./src/plugin/media/src/lua_library.cpp
   ./src/plugin/media/src/media_library_module.cpp
 )

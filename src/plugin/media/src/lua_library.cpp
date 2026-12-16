@@ -1,17 +1,10 @@
 #include "plugin/media/lua_library.h"
 
+#include "plugin/media/lua_catalog_reader.h"
+
 #include <utility>
 
 namespace musicd::plugin {
-namespace {
-
-media_library::Error unsupported(const char *method) {
-  return media_library::Error::make(
-      media_library::ErrorCode::Unsupported,
-      std::string("Lua 媒体库的 ") + method + " 尚未实现");
-}
-
-} // namespace
 
 LuaLibrary::LuaLibrary(std::string library_id, std::string display_name,
                        media_library::CapabilitySet capabilities,
@@ -22,7 +15,8 @@ LuaLibrary::LuaLibrary(std::string library_id, std::string display_name,
       capabilities_(std::move(capabilities)), executor_(std::move(executor)),
       callbacks_(std::move(callbacks)) {
   if (capabilities_.supports(media_library::CapabilityId::CatalogRead)) {
-    reader_ = std::make_shared<LuaCatalogReader>(executor_, callbacks_);
+    reader_ = std::make_shared<LuaCatalogReader>(library_id_, executor_,
+                                                 callbacks_);
     register_capability<media_library::CatalogReader>(reader_);
   }
 }
@@ -43,52 +37,11 @@ void LuaLibrary::release_callbacks() {
   if (!callbacks_) {
     return;
   }
-  callbacks_->get_tracks = sol::protected_function();
-  callbacks_->get_album = sol::protected_function();
-  callbacks_->get_artist = sol::protected_function();
-  callbacks_->list_album_tracks = sol::protected_function();
-  callbacks_->list_artist_albums = sol::protected_function();
-}
-
-LuaCatalogReader::LuaCatalogReader(std::shared_ptr<PluginExecutor> executor,
-                                   LuaLibrary::CallbacksPtr callbacks)
-    : executor_(std::move(executor)), callbacks_(std::move(callbacks)) {}
-
-media_library::Result<std::vector<media_library::TrackBatchItem>>
-LuaCatalogReader::get_tracks(
-    const std::vector<media_library::TrackRef> &, const media_library::CallContext &) {
-  return media_library::Result<std::vector<media_library::TrackBatchItem>>::
-      failure(unsupported("get_tracks"));
-}
-
-media_library::Result<media_library::Album>
-LuaCatalogReader::get_album(const media_library::AlbumRef &,
-                            const media_library::CallContext &) {
-  return media_library::Result<media_library::Album>::failure(
-      unsupported("get_album"));
-}
-
-media_library::Result<media_library::Artist>
-LuaCatalogReader::get_artist(const media_library::ArtistRef &,
-                             const media_library::CallContext &) {
-  return media_library::Result<media_library::Artist>::failure(
-      unsupported("get_artist"));
-}
-
-media_library::Result<media_library::Page<media_library::Track>>
-LuaCatalogReader::list_album_tracks(const media_library::AlbumRef &,
-                                    const media_library::PageRequest &,
-                                    const media_library::CallContext &) {
-  return media_library::Result<media_library::Page<media_library::Track>>::
-      failure(unsupported("list_album_tracks"));
-}
-
-media_library::Result<media_library::Page<media_library::Album>>
-LuaCatalogReader::list_artist_albums(const media_library::ArtistRef &,
-                                     const media_library::PageRequest &,
-                                     const media_library::CallContext &) {
-  return media_library::Result<media_library::Page<media_library::Album>>::
-      failure(unsupported("list_artist_albums"));
+  callbacks_->get_tracks = sol::main_protected_function();
+  callbacks_->get_album = sol::main_protected_function();
+  callbacks_->get_artist = sol::main_protected_function();
+  callbacks_->list_album_tracks = sol::main_protected_function();
+  callbacks_->list_artist_albums = sol::main_protected_function();
 }
 
 } // namespace musicd::plugin

@@ -97,5 +97,7 @@ set_target_properties(unit_tests PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${MUSICD_TEST_BIN_DIR}"
 )
 
+add_subdirectory(plugin_catalog)
+
 include(GoogleTest)
 gtest_discover_tests(unit_tests)

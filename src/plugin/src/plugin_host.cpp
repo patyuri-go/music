@@ -519,6 +519,14 @@ std::int64_t steady_now_ms() {
 
 class Runner;
 
+// 一次跨线程 call_lua 的完成状态。由调用线程创建，runner 或关闭路径负责
+// 置位并唤醒调用线程。
+struct LuaCall {
+  bool done = false;
+  LuaCallStatus status = LuaCallStatus::Error;
+  std::string error;
+};
+
 // runner 线程与其它线程共享的状态。扩展模块只通过 Executor 投递任务，
 // 因此即使模块把 executor 持有到 runner 销毁之后，也只会得到 post=false。
 struct ExecutorState {
@@ -528,7 +536,28 @@ struct ExecutorState {
   std::condition_variable cv;
   std::deque<std::function<void()>> inbox;
   std::atomic<Runner *> runner{nullptr};
+  // 尚未完成、正在等待 runner 处理的 call_lua。关闭时统一置为 Stopped，
+  // 保证调用线程不会永久阻塞。
+  std::vector<std::shared_ptr<LuaCall>> calls;
 };
+
+void finish_lua_call(const std::shared_ptr<ExecutorState> &state,
+                     const std::shared_ptr<LuaCall> &call, LuaCallStatus status,
+                     std::string error) {
+  if (!call) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(state->mutex);
+  if (call->done) {
+    return;
+  }
+  call->done = true;
+  call->status = status;
+  call->error = std::move(error);
+  auto &calls = state->calls;
+  calls.erase(std::remove(calls.begin(), calls.end(), call), calls.end());
+  state->cv.notify_all();
+}
 
 class Executor final : public PluginExecutor {
 public:
@@ -557,6 +586,12 @@ public:
   void track(std::shared_ptr<PluginAwaitable> awaitable) override;
 
   int await(std::shared_ptr<PluginAwaitable> awaitable) override;
+
+  LuaCallStatus call_lua(
+      const std::function<int(sol::state_view)> &push_call,
+      const std::function<bool(sol::state_view, int, std::string &)>
+          &read_results,
+      const std::function<bool()> &should_stop, std::string &error) override;
 
 private:
   std::shared_ptr<ExecutorState> state_;
@@ -653,6 +688,11 @@ private:
     std::string error;
     std::shared_ptr<PluginAwaitable> waiting;
     std::vector<std::shared_ptr<PluginAwaitable>> tracked;
+
+    // 仅 call_lua 创建的协程使用；setup/close 协程这三个字段为空。
+    std::shared_ptr<LuaCall> lua_call;
+    std::function<bool(sol::state_view, int, std::string &)> read_results;
+    std::function<bool()> should_stop;
   };
 
   PluginModuleContext context() const {
@@ -691,6 +731,14 @@ private:
     }
     if (current_->waiting) {
       return luaL_error(current_->co, "同一协程只能有一个正在等待的对象");
+    }
+    // 被动取消：已经等待完成一次后，调用方若已放弃，不再挂起新的等待。
+    // 正在等待的那一次仍会收到真实结果，脚本有机会检查 ctx.cancelled()。
+    if (current_->lua_call && current_->should_stop &&
+        current_->should_stop()) {
+      // 不再挂起新的等待；对象交给调用收尾统一取消。
+      current_->tracked.push_back(std::move(awaitable));
+      return luaL_error(current_->co, "插件调用已取消");
     }
     if (awaitable->ready()) {
       return awaitable->push_results(sol::state_view(current_->co));
@@ -737,6 +785,48 @@ private:
     cancel_waiting(call);
     call.waiting.reset();
     call.tracked.clear();
+  }
+
+  // 一次 call_lua 协程结束：把结果/失败映射回等待的调用线程。
+  void finalize_call(Coroutine &call) {
+    active_calls_.erase(&call);
+    std::string error;
+    LuaCallStatus status = LuaCallStatus::Ok;
+    if (call.should_stop && call.should_stop()) {
+      status = LuaCallStatus::Stopped;
+    } else if (call.failed) {
+      status = LuaCallStatus::Error;
+      error = call.error.empty() ? "Lua 调用失败" : call.error;
+    } else if (call.read_results) {
+      try {
+        std::string read_error;
+        if (!call.read_results(sol::state_view(call.co), call.result_count,
+                               read_error)) {
+          status = LuaCallStatus::Error;
+          error = read_error.empty() ? "Lua 返回值不合法" : read_error;
+        }
+      } catch (const std::exception &exception) {
+        status = LuaCallStatus::Error;
+        error = exception.what();
+      } catch (...) {
+        status = LuaCallStatus::Error;
+        error = "读取 Lua 返回值时抛出未知异常";
+      }
+      // 转换期间调用方也可能放弃；此时成功结果不再返回。
+      if (status == LuaCallStatus::Ok && call.should_stop &&
+          call.should_stop()) {
+        status = LuaCallStatus::Stopped;
+        error.clear();
+      }
+    }
+    // 栈上的 Lua 返回值可能持有 registry 引用；在协程释放前统一清空。
+    if (call.co != nullptr) {
+      lua_settop(call.co, 0);
+    }
+    finish_lua_call(executor_state_, call.lua_call, status, std::move(error));
+    call.lua_call.reset();
+    call.read_results = nullptr;
+    call.should_stop = nullptr;
   }
 
   void resume_coroutine(Coroutine &call) {
@@ -787,7 +877,153 @@ private:
 
     if (call.done) {
       finish_coroutine(call);
+      if (call.lua_call) {
+        finalize_call(call);
+      }
     }
+  }
+
+  // Executor::call_lua 的落点：创建独立协程并把调用排入就绪队列。
+  void start_call(
+      const std::shared_ptr<LuaCall> &call,
+      const std::function<int(sol::state_view)> &push_call,
+      const std::function<bool(sol::state_view, int, std::string &)>
+          &read_results,
+      const std::function<bool()> &should_stop) {
+    if (!call || call->done) {
+      return;
+    }
+    if (lua_ == nullptr || finished_ || !executor_->alive()) {
+      finish_lua_call(executor_state_, call, LuaCallStatus::Stopped,
+                      "插件已关闭");
+      return;
+    }
+    if (should_stop && should_stop()) {
+      finish_lua_call(executor_state_, call, LuaCallStatus::Stopped, {});
+      return;
+    }
+
+    Coroutine *coroutine = new_coroutine();
+    coroutine->lua_call = call;
+    coroutine->read_results = read_results;
+    coroutine->should_stop = should_stop;
+
+    int nargs = 0;
+    try {
+      nargs = push_call(sol::state_view(coroutine->co));
+    } catch (const std::exception &exception) {
+      coroutine->done = true;
+      release_coroutine(*coroutine);
+      finish_lua_call(executor_state_, call, LuaCallStatus::Error,
+                      exception.what());
+      return;
+    } catch (...) {
+      coroutine->done = true;
+      release_coroutine(*coroutine);
+      finish_lua_call(executor_state_, call, LuaCallStatus::Error,
+                      "构造 Lua 调用时抛出未知异常");
+      return;
+    }
+    if (nargs < 0) {
+      coroutine->done = true;
+      release_coroutine(*coroutine);
+      finish_lua_call(executor_state_, call, LuaCallStatus::Error,
+                      "Lua 回调不可用");
+      return;
+    }
+
+    coroutine->initial_args = nargs;
+    active_calls_.insert(coroutine);
+    coroutine->queued = true;
+    runnable_.push_back(coroutine);
+  }
+
+  // 释放已经结束的调用协程（setup/close 协程也会在这里顺带回收）。
+  // 只在没有继续使用协程指针的调度点调用。
+  void reap_calls() noexcept {
+    for (auto it = coroutines_.begin(); it != coroutines_.end();) {
+      if (!(*it)->done) {
+        ++it;
+        continue;
+      }
+      release_coroutine(**it);
+      it = coroutines_.erase(it);
+    }
+  }
+
+  // 驱动所有活动 call_lua 协程。每个调用独立挂起/恢复，互不阻塞。
+  bool pump_calls() {
+    for (;;) {
+      run_inbox_tasks();
+      reap_calls();
+      if (finished_) {
+        return false;
+      }
+      queue_ready_waiters();
+      if (!runnable_.empty()) {
+        Coroutine *next = runnable_.front();
+        runnable_.pop_front();
+        next->queued = false;
+        resume_coroutine(*next);
+        continue;
+      }
+      if (active_calls_.empty()) {
+        return true;
+      }
+      if (command_pending()) {
+        return true;
+      }
+      {
+        std::unique_lock<std::mutex> lock(executor_state_->mutex);
+        executor_state_->cv.wait(lock, [this]() {
+          if (executor_state_->finished.load(std::memory_order_relaxed)) {
+            return true;
+          }
+          if (command_ != Command::None ||
+              !executor_state_->inbox.empty()) {
+            return true;
+          }
+          for (Coroutine *call : active_calls_) {
+            if (call->waiting && call->waiting->ready()) {
+              return true;
+            }
+          }
+          return false;
+        });
+      }
+      if (finished_) {
+        return false;
+      }
+    }
+  }
+
+  bool command_pending() const {
+    std::lock_guard<std::mutex> lock(executor_state_->mutex);
+    return command_ != Command::None;
+  }
+
+  // 关闭前排空所有活动调用：取消等待、清栈并让调用线程拿到 Stopped。
+  void stop_active_calls() noexcept {
+    for (Coroutine *call : active_calls_) {
+      if (!call) {
+        continue;
+      }
+      cancel_waiting(*call);
+      if (call->co != nullptr) {
+        lua_settop(call->co, 0);
+      }
+      call->done = true;
+      call->queued = false;
+      finish_coroutine(*call);
+      if (call->lua_call) {
+        finish_lua_call(executor_state_, call->lua_call, LuaCallStatus::Stopped,
+                        "插件已关闭");
+        call->lua_call.reset();
+      }
+      call->read_results = nullptr;
+      call->should_stop = nullptr;
+    }
+    active_calls_.clear();
   }
 
   void queue_ready_waiters() {
@@ -919,6 +1155,9 @@ private:
 
       if (!tasks.empty()) {
         run_tasks(tasks);
+        if (!pump_calls()) {
+          return;
+        }
         continue;
       }
 
@@ -1134,6 +1373,7 @@ private:
     // close 阶段不再允许新的异步操作，但在途请求的取消仍需要 post 唤醒，
     // 因此只关 alive，finished 留到 cleanup_lua。
     executor_state_->alive.store(false, std::memory_order_relaxed);
+    stop_active_calls();
     run_close_script();
     {
       // ctx 持有 sol2 引用，必须在 cleanup_lua 关闭 lua_State 前销毁。
@@ -1198,6 +1438,16 @@ private:
         executor_state_->finished.store(true, std::memory_order_release);
         executor_state_->runner.store(nullptr, std::memory_order_release);
         executor_state_->inbox.clear();
+        // 还在排队、尚未进入 runner 的调用也必须在关闭时完成。
+        for (auto &call : executor_state_->calls) {
+          if (!call || call->done) {
+            continue;
+          }
+          call->done = true;
+          call->status = LuaCallStatus::Stopped;
+          call->error = "插件已关闭";
+        }
+        executor_state_->calls.clear();
       }
       executor_state_->alive.store(false, std::memory_order_relaxed);
       executor_state_->cv.notify_all();
@@ -1222,6 +1472,7 @@ private:
   std::thread thread_;
   std::deque<std::unique_ptr<Coroutine>> coroutines_;
   std::deque<Coroutine *> runnable_;
+  std::unordered_set<Coroutine *> active_calls_;
   Coroutine *current_ = nullptr;
 
   bool setup_done_ = false;
@@ -1258,6 +1509,46 @@ int Executor::await(std::shared_ptr<PluginAwaitable> awaitable) {
     return 0;
   }
   return runner->await_here(std::move(awaitable));
+}
+
+LuaCallStatus Executor::call_lua(
+    const std::function<int(sol::state_view)> &push_call,
+    const std::function<bool(sol::state_view, int, std::string &)>
+        &read_results,
+    const std::function<bool()> &should_stop, std::string &error) {
+  error.clear();
+  if (!push_call) {
+    error = "call_lua 需要构造参数的回调";
+    return LuaCallStatus::Error;
+  }
+  if (should_stop && should_stop()) {
+    return LuaCallStatus::Stopped;
+  }
+
+  auto call = std::make_shared<LuaCall>();
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (state_->finished.load(std::memory_order_relaxed)) {
+      error = "插件已关闭";
+      return LuaCallStatus::Stopped;
+    }
+    state_->calls.push_back(call);
+    state_->inbox.push_back(
+        [state = state_, call, push_call, read_results, should_stop]() {
+          Runner *runner = state->runner.load(std::memory_order_acquire);
+          if (runner == nullptr) {
+            finish_lua_call(state, call, LuaCallStatus::Stopped, "插件已关闭");
+            return;
+          }
+          runner->start_call(call, push_call, read_results, should_stop);
+        });
+  }
+  state_->cv.notify_all();
+
+  std::unique_lock<std::mutex> lock(state_->mutex);
+  state_->cv.wait(lock, [&call]() { return call->done; });
+  error = call->error;
+  return call->status;
 }
 
 } // namespace

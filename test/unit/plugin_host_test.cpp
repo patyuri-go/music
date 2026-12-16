@@ -13,8 +13,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -201,6 +203,90 @@ private:
   int pushes_ = 0;
 };
 
+// 记录 call_lua 测试所需的回调、awaitable，并注入等待函数。
+class CallLuaModule final : public PluginHostModule {
+public:
+  struct PluginState {
+    std::shared_ptr<musicd::plugin::PluginExecutor> executor;
+    sol::protected_function callback;
+    mutable std::mutex mutex;
+    std::vector<std::shared_ptr<FakeAwaitable>> awaitables;
+  };
+
+  Status install(const PluginModuleContext &ctx) override {
+    auto state = std::make_shared<PluginState>();
+    state->executor = ctx.executor;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      states_[ctx.plugin_id] = state;
+    }
+    sol::table host = ctx.host_table;
+    host["set_callback"] = [state](sol::protected_function fn) {
+      state->callback = std::move(fn);
+    };
+    lua_State *L = ctx.lua.lua_state();
+    sol::stack::push(
+        L, sol::make_closure(&CallLuaModule::wait_on_slot,
+                             static_cast<void *>(state.get())));
+    host["wait_on_slot"] = sol::stack::pop<sol::object>(L);
+    return Status::success();
+  }
+
+  Status commit(const PluginModuleContext &) override {
+    return Status::success();
+  }
+
+  void discard(const PluginModuleContext &ctx) noexcept override {
+    std::shared_ptr<PluginState> state;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      const auto it = states_.find(ctx.plugin_id);
+      if (it != states_.end()) {
+        state = it->second;
+      }
+    }
+    if (state) {
+      state->callback = sol::protected_function();
+    }
+  }
+
+  void close() noexcept override {}
+
+  std::shared_ptr<PluginState> state_for(const std::string &plugin_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = states_.find(plugin_id);
+    return it == states_.end() ? nullptr : it->second;
+  }
+
+  std::shared_ptr<FakeAwaitable> awaitable_for(const std::string &plugin_id,
+                                               std::size_t index) {
+    auto state = state_for(plugin_id);
+    if (!state) {
+      return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (index >= state->awaitables.size()) {
+      return nullptr;
+    }
+    return state->awaitables[index];
+  }
+
+private:
+  static int wait_on_slot(lua_State *L) {
+    auto *state = static_cast<PluginState *>(
+        sol::stack::get<void *>(L, lua_upvalueindex(1)));
+    auto awaitable = std::make_shared<FakeAwaitable>("awaited");
+    {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      state->awaitables.push_back(awaitable);
+    }
+    return state->executor->await(awaitable);
+  }
+
+  std::mutex mutex_;
+  std::map<std::string, std::shared_ptr<PluginState>> states_;
+};
+
 // 向 host 表注入 await_* 函数，验证核心协程等待机制。
 class AwaitModule final : public PluginHostModule {
 public:
@@ -362,6 +448,37 @@ bool has_error_containing(const LoadResult &result, const std::string &text) {
     if (error.find(text) != std::string::npos) {
       return true;
     }
+  }
+  return false;
+}
+
+using CallState = CallLuaModule::PluginState;
+
+musicd::plugin::LuaCallStatus invoke_callback(
+    const std::shared_ptr<CallState> &state,
+    const std::function<void(sol::state_view)> &push_args, int arg_count,
+    const std::function<bool(sol::state_view, int, std::string &)> &read_results,
+    const std::function<bool()> &should_stop, std::string &error) {
+  auto push = [state, push_args, arg_count](sol::state_view lua) {
+    if (!state || !state->callback.valid()) {
+      return -1;
+    }
+    sol::stack::push(lua, state->callback);
+    if (push_args) {
+      push_args(lua);
+    }
+    return arg_count;
+  };
+  return state->executor->call_lua(push, read_results, should_stop, error);
+}
+
+bool wait_for_awaitable(const std::shared_ptr<CallLuaModule> &module,
+                        const std::string &plugin_id, std::size_t index) {
+  for (int i = 0; i < 200; ++i) {
+    if (module->awaitable_for(plugin_id, index)) {
+      return true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
   return false;
 }
@@ -976,4 +1093,253 @@ end
   auto awaitable = module->awaitable_for("demo-id");
   ASSERT_NE(awaitable, nullptr);
   EXPECT_TRUE(awaitable->cancelled());
+}
+
+TEST(PluginHostTest, CallLuaPassesArgumentsAndReadsResults) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", R"(
+host.set_callback(function(a, b)
+  return a + b, "ok"
+end)
+)");
+  auto module = std::make_shared<CallLuaModule>();
+  PluginHost host(options_for(tree, {module}));
+  auto loaded = host.load_all();
+  ASSERT_TRUE(loaded.ok()) << (loaded.ok() ? "" : loaded.error().message);
+
+  auto state = module->state_for("demo-id");
+  ASSERT_NE(state, nullptr);
+  std::int64_t sum = 0;
+  std::string label;
+  std::string error;
+  const auto status = invoke_callback(
+      state,
+      [](sol::state_view lua) {
+        lua_pushinteger(lua.lua_state(), 2);
+        lua_pushinteger(lua.lua_state(), 3);
+      },
+      2,
+      [&](sol::state_view lua, int count, std::string &read_error) {
+        if (count != 2) {
+          read_error = "expected 2 results";
+          return false;
+        }
+        sum = sol::stack::get<std::int64_t>(lua.lua_state(), 1);
+        label = sol::stack::get<std::string>(lua.lua_state(), 2);
+        return true;
+      },
+      {}, error);
+
+  EXPECT_EQ(status, musicd::plugin::LuaCallStatus::Ok) << error;
+  EXPECT_EQ(sum, 5);
+  EXPECT_EQ(label, "ok");
+}
+
+TEST(PluginHostTest, CallLuaInterleavesPendingCallsWithoutBlockingRunner) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", R"(
+host.set_callback(function(slot)
+  local value = host.wait_on_slot()
+  return slot, value
+end)
+)");
+  auto module = std::make_shared<CallLuaModule>();
+  PluginHost host(options_for(tree, {module}));
+  auto loaded = host.load_all();
+  ASSERT_TRUE(loaded.ok()) << (loaded.ok() ? "" : loaded.error().message);
+  auto state = module->state_for("demo-id");
+  ASSERT_NE(state, nullptr);
+
+  struct Outcome {
+    musicd::plugin::LuaCallStatus status =
+        musicd::plugin::LuaCallStatus::Error;
+    std::int64_t slot = 0;
+    std::string value;
+    std::string error;
+  };
+  auto start = [&](std::int64_t slot, Outcome &outcome,
+                   std::atomic<bool> &finished) {
+    std::thread([&, slot]() {
+      outcome.status = invoke_callback(
+          state,
+          [slot](sol::state_view lua) {
+            lua_pushinteger(lua.lua_state(), slot);
+          },
+          1,
+          [&](sol::state_view lua, int count, std::string &read_error) {
+            if (count != 2) {
+              read_error = "expected 2 results";
+              return false;
+            }
+            outcome.slot = sol::stack::get<std::int64_t>(lua.lua_state(), 1);
+            outcome.value = sol::stack::get<std::string>(lua.lua_state(), 2);
+            return true;
+          },
+          {}, outcome.error);
+      finished.store(true);
+    }).detach();
+  };
+
+  Outcome first;
+  Outcome second;
+  std::atomic<bool> first_finished{false};
+  std::atomic<bool> second_finished{false};
+  start(10, first, first_finished);
+  ASSERT_TRUE(wait_for_awaitable(module, "demo-id", 0));
+  start(20, second, second_finished);
+  ASSERT_TRUE(wait_for_awaitable(module, "demo-id", 1));
+
+  auto second_awaitable = module->awaitable_for("demo-id", 1);
+  ASSERT_NE(second_awaitable, nullptr);
+  second_awaitable->complete();
+  state->executor->post([] {});
+  for (int i = 0; i < 200 && !second_finished.load(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_TRUE(second_finished.load());
+  EXPECT_EQ(second.status, musicd::plugin::LuaCallStatus::Ok) << second.error;
+  EXPECT_EQ(second.slot, 20);
+  EXPECT_EQ(second.value, "awaited");
+  EXPECT_FALSE(first_finished.load());
+
+  auto first_awaitable = module->awaitable_for("demo-id", 0);
+  ASSERT_NE(first_awaitable, nullptr);
+  first_awaitable->complete();
+  state->executor->post([] {});
+  for (int i = 0; i < 200 && !first_finished.load(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_TRUE(first_finished.load());
+  EXPECT_EQ(first.status, musicd::plugin::LuaCallStatus::Ok) << first.error;
+  EXPECT_EQ(first.slot, 10);
+  EXPECT_EQ(first.value, "awaited");
+}
+
+TEST(PluginHostTest, CallLuaStopsAfterCancellationWithoutSuspendingAgain) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", R"(
+host.set_callback(function()
+  local first = host.wait_on_slot()
+  local second = host.wait_on_slot()
+  return first, second
+end)
+)");
+  auto module = std::make_shared<CallLuaModule>();
+  PluginHost host(options_for(tree, {module}));
+  auto loaded = host.load_all();
+  ASSERT_TRUE(loaded.ok()) << (loaded.ok() ? "" : loaded.error().message);
+  auto state = module->state_for("demo-id");
+  ASSERT_NE(state, nullptr);
+
+  std::atomic<bool> cancelled{false};
+  std::atomic<bool> finished{false};
+  auto status = musicd::plugin::LuaCallStatus::Ok;
+  std::string error;
+  std::atomic<bool> read_called{false};
+  std::thread worker([&]() {
+    status = invoke_callback(
+        state, {}, 0,
+        [&](sol::state_view, int, std::string &) {
+          read_called.store(true);
+          return true;
+        },
+        [&]() { return cancelled.load(); }, error);
+    finished.store(true);
+  });
+
+  ASSERT_TRUE(wait_for_awaitable(module, "demo-id", 0));
+  cancelled.store(true);
+  module->awaitable_for("demo-id", 0)->complete();
+  state->executor->post([] {});
+  worker.join();
+
+  EXPECT_TRUE(finished.load());
+  EXPECT_EQ(status, musicd::plugin::LuaCallStatus::Stopped);
+  EXPECT_FALSE(read_called.load());
+  // 第二次 await 在已取消状态下被拒绝并取消等待对象，不挂起。
+  auto second = module->awaitable_for("demo-id", 1);
+  ASSERT_NE(second, nullptr);
+  EXPECT_TRUE(second->cancelled());
+}
+
+TEST(PluginHostTest, CallLuaWakesAsStoppedWhenPluginCloses) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", R"(
+host.set_callback(function()
+  return host.wait_on_slot()
+end)
+)");
+  auto module = std::make_shared<CallLuaModule>();
+  PluginHost host(options_for(tree, {module}));
+  auto loaded = host.load_all();
+  ASSERT_TRUE(loaded.ok()) << (loaded.ok() ? "" : loaded.error().message);
+  auto state = module->state_for("demo-id");
+  ASSERT_NE(state, nullptr);
+
+  std::atomic<bool> finished{false};
+  auto status = musicd::plugin::LuaCallStatus::Ok;
+  std::string error;
+  std::thread worker([&]() {
+    status = invoke_callback(
+        state, {}, 0,
+        [](sol::state_view, int, std::string &) { return true; }, {}, error);
+    finished.store(true);
+  });
+
+  ASSERT_TRUE(wait_for_awaitable(module, "demo-id", 0));
+  host.close();
+  worker.join();
+
+  EXPECT_TRUE(finished.load());
+  EXPECT_EQ(status, musicd::plugin::LuaCallStatus::Stopped);
+  EXPECT_EQ(error, "插件已关闭");
+  auto awaitable = module->awaitable_for("demo-id", 0);
+  ASSERT_NE(awaitable, nullptr);
+  EXPECT_TRUE(awaitable->cancelled());
+}
+
+TEST(PluginHostTest, CallLuaReportsInvalidResultsAndLuaErrors) {
+  TempTree tree;
+  tree.add_plugin("01-read", "read-id", "host.set_callback(function() return 1 end)");
+  tree.add_plugin("02-error", "error-id", R"(
+host.set_callback(function()
+  error("boom")
+end)
+)");
+  auto module = std::make_shared<CallLuaModule>();
+  PluginHost host(options_for(tree, {module}));
+  auto loaded = host.load_all();
+  ASSERT_TRUE(loaded.ok()) << (loaded.ok() ? "" : loaded.error().message);
+
+  auto read_state = module->state_for("read-id");
+  auto error_state = module->state_for("error-id");
+  ASSERT_NE(read_state, nullptr);
+  ASSERT_NE(error_state, nullptr);
+
+  std::string error;
+  const auto invalid_status = invoke_callback(
+      read_state, {}, 0,
+      [](sol::state_view, int, std::string &read_error) {
+        read_error = "bad result";
+        return false;
+      },
+      {}, error);
+  EXPECT_EQ(invalid_status, musicd::plugin::LuaCallStatus::Error);
+  EXPECT_EQ(error, "bad result");
+
+  std::string lua_error;
+  const auto error_status = invoke_callback(
+      error_state, {}, 0,
+      [](sol::state_view, int, std::string &) { return true; }, {}, lua_error);
+  EXPECT_EQ(error_status, musicd::plugin::LuaCallStatus::Error);
+  EXPECT_NE(lua_error.find("boom"), std::string::npos);
+
+  auto empty_state = std::make_shared<CallState>();
+  empty_state->executor = read_state->executor;
+  std::string push_error;
+  const auto push_status = invoke_callback(
+      empty_state, {}, 0,
+      [](sol::state_view, int, std::string &) { return true; }, {}, push_error);
+  EXPECT_EQ(push_status, musicd::plugin::LuaCallStatus::Error);
+  EXPECT_EQ(push_error, "Lua 回调不可用");
 }

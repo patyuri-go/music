@@ -131,7 +131,7 @@ Status MediaLibraryModule::install(const PluginModuleContext &ctx) {
 
     auto callbacks = std::make_shared<LuaLibrary::Callbacks>();
     if (has_catalog_read) {
-      sol::protected_function *refs[] = {
+      sol::main_protected_function *refs[] = {
           &callbacks->get_tracks, &callbacks->get_album,
           &callbacks->get_artist, &callbacks->list_album_tracks,
           &callbacks->list_artist_albums};
@@ -144,7 +144,7 @@ Status MediaLibraryModule::install(const PluginModuleContext &ctx) {
               L, "能力 catalog_read 需要函数 " +
                      std::string(kCatalogFunctions[i]));
         }
-        *refs[i] = sol::protected_function(fn);
+        *refs[i] = sol::main_protected_function(fn);
       }
     } else {
       std::cerr << "[plugin:" << raw->plugin_id << "] [warn] library '"
