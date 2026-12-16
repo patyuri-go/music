@@ -885,3 +885,213 @@ end
 
   host.close();
 }
+
+TEST(PluginMediaModuleTest, PlaylistOnlyLibraryListsAndGetsPlaylists) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo", R"(
+local lib = "lua-demo"
+local function ref(kind, id)
+  return { library_id = lib, entity_type = kind, entity_id = id }
+end
+local function list_playlists(page, ctx)
+  if page.cursor ~= "c1" or page.limit ~= 10 or page.offset ~= 5 then
+    error("bad page")
+  end
+  if ctx.locale ~= "zh-CN" or ctx.deadline_ms == nil then error("bad ctx") end
+  if ctx.cancelled() then error("unexpected cancel") end
+  return {
+    items = {
+      { ref = ref("playlist", "p1"), name = "Favorites" },
+      { ref = ref("playlist", "p2"), name = "Road", description = "Drive",
+        tracks = {
+          { ref = ref("track", "t1"), title = "One", duration_ms = 1500 },
+          { ref = ref("track", "t2"), title = "Two", playable = false },
+        } },
+    },
+    next_cursor = "c2",
+    has_more = true,
+  }
+end
+local function get_playlist(r, ctx)
+  if r.entity_id == "p3" then
+    return nil, { code = "not_found", message = "missing", retryable = true }
+  end
+  if r.entity_id ~= "p1" then
+    return { ref = ref("playlist", "other"), name = "Wrong" }
+  end
+  return {
+    ref = r,
+    name = "Favorites",
+    description = "Mine",
+    tracks = { { ref = ref("track", "t9"), title = "Nine" } },
+  }
+end
+function setup(host, settings)
+  local ok, err = host.register_library({
+    id = lib,
+    display_name = "Playlist Demo",
+    capabilities = { "playlist_read" },
+    list_playlists = list_playlists,
+    get_playlist = get_playlist,
+  })
+  if not ok then return false, tostring(err) end
+end
+)");
+
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  ASSERT_EQ(result.value().plugins.size(), 1u);
+
+  auto library = registry->library("lua-demo");
+  ASSERT_NE(library, nullptr);
+  auto capabilities = library->capabilities();
+  EXPECT_TRUE(capabilities.supports(CapabilityId::PlaylistRead));
+  EXPECT_FALSE(capabilities.supports(CapabilityId::CatalogRead));
+
+  auto reader_opt = library->capability<media_library::PlaylistReader>();
+  ASSERT_TRUE(reader_opt.has_value());
+  auto &reader = reader_opt->get();
+
+  media_library::CallContext ctx;
+  ctx.cancel = std::make_shared<media_library::RequestCancel>(
+      media_library::monotonic_ms() + 60000);
+  ctx.locale = "zh-CN";
+
+  media_library::PageRequest page;
+  page.cursor = "c1";
+  page.limit = 10;
+  page.offset = 5;
+  auto listed = reader.list_playlists(page, ctx);
+  ASSERT_TRUE(listed.ok()) << listed.error().message;
+  EXPECT_EQ(listed.value().items.size(), 2u);
+  EXPECT_EQ(listed.value().next_cursor, "c2");
+  EXPECT_TRUE(listed.value().has_more);
+
+  const auto &first = listed.value().items[0];
+  EXPECT_EQ(first.ref.library_id, "lua-demo");
+  EXPECT_EQ(first.ref.entity_type, media_library::EntityType::Playlist);
+  EXPECT_EQ(first.ref.entity_id, "p1");
+  EXPECT_EQ(first.name, "Favorites");
+  EXPECT_EQ(first.description, "");
+  EXPECT_TRUE(first.tracks.empty());
+
+  const auto &second = listed.value().items[1];
+  EXPECT_EQ(second.ref.entity_id, "p2");
+  EXPECT_EQ(second.description, "Drive");
+  ASSERT_EQ(second.tracks.size(), 2u);
+  EXPECT_EQ(second.tracks[0].title, "One");
+  EXPECT_EQ(second.tracks[0].duration_ms, 1500);
+  EXPECT_TRUE(second.tracks[0].playable);
+  EXPECT_FALSE(second.tracks[1].playable);
+
+  const media_library::PlaylistRef p1{
+      "lua-demo", media_library::EntityType::Playlist, "p1"};
+  auto got = reader.get_playlist(p1, ctx);
+  ASSERT_TRUE(got.ok()) << got.error().message;
+  EXPECT_EQ(got.value().ref, p1);
+  EXPECT_EQ(got.value().name, "Favorites");
+  EXPECT_EQ(got.value().description, "Mine");
+  ASSERT_EQ(got.value().tracks.size(), 1u);
+  EXPECT_EQ(got.value().tracks[0].title, "Nine");
+
+  const media_library::PlaylistRef p2{
+      "lua-demo", media_library::EntityType::Playlist, "p2"};
+  auto mismatch = reader.get_playlist(p2, ctx);
+  ASSERT_FALSE(mismatch.ok());
+  EXPECT_EQ(mismatch.error().code, ErrorCode::Internal);
+  EXPECT_NE(mismatch.error().message.find("ref"), std::string::npos);
+  EXPECT_EQ(mismatch.error().library_id, "lua-demo");
+  EXPECT_EQ(mismatch.error().capability, "playlist_read");
+
+  const media_library::PlaylistRef p3{
+      "lua-demo", media_library::EntityType::Playlist, "p3"};
+  auto script_error = reader.get_playlist(p3, ctx);
+  ASSERT_FALSE(script_error.ok());
+  EXPECT_EQ(script_error.error().code, ErrorCode::NotFound);
+  EXPECT_EQ(script_error.error().message, "missing");
+  EXPECT_TRUE(script_error.error().retryable);
+  EXPECT_EQ(script_error.error().library_id, "lua-demo");
+  EXPECT_EQ(script_error.error().capability, "playlist_read");
+
+  const media_library::PlaylistRef foreign{
+      "other", media_library::EntityType::Playlist, "p1"};
+  auto foreign_result = reader.get_playlist(foreign, ctx);
+  ASSERT_FALSE(foreign_result.ok());
+  EXPECT_EQ(foreign_result.error().code, ErrorCode::InvalidRequest);
+  EXPECT_EQ(foreign_result.error().capability, "playlist_read");
+
+  const media_library::PlaylistRef wrong_type{
+      "lua-demo", media_library::EntityType::Track, "p1"};
+  auto wrong_type_result = reader.get_playlist(wrong_type, ctx);
+  ASSERT_FALSE(wrong_type_result.ok());
+  EXPECT_EQ(wrong_type_result.error().code, ErrorCode::InvalidRequest);
+  EXPECT_EQ(wrong_type_result.error().capability, "playlist_read");
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, PlaylistCapabilityRequiresBothFunctionsAndCoexistsWithCatalog) {
+  TempTree tree;
+  tree.add_plugin("01-missing", "missing", R"(
+function setup(host, settings)
+  local ok, err = host.register_library({
+    id = "missing-lib",
+    capabilities = { "playlist_read" },
+    list_playlists = function(page, ctx) return { items = {} } end,
+  })
+  if not ok then return false, tostring(err) end
+end
+)");
+  tree.add_plugin("02-both", "both", R"(
+local function ref(kind, id)
+  return { library_id = "both-lib", entity_type = kind, entity_id = id }
+end
+local function get_tracks(refs, ctx) return {} end
+local function get_album(r, ctx) return { ref = r, title = "A" } end
+local function get_artist(r, ctx) return { ref = r, name = "Ar" } end
+local function list_album_tracks(r, page, ctx) return { items = {} } end
+local function list_artist_albums(r, page, ctx) return { items = {} } end
+local function list_playlists(page, ctx) return { items = {} } end
+local function get_playlist(r, ctx)
+  return { ref = r, name = "P" }
+end
+function setup(host, settings)
+  local ok, err = host.register_library({
+    id = "both-lib",
+    capabilities = { "catalog_read", "playlist_read" },
+    get_tracks = get_tracks,
+    get_album = get_album,
+    get_artist = get_artist,
+    list_album_tracks = list_album_tracks,
+    list_artist_albums = list_artist_albums,
+    list_playlists = list_playlists,
+    get_playlist = get_playlist,
+  })
+  if not ok then return false, tostring(err) end
+end
+)");
+
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  ASSERT_EQ(result.value().plugins.size(), 1u);
+  ASSERT_EQ(result.value().errors.size(), 1u);
+  EXPECT_TRUE(has_error_containing(result.value(), "playlist_read"))
+      << result.value().errors[0];
+  EXPECT_TRUE(has_error_containing(result.value(), "get_playlist"))
+      << result.value().errors[0];
+  EXPECT_FALSE(registry->find("missing-lib").has_value());
+
+  auto library = registry->library("both-lib");
+  ASSERT_NE(library, nullptr);
+  auto capabilities = library->capabilities();
+  EXPECT_TRUE(capabilities.supports(CapabilityId::CatalogRead));
+  EXPECT_TRUE(capabilities.supports(CapabilityId::PlaylistRead));
+  EXPECT_TRUE(library->capability<CatalogReader>().has_value());
+  EXPECT_TRUE(library->capability<media_library::PlaylistReader>().has_value());
+
+  host.close();
+}

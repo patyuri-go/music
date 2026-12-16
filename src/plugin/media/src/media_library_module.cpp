@@ -12,10 +12,14 @@ namespace musicd::plugin {
 namespace {
 
 constexpr const char *kCatalogRead = "catalog_read";
+constexpr const char *kPlaylistRead = "playlist_read";
 
 constexpr const char *kCatalogFunctions[] = {
     "get_tracks", "get_album", "get_artist", "list_album_tracks",
     "list_artist_albums"};
+
+constexpr const char *kPlaylistFunctions[] = {"list_playlists",
+                                              "get_playlist"};
 
 // host.register_library 的失败返回值：nil, message。
 sol::variadic_results register_error(lua_State *L, const std::string &message) {
@@ -105,6 +109,7 @@ Status MediaLibraryModule::install(const PluginModuleContext &ctx) {
     }
 
     bool has_catalog_read = false;
+    bool has_playlist_read = false;
     const sol::object caps_obj = spec.get<sol::object>("capabilities");
     if (caps_obj.get_type() == sol::type::lua_nil) {
       // 未声明能力：允许，稍后告警。
@@ -121,6 +126,8 @@ Status MediaLibraryModule::install(const PluginModuleContext &ctx) {
         const std::string capability = item.as<std::string>();
         if (capability == kCatalogRead) {
           has_catalog_read = true;
+        } else if (capability == kPlaylistRead) {
+          has_playlist_read = true;
         } else if (is_known_v1_capability(capability)) {
           return register_error(L, "能力 '" + capability + "' 本阶段尚未支持");
         } else {
@@ -146,7 +153,23 @@ Status MediaLibraryModule::install(const PluginModuleContext &ctx) {
         }
         *refs[i] = sol::main_protected_function(fn);
       }
-    } else {
+    }
+    if (has_playlist_read) {
+      sol::main_protected_function *refs[] = {&callbacks->list_playlists,
+                                              &callbacks->get_playlist};
+      for (std::size_t i = 0;
+           i < sizeof(kPlaylistFunctions) / sizeof(kPlaylistFunctions[0]);
+           ++i) {
+        const sol::object fn = spec.get<sol::object>(kPlaylistFunctions[i]);
+        if (fn.get_type() != sol::type::function) {
+          return register_error(
+              L, "能力 playlist_read 需要函数 " +
+                     std::string(kPlaylistFunctions[i]));
+        }
+        *refs[i] = sol::main_protected_function(fn);
+      }
+    }
+    if (!has_catalog_read && !has_playlist_read) {
       std::cerr << "[plugin:" << raw->plugin_id << "] [warn] library '"
                 << library_id << "' 没有声明任何能力\n";
     }
@@ -155,6 +178,13 @@ Status MediaLibraryModule::install(const PluginModuleContext &ctx) {
     if (has_catalog_read) {
       media_library::CapabilityState capability;
       capability.id = media_library::CapabilityId::CatalogRead;
+      capability.supported = true;
+      capability.available = true;
+      capabilities.items.push_back(capability);
+    }
+    if (has_playlist_read) {
+      media_library::CapabilityState capability;
+      capability.id = media_library::CapabilityId::PlaylistRead;
       capability.supported = true;
       capability.available = true;
       capabilities.items.push_back(capability);
