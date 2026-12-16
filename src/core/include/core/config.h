@@ -188,6 +188,10 @@ struct DatabaseConfig {
 struct Config {
   DatabaseConfig database;
   fs::path static_dir{"web"};
+  // 插件根目录。相对路径相对于配置文件所在目录；空值表示禁用插件。
+  fs::path plugins_dir{"plugins"};
+  // true 时任一插件加载失败都终止启动；false 时只记录错误。
+  bool strict_plugins{false};
   // 主服务端口（配置文件键名 main_port）。
   int port{5667};
   int page_size{50};
@@ -208,6 +212,11 @@ struct Config {
 
 const Config &get();
 const Config &load(const std::string &file = "config.json");
+
+// 将 plugins_dir 解析为绝对路径。空值保持为空（禁用插件）；相对路径
+// 优先相对于配置文件所在目录，配置文件不存在时相对于当前工作目录。
+fs::path resolve_plugins_dir(const std::string &config_file,
+                             const fs::path &plugins_dir);
 
 // 生成工厂使用的有效配置块 JSON。调用前应先同步 options.id / options.enabled。
 std::string library_options_json(const LibraryConfig &library);

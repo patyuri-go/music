@@ -95,6 +95,8 @@ config::Config sample_config() {
   config::Config config;
   config.port = 1234;
   config.static_dir = "web2";
+  config.plugins_dir = "plugins2";
+  config.strict_plugins = true;
   config.database.postgres.url = "postgresql://new-host:5432/music";
   config.database.postgres.user = "new-user";
   config.libraries = {local_library(), netease_library()};
@@ -145,6 +147,8 @@ TEST(ConfigFileTest, WritesStandardFormatAndPreservesUnknownFields) {
   ASSERT_TRUE(root.isObject());
   EXPECT_EQ(root["db_path"].asString(), "./music.db");
   EXPECT_TRUE(root["unknown_top"]["keep"].asBool());
+  EXPECT_EQ(root["plugins_dir"].asString(), "plugins2");
+  EXPECT_TRUE(root["strict_plugins"].asBool());
   EXPECT_EQ(root["db"]["sql"]["path"].asString(), "./music.db");
   EXPECT_EQ(root["db"]["PostgreSQL"]["url"].asString(),
             "postgresql://new-host:5432/music");

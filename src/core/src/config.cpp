@@ -129,6 +129,36 @@ std::string library_options_json(const LibraryConfig &library) {
   return netease_options_json(std::get<NeteaseConfig>(library.options));
 }
 
+fs::path resolve_plugins_dir(const std::string &config_file,
+                             const fs::path &plugins_dir) {
+  if (plugins_dir.empty()) {
+    return {};
+  }
+  if (plugins_dir.is_absolute()) {
+    return plugins_dir.lexically_normal();
+  }
+
+  std::error_code ec;
+  fs::path base = fs::current_path(ec);
+  if (ec) {
+    base = fs::path(".");
+    ec.clear();
+  }
+  if (!config_file.empty()) {
+    const fs::path config_path = fs::absolute(config_file, ec);
+    if (!ec && fs::exists(config_path, ec) && !ec) {
+      base = config_path.parent_path();
+    }
+    ec.clear();
+  }
+  const fs::path resolved = base / plugins_dir;
+  if (resolved.is_absolute()) {
+    return resolved.lexically_normal();
+  }
+  const fs::path absolute = fs::absolute(resolved, ec);
+  return ec ? resolved.lexically_normal() : absolute.lexically_normal();
+}
+
 const Config &get() {
   if (!g_loaded) {
     load();
@@ -189,6 +219,18 @@ const Config &load(const std::string &file) {
     
     if (json.isMember("static_dir")) {
       loaded.static_dir = json["static_dir"].asString();
+    }
+    if (json.isMember("plugins_dir")) {
+      if (!json["plugins_dir"].isString()) {
+        throw std::runtime_error("plugins_dir 必须是字符串");
+      }
+      loaded.plugins_dir = json["plugins_dir"].asString();
+    }
+    if (json.isMember("strict_plugins")) {
+      if (!json["strict_plugins"].isBool()) {
+        throw std::runtime_error("strict_plugins 必须是布尔值");
+      }
+      loaded.strict_plugins = json["strict_plugins"].asBool();
     }
     if (json.isMember("main_port")) {
       loaded.port = static_cast<int>(json["main_port"].asInt64());

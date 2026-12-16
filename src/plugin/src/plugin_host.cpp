@@ -1322,8 +1322,10 @@ struct PluginHost::Impl {
     }
 
     const bool fatal =
-        options.strict ? !result.errors.empty()
-                       : (scan.candidate_count > 0 && result.plugins.empty());
+        options.strict
+            ? !result.errors.empty()
+            : (options.fail_if_all_failed && scan.candidate_count > 0 &&
+               result.plugins.empty());
     if (fatal) {
       const std::string message =
           "plugin load failed: " + join_errors(result.errors);

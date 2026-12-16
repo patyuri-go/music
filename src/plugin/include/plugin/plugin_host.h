@@ -91,6 +91,9 @@ struct PluginHostOptions {
   std::filesystem::path plugins_dir;
   // true 时任一插件失败都视为启动失败；false 时跳过失败插件继续。
   bool strict = false;
+  // 非 strict 时，是否把“所有候选插件都失败”视为致命错误。
+  // 默认 true 保持宿主原有语义；主程序可设为 false 以允许无插件启动。
+  bool fail_if_all_failed = true;
   // 扩展模块。按声明顺序调用 install/commit；discard 按相反顺序调用。
   std::vector<std::shared_ptr<PluginHostModule>> modules;
 };

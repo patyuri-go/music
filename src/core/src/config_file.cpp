@@ -341,6 +341,9 @@ std::string serialize_config(const Config &config, const Json::Value &original) 
   std::vector<Field> top;
   top.emplace_back("db", db);
   top.emplace_back("static_dir", json_util::quote(config.static_dir.string()));
+  top.emplace_back("plugins_dir",
+                   json_util::quote(config.plugins_dir.string()));
+  top.emplace_back("strict_plugins", json_bool(config.strict_plugins));
   top.emplace_back("main_port", json_int(config.port));
   top.emplace_back("page_size", json_int(config.page_size));
   top.emplace_back("transcode", transcode);
@@ -355,7 +358,8 @@ std::string serialize_config(const Config &config, const Json::Value &original) 
 
   return object_with_unknown(
              0, top, &original,
-             {"db", "static_dir", "main_port", "page_size", "transcode",
+             {"db", "static_dir", "plugins_dir", "strict_plugins",
+              "main_port", "page_size", "transcode",
               "jellyfin", "subsonic", "image_cache", "http_stream",
               "http_api_pool", "libraries", "playlist_cache",
               "library_priority"}) +

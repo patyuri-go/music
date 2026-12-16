@@ -22,6 +22,9 @@
 #include "providers/netease/api/ids.h"
 #include "media/metadata.h"
 #include "db/schema.h"
+#include "plugin/http/http_module.h"
+#include "plugin/media/media_library_module.h"
+#include "plugin/plugin_host.h"
 
 
 #include <algorithm>
@@ -636,6 +639,59 @@ int main(int argc, char *argv[]) {
   } catch (const std::exception &e) {
     std::cerr << "[fatal] 媒体库路由初始化失败: " << e.what() << std::endl;
     return 1;
+  }
+
+  // 插件在入站请求开始前同步加载。默认单个插件失败只记录；strict_plugins
+  // 为 true 时任何失败都终止启动。插件目录为空表示禁用插件。
+  std::unique_ptr<musicd::plugin::PluginHost> plugin_host;
+  if (cfg.plugins_dir.empty()) {
+    std::cout << "[boot] 插件已禁用 (plugins_dir=\"\")\n";
+  } else {
+    const fs::path plugins_dir =
+        config::resolve_plugins_dir(config_file, cfg.plugins_dir);
+    std::error_code plugin_ec;
+    const bool missing = !fs::exists(plugins_dir, plugin_ec) && !plugin_ec;
+    if (missing) {
+      std::cout << "[boot] 插件目录不存在: " << plugins_dir.string()
+                << " plugins=0\n";
+    } else {
+      try {
+        auto registry = media_library::library_registry_ptr();
+        if (!registry) {
+          std::cerr << "[fatal] 媒体库注册表不可用" << std::endl;
+          return 1;
+        }
+        musicd::plugin::PluginHostOptions plugin_options;
+        plugin_options.plugins_dir = plugins_dir;
+        plugin_options.strict = cfg.strict_plugins;
+        plugin_options.fail_if_all_failed = false;
+        plugin_options.modules.push_back(
+            std::make_shared<musicd::plugin::MediaLibraryModule>(
+                std::move(registry)));
+        plugin_options.modules.push_back(
+            std::make_shared<musicd::plugin::HttpModule>());
+        plugin_host = std::make_unique<musicd::plugin::PluginHost>(
+            std::move(plugin_options));
+
+        auto loaded = plugin_host->load_all();
+        if (!loaded.ok()) {
+          std::cerr << "[fatal] 插件加载失败: " << loaded.error().message
+                    << std::endl;
+          plugin_host.reset();
+          return 1;
+        }
+        for (const auto &error : loaded.value().errors) {
+          std::cerr << "[plugin] " << error << std::endl;
+        }
+        std::cout << "[boot] plugins dir=" << plugins_dir.string() << "\n";
+        std::cout << "[boot] plugins loaded=" << loaded.value().plugins.size()
+                  << "\n";
+      } catch (const std::exception &e) {
+        std::cerr << "[fatal] 插件系统初始化失败: " << e.what() << std::endl;
+        plugin_host.reset();
+        return 1;
+      }
+    }
   }
 
   MUSICD_ROUTE(app, "/").inlineIo()([&cfg](const http_server::RequestPtr &req) {
@@ -1423,6 +1479,12 @@ int main(int argc, char *argv[]) {
   // 否则 worker 会在存储/媒体库已经拆掉之后继续写响应。
   http_server::stopRequestPool();
   stream_http::Scheduler::instance().stop();
+  // 插件先于媒体库关闭：runner 的 discard 会从 registry 移除 Lua 库并释放
+  // 回调，避免 MediaRuntime 关闭时仍持有已失效的 Lua 引用。
+  if (plugin_host) {
+    plugin_host->close();
+    plugin_host.reset();
+  }
   // MediaRuntime 析构会按注册逆序关闭全部库，再关闭共享缓存。
   media_runtime.reset();
   return 0;

@@ -598,6 +598,33 @@ TEST(PluginHostTest, AllCandidatesFailingFailsEvenWhenNotStrict) {
   EXPECT_NE(result.error().message.find("nope"), std::string::npos);
 }
 
+TEST(PluginHostTest, AllCandidatesFailingCanBeNonFatal) {
+  TempTree tree;
+  tree.add_plugin("bad", "bad", R"(return false, "nope")");
+  PluginHostOptions options = options_for(tree);
+  options.fail_if_all_failed = false;
+  PluginHost host(std::move(options));
+  auto result = host.load_all();
+
+  ASSERT_TRUE(result.ok());
+  EXPECT_TRUE(result.value().plugins.empty());
+  ASSERT_EQ(result.value().errors.size(), 1u);
+  EXPECT_NE(result.value().errors[0].find("nope"), std::string::npos);
+}
+
+TEST(PluginHostTest, StrictModeWinsOverAllFailureSwitch) {
+  TempTree tree;
+  tree.add_plugin("bad", "bad", R"(return false, "nope")");
+  PluginHostOptions options = options_for(tree);
+  options.fail_if_all_failed = false;
+  options.strict = true;
+  PluginHost host(std::move(options));
+  auto result = host.load_all();
+
+  ASSERT_FALSE(result.ok());
+  EXPECT_NE(result.error().message.find("nope"), std::string::npos);
+}
+
 TEST(PluginHostTest, StrictModeFailsWhenAnyPluginFails) {
   TempTree tree;
   tree.add_plugin("01-good", "good", "");
