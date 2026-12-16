@@ -46,6 +46,7 @@ add_executable(unit_tests
   ./media_runtime_options_test.cpp
   ./component_headers_test.cpp
   ./plugin_host_test.cpp
+  ./plugin_byte_io_test.cpp
   ./plugin_media_module_test.cpp
   ./plugin_http_module_test.cpp
   ./plugin_settings_module_test.cpp

@@ -10,7 +10,7 @@
 
 namespace musicd::plugin {
 
-// 向宿主插件注入 host.http（当前只有 host.http.request）。
+// 向宿主插件注入 host.http（request 与流式 open_stream）。
 // 传输层通过 TransportFactory 注入，默认使用 http_client::Client。
 class HttpModule final : public PluginHostModule {
 public:
@@ -22,6 +22,7 @@ public:
     Options() = default;
 
     std::size_t worker_threads = 4;
+    std::size_t stream_worker_threads = 4;
     std::size_t max_pending_per_plugin = 32;
     TransportFactory transport_factory;
   };

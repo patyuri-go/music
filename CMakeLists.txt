@@ -280,9 +280,10 @@ target_link_libraries(runtime
 musicd_component(plugin plugin
   ./src/plugin/src/plugin_host.cpp
   ./src/plugin/src/json_convert.cpp
+  ./src/plugin/src/byte_io.cpp
 )
 target_link_libraries(plugin
-  PUBLIC musicd::core sol2::sol2
+  PUBLIC musicd::core musicd::io sol2::sol2
   PRIVATE unofficial::lua::lua
 )
 

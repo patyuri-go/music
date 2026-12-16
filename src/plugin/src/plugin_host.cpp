@@ -9,6 +9,7 @@
 #include "plugin/plugin_host.h"
 
 #include "core/json_util.h"
+#include "plugin/byte_io.h"
 #include "plugin/json_convert.h"
 
 #include <sol/sol.hpp>
@@ -275,7 +276,8 @@ bool open_sandbox(sol::state_view view) {
   return true;
 }
 
-sol::table create_host_table(sol::state_view view, const std::string &plugin_id) {
+sol::table create_host_table(sol::state_view view, const std::string &plugin_id,
+                             std::shared_ptr<PluginExecutor> executor) {
   lua_State *L = view.lua_state();
   sol::table host = view.create_table();
 
@@ -358,6 +360,7 @@ sol::table create_host_table(sol::state_view view, const std::string &plugin_id)
     return out;
   };
   host["json"] = json;
+  inject_byte_io(view, std::move(executor), host);
 
   return host;
 }
@@ -1053,7 +1056,7 @@ private:
     {
       const sol::state_view view(lua_);
       open_sandbox(view);
-      host_table_ = create_host_table(view, spec_.id);
+      host_table_ = create_host_table(view, spec_.id, executor_);
     }
     bool ok = false;
     {
@@ -1310,6 +1313,8 @@ private:
     coroutines_.clear();
     runnable_.clear();
     if (lua_ != nullptr) {
+      // 先中止尚未转移给 C++ 的字节 reader，再销毁 Lua 状态。
+      cleanup_byte_io(sol::state_view(lua_));
       // host_table_ 是 sol::table（持有 registry 引用），必须在关闭状态前释放。
       host_table_ = sol::table();
       // 与 run_setup 的 luaL_newstate 配对；此时 sol2 引用均已销毁。

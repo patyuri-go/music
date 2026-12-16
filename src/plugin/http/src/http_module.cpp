@@ -1,5 +1,7 @@
 #include "plugin/http/http_module.h"
 
+#include "net/http_client.h"
+#include "plugin/byte_io.h"
 #include "plugin/http/pending_request.h"
 #include "url_resolve.h"
 #include "worker_pool.h"
@@ -8,15 +10,22 @@
 #include <sol/utility/is_integer.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <exception>
+#include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -190,6 +199,626 @@ PendingRequest::Response make_response(const http_client::Response &response,
   return out;
 }
 
+std::string_view trim_ascii(std::string_view text) {
+  while (!text.empty() &&
+         (text.front() == ' ' || text.front() == '\t' ||
+          text.front() == '\r' || text.front() == '\n')) {
+    text.remove_prefix(1);
+  }
+  while (!text.empty() &&
+         (text.back() == ' ' || text.back() == '\t' ||
+          text.back() == '\r' || text.back() == '\n')) {
+    text.remove_suffix(1);
+  }
+  return text;
+}
+
+std::optional<std::int64_t> parse_nonnegative_size(std::string_view text) {
+  text = trim_ascii(text);
+  if (text.empty()) {
+    return std::nullopt;
+  }
+  std::uint64_t value = 0;
+  const auto result =
+      std::from_chars(text.data(), text.data() + text.size(), value);
+  if (result.ec != std::errc() || result.ptr != text.data() + text.size() ||
+      value > static_cast<std::uint64_t>(
+                  std::numeric_limits<std::int64_t>::max())) {
+    return std::nullopt;
+  }
+  return static_cast<std::int64_t>(value);
+}
+
+std::optional<std::int64_t>
+parse_content_range_total(const std::string &value) {
+  const auto slash = value.rfind('/');
+  if (slash == std::string::npos || slash + 1 >= value.size()) {
+    return std::nullopt;
+  }
+  std::string_view total(value.data() + slash + 1, value.size() - slash - 1);
+  total = trim_ascii(total);
+  if (total.empty() || total == "*") {
+    return std::nullopt;
+  }
+  return parse_nonnegative_size(total);
+}
+
+std::map<std::string, std::string>
+normalize_headers(const std::map<std::string, std::string> &headers) {
+  std::map<std::string, std::string> out;
+  for (const auto &entry : headers) {
+    out[lower_ascii(entry.first)] = entry.second;
+  }
+  return out;
+}
+
+io::StreamInfo build_stream_info(
+    long status, const std::map<std::string, std::string> &headers) {
+  io::StreamInfo info;
+  info.mime_type.clear();
+  info.size_bytes = -1;
+  info.seekable = false;
+  info.etag.reset();
+
+  const auto get = [&headers](const char *key) -> const std::string * {
+    const auto it = headers.find(key);
+    return it == headers.end() ? nullptr : &it->second;
+  };
+  if (const std::string *content_type = get("content-type")) {
+    info.mime_type = *content_type;
+  }
+
+  bool size_set = false;
+  if (status == 206) {
+    if (const std::string *content_range = get("content-range")) {
+      const auto total = parse_content_range_total(*content_range);
+      if (total.has_value()) {
+        info.size_bytes = *total;
+        size_set = true;
+      }
+    }
+  }
+  if (!size_set) {
+    if (const std::string *content_length = get("content-length")) {
+      const auto length = parse_nonnegative_size(*content_length);
+      if (length.has_value()) {
+        info.size_bytes = *length;
+      }
+    }
+  }
+
+  if (const std::string *etag = get("etag");
+      etag != nullptr && !etag->empty()) {
+    info.etag = "etag:" + *etag;
+  } else if (const std::string *content_md5 = get("content-md5");
+             content_md5 != nullptr && !content_md5->empty()) {
+    info.etag = "md5:" + *content_md5;
+  } else if (const std::string *last_modified = get("last-modified");
+             last_modified != nullptr && !last_modified->empty()) {
+    info.etag = "lm:" + *last_modified;
+  }
+  return info;
+}
+
+sol::table make_stream_info_table(sol::state_view view,
+                                  const io::StreamInfo &info) {
+  sol::table table = view.create_table(0, 4);
+  table["mime_type"] = info.mime_type;
+  table["size_bytes"] = static_cast<lua_Integer>(info.size_bytes);
+  table["seekable"] = info.seekable;
+  if (info.etag.has_value()) {
+    table["etag"] = *info.etag;
+  } else {
+    table["etag"] = sol::lua_nil;
+  }
+  return table;
+}
+
+// 已打开的响应流读取者。线程约定与 IByteReader 一致：read 只在 stream pool
+// 的工作线程串行调用；abort()/close 可从 runner 线程调用，通过 Stream.close
+// 唤醒并终止阻塞读取，不参与 read 的互斥锁。
+class HttpByteReader final : public io::IByteReader,
+                             public io::IStreamMetadata {
+public:
+  HttpByteReader(http_client::Stream stream, io::StreamInfo info)
+      : read_(std::move(stream.read)),
+        close_(std::move(stream.close)),
+        info_(std::move(info)) {}
+
+  ~HttpByteReader() override { close_transport_once(); }
+
+  Result<std::size_t, io::ByteIoError>
+  read(io::ByteSpan buffer) override {
+    if (aborted_.load(std::memory_order_acquire)) {
+      return Result<std::size_t, io::ByteIoError>::failure(
+          io::ByteIoError::Aborted);
+    }
+    if (failed_.load(std::memory_order_acquire)) {
+      return Result<std::size_t, io::ByteIoError>::failure(
+          io::ByteIoError::Disconnected);
+    }
+    if (buffer.size() == 0 || eof_.load(std::memory_order_acquire)) {
+      return Result<std::size_t, io::ByteIoError>::success(0);
+    }
+    if (!read_) {
+      failed_.store(true, std::memory_order_release);
+      close_transport_once();
+      return Result<std::size_t, io::ByteIoError>::failure(
+          io::ByteIoError::Disconnected);
+    }
+    long long got = -1;
+    try {
+      got = read_(reinterpret_cast<char *>(buffer.data()), buffer.size());
+    } catch (...) {
+      got = -1;
+    }
+    if (got > 0) {
+      return Result<std::size_t, io::ByteIoError>::success(
+          static_cast<std::size_t>(got));
+    }
+    if (got == 0) {
+      eof_.store(true, std::memory_order_release);
+      return Result<std::size_t, io::ByteIoError>::success(0);
+    }
+    if (aborted_.load(std::memory_order_acquire)) {
+      return Result<std::size_t, io::ByteIoError>::failure(
+          io::ByteIoError::Aborted);
+    }
+    failed_.store(true, std::memory_order_release);
+    close_transport_once();
+    return Result<std::size_t, io::ByteIoError>::failure(
+        io::ByteIoError::Disconnected);
+  }
+
+  void abort() noexcept override {
+    aborted_.store(true, std::memory_order_release);
+    close_transport_once();
+  }
+
+  io::StreamInfo info() const override { return info_; }
+
+  Status prepare() override { return Status::success(); }
+
+private:
+  void close_transport_once() noexcept {
+    if (close_done_.exchange(true, std::memory_order_acq_rel)) {
+      return;
+    }
+    if (close_) {
+      try {
+        close_();
+      } catch (...) {
+      }
+    }
+  }
+
+  std::function<long long(char *, std::size_t)> read_;
+  std::function<void()> close_;
+  io::StreamInfo info_;
+  std::atomic<bool> aborted_{false};
+  std::atomic<bool> failed_{false};
+  std::atomic<bool> eof_{false};
+  std::atomic<bool> close_done_{false};
+};
+
+struct OpenRequest {
+  std::string url;
+  std::vector<std::string> headers;
+  std::int64_t timeout_ms = 10000;
+};
+
+struct StreamOpenOutcome {
+  bool ok = false;
+  std::unique_ptr<HttpByteReader> reader;
+  io::StreamInfo metadata;
+  long status = 0;
+  std::map<std::string, std::string> headers;
+  std::string final_url;
+  std::string error_code;
+  std::string error_message;
+  bool error_retryable = false;
+};
+
+class PendingStreamOpen final : public PluginAwaitable {
+public:
+  PendingStreamOpen(std::shared_ptr<PluginExecutor> executor,
+                    std::function<void()> on_finish,
+                    ByteIoSubmit reader_submit)
+      : executor_(std::move(executor)),
+        on_finish_(std::move(on_finish)),
+        reader_submit_(std::move(reader_submit)) {}
+
+  const std::shared_ptr<PluginExecutor> &executor() const {
+    return executor_;
+  }
+
+  bool is_cancelled() const noexcept {
+    return cancelled_.load(std::memory_order_acquire);
+  }
+
+  bool ready() const noexcept override {
+    return ready_.load(std::memory_order_acquire);
+  }
+
+  bool mark_awaiting() noexcept {
+    bool expected = false;
+    return awaiting_.compare_exchange_strong(expected, true,
+                                             std::memory_order_acq_rel);
+  }
+
+  void clear_awaiting() noexcept {
+    awaiting_.store(false, std::memory_order_release);
+  }
+
+  bool complete(StreamOpenOutcome outcome) {
+    std::function<void()> on_finish;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (resolved_ || cancelled_.load(std::memory_order_acquire)) {
+        return false;
+      }
+      if (!outcome.ok) {
+        if (outcome.error_code.empty()) {
+          outcome.error_code = "internal";
+          outcome.error_message = "流打开失败";
+          outcome.error_retryable = false;
+        }
+        result_ok_ = false;
+        error_code_ = std::move(outcome.error_code);
+        error_message_ = std::move(outcome.error_message);
+        error_retryable_ = outcome.error_retryable;
+      } else {
+        if (!outcome.reader) {
+          return false;
+        }
+        result_ok_ = true;
+        reader_ = std::move(outcome.reader);
+        metadata_ = std::move(outcome.metadata);
+        status_ = outcome.status;
+        headers_ = std::move(outcome.headers);
+        final_url_ = std::move(outcome.final_url);
+      }
+      resolved_ = true;
+      ready_.store(true, std::memory_order_release);
+      if (!on_finish_called_) {
+        on_finish_called_ = true;
+        on_finish = std::move(on_finish_);
+      }
+    }
+    if (on_finish) {
+      try {
+        on_finish();
+      } catch (...) {
+      }
+    }
+    wake();
+    return true;
+  }
+
+  void fail(const char *code, std::string message, bool retryable) {
+    StreamOpenOutcome outcome;
+    outcome.ok = false;
+    outcome.error_code = code;
+    outcome.error_message = std::move(message);
+    outcome.error_retryable = retryable;
+    try {
+      complete(std::move(outcome));
+    } catch (...) {
+    }
+  }
+
+  void cancel() noexcept override {
+    try {
+      std::unique_ptr<HttpByteReader> to_close;
+      std::function<void()> on_finish;
+      bool notify = false;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (taken_) {
+          return;
+        }
+        if (!resolved_) {
+          cancelled_.store(true, std::memory_order_release);
+          result_ok_ = false;
+          error_code_ = "cancelled";
+          error_message_ = "请求已取消";
+          error_retryable_ = false;
+          resolved_ = true;
+          ready_.store(true, std::memory_order_release);
+          if (!on_finish_called_) {
+            on_finish_called_ = true;
+            on_finish = std::move(on_finish_);
+          }
+          notify = true;
+        } else if (result_ok_) {
+          cancelled_.store(true, std::memory_order_release);
+          result_ok_ = false;
+          error_code_ = "cancelled";
+          error_message_ = "请求已取消";
+          error_retryable_ = false;
+          to_close = std::move(reader_);
+          notify = true;
+        } else {
+          cancelled_.store(true, std::memory_order_release);
+        }
+      }
+      if (to_close) {
+        to_close->abort();
+      }
+      if (on_finish) {
+        on_finish();
+      }
+      if (notify) {
+        wake();
+      }
+    } catch (...) {
+    }
+  }
+
+  int push_results(sol::state_view view) override {
+    const lua_State *const_lua = view.lua_state();
+    lua_State *L = const_cast<lua_State *>(const_lua);
+    bool ok = false;
+    std::unique_ptr<HttpByteReader> reader;
+    io::StreamInfo metadata;
+    long status = 0;
+    std::map<std::string, std::string> headers;
+    std::string final_url;
+    std::string code;
+    std::string message;
+    bool retryable = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      awaiting_.store(false, std::memory_order_release);
+      if (!resolved_) {
+        code = "internal";
+        message = "流打开尚未完成";
+      } else if (!result_ok_) {
+        code = error_code_;
+        message = error_message_;
+        retryable = error_retryable_;
+      } else if (taken_) {
+        code = "invalid_request";
+        message = "流打开结果已被取走";
+      } else {
+        taken_ = true;
+        ok = true;
+        reader = std::move(reader_);
+        metadata = metadata_;
+        status = status_;
+        headers = headers_;
+        final_url = final_url_;
+      }
+    }
+    if (!ok) {
+      return reject(L, code.c_str(), message, retryable);
+    }
+    try {
+      sol::object reader_object =
+          wrap_byte_reader(view, executor_, std::move(reader), reader_submit_);
+      sol::table result = view.create_table(0, 5);
+      result["reader"] = reader_object;
+      result["metadata"] = make_stream_info_table(view, metadata);
+      result["status"] = static_cast<lua_Integer>(status);
+      sol::table headers_table = view.create_table();
+      for (const auto &entry : headers) {
+        headers_table[entry.first] = entry.second;
+      }
+      result["headers"] = headers_table;
+      result["final_url"] = final_url;
+      sol::stack::push(L, result);
+      sol::stack::push(L, sol::lua_nil);
+      return 2;
+    } catch (...) {
+      return reject(L, "internal", "无法构造流打开结果");
+    }
+  }
+
+private:
+  void wake() noexcept {
+    if (!executor_) {
+      return;
+    }
+    try {
+      executor_->post([] {});
+    } catch (...) {
+    }
+  }
+
+  std::shared_ptr<PluginExecutor> executor_;
+  std::function<void()> on_finish_;
+  ByteIoSubmit reader_submit_;
+  std::mutex mutex_;
+  std::atomic<bool> ready_{false};
+  std::atomic<bool> awaiting_{false};
+  std::atomic<bool> cancelled_{false};
+  bool resolved_ = false;
+  bool result_ok_ = false;
+  bool taken_ = false;
+  bool on_finish_called_ = false;
+  std::unique_ptr<HttpByteReader> reader_;
+  io::StreamInfo metadata_;
+  long status_ = 0;
+  std::map<std::string, std::string> headers_;
+  std::string final_url_;
+  std::string error_code_;
+  std::string error_message_;
+  bool error_retryable_ = false;
+};
+
+void execute_open(const std::shared_ptr<PendingStreamOpen> &pending,
+                  OpenRequest request) {
+  const std::int64_t deadline = steady_now_ms() + request.timeout_ms;
+  std::string current_url = request.url;
+  int redirects = 0;
+
+  while (true) {
+    if (pending->is_cancelled()) {
+      return;
+    }
+    http_client::Url parsed;
+    if (!http_client::parseUrl(current_url, parsed) || parsed.host.empty()) {
+      pending->fail("provider_unavailable", "url 无效", false);
+      return;
+    }
+    const std::int64_t remaining = deadline - steady_now_ms();
+    if (remaining <= 0) {
+      pending->fail("timeout", "请求超时", true);
+      return;
+    }
+    http_client::Stream stream;
+    try {
+      stream = http_client::openStream(
+          parsed, parsed.path, request.headers, remaining,
+          /*max_redirects=*/0, /*buffer_bytes=*/0,
+          [pending]() { return pending->is_cancelled(); });
+    } catch (...) {
+      pending->fail("provider_unavailable", "HTTP 请求失败", true);
+      return;
+    }
+    const auto close_stream = [&stream]() noexcept {
+      if (stream.close) {
+        try {
+          stream.close();
+        } catch (...) {
+        }
+      }
+    };
+    if (pending->is_cancelled()) {
+      close_stream();
+      return;
+    }
+    if (stream.status == 0) {
+      const bool timed_out =
+          stream.timed_out || steady_now_ms() >= deadline;
+      close_stream();
+      if (timed_out) {
+        pending->fail("timeout", "请求超时", true);
+      } else {
+        pending->fail("provider_unavailable", "HTTP 请求失败", true);
+      }
+      return;
+    }
+    if (is_redirect_status(stream.status)) {
+      const auto headers = normalize_headers(stream.headers);
+      const auto location_it = headers.find("location");
+      if (location_it != headers.end()) {
+        if (redirects >= kMaxRedirects) {
+          close_stream();
+          pending->fail("provider_unavailable", "重定向次数超过 5 次", false);
+          return;
+        }
+        std::string next_url;
+        if (!detail::resolve_redirect(parsed, location_it->second, next_url)) {
+          close_stream();
+          pending->fail("provider_unavailable",
+                        "重定向地址无效或协议不受支持", false);
+          return;
+        }
+        close_stream();
+        ++redirects;
+        current_url = std::move(next_url);
+        continue;
+      }
+    }
+
+    StreamOpenOutcome outcome;
+    try {
+      const long status = stream.status;
+      outcome.headers = normalize_headers(stream.headers);
+      outcome.metadata = build_stream_info(status, outcome.headers);
+      outcome.status = status;
+      outcome.final_url = current_url;
+      outcome.reader =
+          std::make_unique<HttpByteReader>(std::move(stream), outcome.metadata);
+      outcome.ok = true;
+    } catch (...) {
+      close_stream();
+      pending->fail("internal", "无法创建流读取器", false);
+      return;
+    }
+    try {
+      pending->complete(std::move(outcome));
+    } catch (...) {
+      // complete 失败时 outcome 已在栈上析构，reader 析构会自动关闭流。
+    }
+    return;
+  }
+}
+
+constexpr const char *kStreamOpenMeta = "musicd.http.stream_open";
+using StreamOpenPtr = std::shared_ptr<PendingStreamOpen>;
+
+StreamOpenPtr *stream_open_at(lua_State *L, int index) {
+  return static_cast<StreamOpenPtr *>(
+      luaL_testudata(L, index, kStreamOpenMeta));
+}
+
+void push_stream_open_handle(lua_State *L, StreamOpenPtr pending) {
+  void *memory = lua_newuserdatauv(L, sizeof(StreamOpenPtr), 0);
+  new (memory) StreamOpenPtr(std::move(pending));
+  sol::object metatable = sol::state_view(L).registry()[kStreamOpenMeta];
+  sol::stack::push(L, metatable);
+  lua_setmetatable(L, -2);
+}
+
+int lua_stream_open_await(lua_State *L) {
+  StreamOpenPtr *slot = stream_open_at(L, 1);
+  if (slot == nullptr || !*slot) {
+    return reject(L, "internal", "无效的流打开句柄");
+  }
+  StreamOpenPtr pending = *slot;
+  if (!pending->mark_awaiting()) {
+    return reject(L, "invalid_request", "该请求已在等待中");
+  }
+  int count = 0;
+  if (pending->executor()) {
+    count = pending->executor()->await(pending);
+  }
+  if (count == 0 && pending->ready()) {
+    count = pending->push_results(sol::state_view(L));
+  }
+  pending->clear_awaiting();
+  if (count == 0) {
+    return reject(L, "internal", "无法等待流打开结果");
+  }
+  return count;
+}
+
+int lua_stream_open_cancel(lua_State *L) {
+  StreamOpenPtr *slot = stream_open_at(L, 1);
+  if (slot != nullptr && *slot) {
+    (*slot)->cancel();
+  }
+  return 0;
+}
+
+int lua_stream_open_gc(lua_State *L) {
+  StreamOpenPtr *slot = stream_open_at(L, 1);
+  if (slot != nullptr) {
+    if (*slot) {
+      (*slot)->cancel();
+    }
+    std::destroy_at(slot);
+  }
+  return 0;
+}
+
+void ensure_stream_open_metatable(sol::state_view view) {
+  sol::table registry = view.registry();
+  const sol::object existing = registry.get<sol::object>(kStreamOpenMeta);
+  if (existing.get_type() == sol::type::table) {
+    return;
+  }
+  sol::table metatable = view.create_table();
+  metatable["await"] = &lua_stream_open_await;
+  metatable["cancel"] = &lua_stream_open_cancel;
+  metatable["__index"] = metatable;
+  metatable["__gc"] = &lua_stream_open_gc;
+  metatable["__metatable"] = std::string(kStreamOpenMeta);
+  registry[kStreamOpenMeta] = metatable;
+}
+
 } // namespace
 
 struct HttpModule::Impl {
@@ -200,12 +829,17 @@ struct HttpModule::Impl {
     std::mutex mutex;
     bool closed = false;
     std::size_t inflight = 0;
+    std::size_t max_pending = 32;
+    std::weak_ptr<HttpWorkerPool> stream_pool;
     std::vector<std::weak_ptr<PendingRequest>> requests;
+    std::vector<std::weak_ptr<PendingStreamOpen>> stream_opens;
   };
 
   explicit Impl(Options options)
       : options_(std::move(options)),
-        pool_(options_.worker_threads) {}
+        pool_(options_.worker_threads),
+        stream_pool_(
+            std::make_shared<HttpWorkerPool>(options_.stream_worker_threads)) {}
 
   ~Impl() {
     close();
@@ -221,6 +855,8 @@ struct HttpModule::Impl {
     state->owner = this;
     state->plugin_id = ctx.plugin_id;
     state->executor = ctx.executor;
+    state->max_pending = options_.max_pending_per_plugin;
+    state->stream_pool = stream_pool_;
     {
       std::lock_guard<std::mutex> lock(states_mutex_);
       if (states_.find(ctx.plugin_id) != states_.end()) {
@@ -232,11 +868,17 @@ struct HttpModule::Impl {
 
     sol::state_view lua = ctx.lua;
     ensure_pending_metatable(lua);
+    ensure_stream_open_metatable(lua);
     PluginState *raw = state.get();
     sol::table http = lua.create_table();
     http["request"] = [raw](sol::this_state ts,
                             sol::variadic_args args) -> sol::variadic_results {
       return lua_request(ts.lua_state(), raw, args);
+    };
+    http["open_stream"] =
+        [raw](sol::this_state ts,
+              sol::variadic_args args) -> sol::variadic_results {
+      return lua_open_stream(ts.lua_state(), raw, args);
     };
     host["http"] = http;
     return Status::success();
@@ -252,12 +894,14 @@ struct HttpModule::Impl {
       {
         std::lock_guard<std::mutex> lock(states_mutex_);
         const auto it = states_.find(ctx.plugin_id);
-        if (it == states_.end()) {
-          return;
+        if (it != states_.end()) {
+          state = it->second;
         }
-        state = it->second;
       }
-      cancel_state(*state);
+      if (state) {
+        cancel_state(*state);
+      }
+      cleanup_byte_io(ctx.lua);
     } catch (...) {
     }
   }
@@ -274,6 +918,9 @@ struct HttpModule::Impl {
       }
       for (auto &state : states) {
         cancel_state(*state);
+      }
+      if (stream_pool_) {
+        stream_pool_->stop();
       }
       pool_.stop();
     } catch (...) {
@@ -407,6 +1054,7 @@ struct HttpModule::Impl {
 
   void cancel_state(PluginState &state) noexcept {
     std::vector<PendingPtr> to_cancel;
+    std::vector<StreamOpenPtr> opens_to_cancel;
     {
       std::lock_guard<std::mutex> lock(state.mutex);
       state.closed = true;
@@ -416,8 +1064,17 @@ struct HttpModule::Impl {
         }
       }
       state.requests.clear();
+      for (auto &weak : state.stream_opens) {
+        if (auto pending = weak.lock()) {
+          opens_to_cancel.push_back(std::move(pending));
+        }
+      }
+      state.stream_opens.clear();
     }
     for (auto &pending : to_cancel) {
+      pending->cancel();
+    }
+    for (auto &pending : opens_to_cancel) {
       pending->cancel();
     }
   }
@@ -442,6 +1099,72 @@ struct HttpModule::Impl {
     sol::variadic_results out;
     out.push_back(sol::stack::pop<sol::object>(L));
     return out;
+  }
+
+  static sol::variadic_results stream_open_handle(lua_State *L,
+                                                  StreamOpenPtr pending) {
+    push_stream_open_handle(L, std::move(pending));
+    sol::variadic_results out;
+    out.push_back(sol::stack::pop<sol::object>(L));
+    return out;
+  }
+
+  static ByteIoSubmit
+  make_stream_reader_submit(const std::shared_ptr<PluginState> &state) {
+    std::weak_ptr<PluginState> weak_state = state;
+    return [weak_state](std::function<void()> task) -> bool {
+      auto locked = weak_state.lock();
+      if (!locked) {
+        return false;
+      }
+      std::shared_ptr<HttpWorkerPool> pool;
+      {
+        std::lock_guard<std::mutex> lock(locked->mutex);
+        if (locked->closed || !locked->executor ||
+            !locked->executor->alive()) {
+          return false;
+        }
+        if (locked->inflight >= locked->max_pending) {
+          return false;
+        }
+        ++locked->inflight;
+        pool = locked->stream_pool.lock();
+      }
+      if (!pool) {
+        std::lock_guard<std::mutex> lock(locked->mutex);
+        if (locked->inflight > 0) {
+          --locked->inflight;
+        }
+        return false;
+      }
+      bool submitted = false;
+      try {
+        submitted = pool->submit(
+            [weak_state, task = std::move(task)]() mutable {
+              try {
+                if (task) {
+                  task();
+                }
+              } catch (...) {
+              }
+              if (auto owner = weak_state.lock()) {
+                std::lock_guard<std::mutex> lock(owner->mutex);
+                if (owner->inflight > 0) {
+                  --owner->inflight;
+                }
+              }
+            });
+      } catch (...) {
+        submitted = false;
+      }
+      if (!submitted) {
+        std::lock_guard<std::mutex> lock(locked->mutex);
+        if (locked->inflight > 0) {
+          --locked->inflight;
+        }
+      }
+      return submitted;
+    };
   }
 
   static sol::variadic_results lua_request(lua_State *L, PluginState *raw,
@@ -555,8 +1278,7 @@ struct HttpModule::Impl {
       const bool closed =
           state->closed || !state->executor || !state->executor->alive();
       if (!closed) {
-        if (state->inflight >=
-            state->owner->options_.max_pending_per_plugin) {
+        if (state->inflight >= state->max_pending) {
           return reject_view(view, "rate_limited", "未完成的 HTTP 请求过多", true);
         }
         ++state->inflight;
@@ -618,8 +1340,180 @@ struct HttpModule::Impl {
     return request_handle(L, std::move(pending));
   }
 
+  static sol::variadic_results lua_open_stream(lua_State *L, PluginState *raw,
+                                               sol::variadic_args args) {
+    sol::state_view view(L);
+    if (raw == nullptr) {
+      return reject_view(view, "internal", "缺少插件状态");
+    }
+    if (args.size() < 1) {
+      return reject_view(view, "invalid_request",
+                         "http.open_stream 需要一个表参数");
+    }
+    const sol::object arg0 = args[0];
+    if (arg0.get_type() != sol::type::table) {
+      return reject_view(view, "invalid_request",
+                         "http.open_stream 需要一个表参数");
+    }
+    const sol::table spec = arg0.as<sol::table>();
+
+    const sol::object method_obj = spec.get<sol::object>("method");
+    if (method_obj.get_type() != sol::type::lua_nil) {
+      return reject_view(view, "invalid_request",
+                         "http.open_stream 仅支持 GET，不接受 method");
+    }
+    const sol::object body_obj = spec.get<sol::object>("body");
+    if (body_obj.get_type() != sol::type::lua_nil) {
+      return reject_view(view, "invalid_request",
+                         "http.open_stream 不接受 body");
+    }
+
+    OpenRequest request;
+
+    const sol::object url_obj = spec.get<sol::object>("url");
+    if (url_obj.get_type() != sol::type::string) {
+      return reject_view(view, "invalid_request", "url 必须是字符串");
+    }
+    request.url = url_obj.as<std::string>();
+    if (request.url.empty() || has_disallowed_url_char(request.url)) {
+      return reject_view(view, "invalid_request", "url 非法");
+    }
+    {
+      http_client::Url parsed;
+      if (!http_client::isHttpUrl(request.url) ||
+          !http_client::parseUrl(request.url, parsed) ||
+          parsed.host.empty()) {
+        return reject_view(view, "invalid_request",
+                           "url 必须是有效的 http/https URL");
+      }
+    }
+
+    const sol::object headers_obj = spec.get<sol::object>("headers");
+    if (headers_obj.get_type() == sol::type::lua_nil) {
+      // 未提供请求头。
+    } else if (headers_obj.get_type() != sol::type::table) {
+      return reject_view(view, "invalid_request", "headers 必须是表");
+    } else {
+      const sol::table headers = headers_obj.as<sol::table>();
+      for (const auto &entry : headers) {
+        const sol::object &key_obj = entry.first;
+        const sol::object &value_obj = entry.second;
+        if (key_obj.get_type() != sol::type::string ||
+            value_obj.get_type() != sol::type::string) {
+          return reject_view(view, "invalid_request",
+                             "headers 的键和值必须是字符串");
+        }
+        const std::string key = key_obj.as<std::string>();
+        const std::string value = value_obj.as<std::string>();
+        if (!valid_token(key)) {
+          return reject_view(view, "invalid_request", "请求头名称非法");
+        }
+        if (contains_crlf(value)) {
+          return reject_view(view, "invalid_request", "请求头值不能包含换行");
+        }
+        request.headers.push_back(key + ": " + value);
+      }
+    }
+
+    const sol::object timeout_obj = spec.get<sol::object>("timeout_ms");
+    if (timeout_obj.get_type() == sol::type::lua_nil) {
+      request.timeout_ms = 10000;
+    } else if (!sol::utility::is_integer(timeout_obj)) {
+      return reject_view(view, "invalid_request", "timeout_ms 必须是正整数");
+    } else {
+      const lua_Integer timeout = timeout_obj.as<lua_Integer>();
+      if (timeout <= 0) {
+        return reject_view(view, "invalid_request", "timeout_ms 必须是正整数");
+      }
+      request.timeout_ms = static_cast<std::int64_t>(timeout);
+    }
+
+    std::shared_ptr<PluginState> state;
+    try {
+      state = raw->shared_from_this();
+    } catch (...) {
+      return reject_view(view, "internal", "插件状态已失效");
+    }
+
+    bool accepted = false;
+    {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      const bool closed =
+          state->closed || !state->executor || !state->executor->alive();
+      if (!closed) {
+        if (state->inflight >= state->max_pending) {
+          return reject_view(view, "rate_limited", "未完成的 HTTP 请求过多", true);
+        }
+        ++state->inflight;
+        accepted = true;
+      }
+    }
+
+    if (!accepted) {
+      auto pending =
+          std::make_shared<PendingStreamOpen>(state->executor, nullptr,
+                                              ByteIoSubmit{});
+      pending->cancel();
+      return stream_open_handle(L, std::move(pending));
+    }
+
+    std::weak_ptr<PluginState> weak_state = state;
+    auto on_finish = [weak_state]() {
+      if (auto locked = weak_state.lock()) {
+        std::lock_guard<std::mutex> lock(locked->mutex);
+        if (locked->inflight > 0) {
+          --locked->inflight;
+        }
+      }
+    };
+    ByteIoSubmit reader_submit = make_stream_reader_submit(state);
+    StreamOpenPtr pending;
+    try {
+      pending = std::make_shared<PendingStreamOpen>(
+          state->executor, std::move(on_finish), std::move(reader_submit));
+    } catch (...) {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      if (state->inflight > 0) {
+        --state->inflight;
+      }
+      return reject_view(view, "internal", "创建流打开请求失败");
+    }
+    {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      state->stream_opens.erase(
+          std::remove_if(state->stream_opens.begin(), state->stream_opens.end(),
+                         [](const std::weak_ptr<PendingStreamOpen> &weak) {
+                           return weak.expired();
+                         }),
+          state->stream_opens.end());
+      state->stream_opens.push_back(pending);
+    }
+
+    bool submitted = false;
+    try {
+      if (auto pool = state->stream_pool.lock()) {
+        submitted = pool->submit(
+            [pending, request = std::move(request)]() mutable {
+              try {
+                execute_open(pending, std::move(request));
+              } catch (...) {
+                pending->fail("internal", "HTTP 请求失败", false);
+              }
+            });
+      }
+    } catch (...) {
+      submitted = false;
+    }
+    if (!submitted) {
+      pending->cancel();
+    }
+    state->executor->track(pending);
+    return stream_open_handle(L, std::move(pending));
+  }
+
   Options options_;
   HttpWorkerPool pool_;
+  std::shared_ptr<HttpWorkerPool> stream_pool_;
   std::mutex states_mutex_;
   std::map<std::string, std::shared_ptr<PluginState>> states_;
 };
