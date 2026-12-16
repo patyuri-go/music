@@ -9,9 +9,9 @@
 #include "plugin/plugin_host.h"
 
 #include "core/json_util.h"
+#include "plugin/json_convert.h"
 
 #include <sol/sol.hpp>
-#include <sol/utility/is_integer.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -35,9 +35,7 @@ namespace musicd::plugin {
 namespace {
 
 constexpr std::size_t kMaxManifestBytes = 1024 * 1024;
-constexpr std::size_t kMaxSettingsBytes = 1024 * 1024;
 constexpr std::size_t kMaxEntryBytes = 16 * 1024 * 1024;
-constexpr int kMaxJsonDepth = 128;
 
 struct PluginSpec {
   std::string id;
@@ -112,6 +110,26 @@ bool load_json_object(const std::filesystem::path &path, std::size_t limit,
   auto parsed = json_util::parse(text);
   if (!parsed || !parsed->isObject()) {
     error = "不是合法的 JSON 对象: " + path.string();
+    return false;
+  }
+  out = std::move(*parsed);
+  return true;
+}
+
+// settings.json 的顶层可以是任意合法 JSON 值（对象、数组、标量、null）。
+bool load_json_value(const std::filesystem::path &path, std::size_t limit,
+                     Json::Value &out, std::string &error) {
+  std::string text;
+  if (!read_file_limited(path, limit, text, error)) {
+    return false;
+  }
+  auto parsed = json_util::parse(text);
+  if (!parsed) {
+    error = "不是合法的 JSON: " + path.string();
+    return false;
+  }
+  if (!json_convert::json_depth_within_limit(*parsed)) {
+    error = "JSON 嵌套层级过深: " + path.string();
     return false;
   }
   out = std::move(*parsed);
@@ -220,8 +238,8 @@ ScanResult scan_plugins(const std::filesystem::path &root) {
     const auto settings_path = plugin_dir / "settings.json";
     if (std::filesystem::exists(settings_path, item_ec)) {
       std::string settings_error;
-      if (!load_json_object(settings_path, kMaxSettingsBytes, settings,
-                            settings_error)) {
+      if (!load_json_value(settings_path, kMaxSettingsBytes, settings,
+                           settings_error)) {
         scan.errors.push_back(label + ": settings: " + settings_error);
         continue;
       }
@@ -243,23 +261,6 @@ std::string take_lua_error(lua_State *L) {
   return out;
 }
 
-// sol2 没有 luaL_tolstring 的等价封装（需要 __tostring 元方法语义），
-// 这里集中保留这一处 raw 调用，供 host.log 与 JSON 数字键转换共用。
-std::string tostring_at(lua_State *L, int index) {
-  std::size_t length = 0;
-  const char *text = luaL_tolstring(L, index, &length);
-  std::string out = text != nullptr ? std::string(text, length) : std::string();
-  lua_pop(L, 1);
-  return out;
-}
-
-std::string tostring_object(lua_State *L, const sol::object &value) {
-  sol::stack::push(L, value);
-  const std::string out = tostring_at(L, -1);
-  sol::stack::pop<sol::object>(L);
-  return out;
-}
-
 bool open_sandbox(sol::state_view view) {
   view.open_libraries(sol::lib::base, sol::lib::string, sol::lib::table,
                       sol::lib::math, sol::lib::utf8);
@@ -274,153 +275,6 @@ bool open_sandbox(sol::state_view view) {
   return true;
 }
 
-sol::object json_to_lua(sol::state_view view, const Json::Value &value,
-                        int depth, std::string &error) {
-  lua_State *L = view.lua_state();
-  if (depth > kMaxJsonDepth) {
-    error = "JSON 嵌套层级过深";
-    return sol::object(L, sol::lua_nil);
-  }
-  switch (value.type()) {
-  case Json::nullValue:
-    return sol::object(L, sol::lua_nil);
-  case Json::booleanValue:
-    return sol::make_object(L, value.asBool());
-  case Json::intValue:
-    return sol::make_object(L, static_cast<lua_Integer>(value.asInt64()));
-  case Json::uintValue: {
-    const auto number = value.asUInt64();
-    if (number <= static_cast<Json::UInt64>(LUA_MAXINTEGER)) {
-      return sol::make_object(L, static_cast<lua_Integer>(number));
-    }
-    return sol::make_object(L, static_cast<double>(number));
-  }
-  case Json::realValue:
-    return sol::make_object(L, value.asDouble());
-  case Json::stringValue:
-    return sol::make_object(L, value.asString());
-  case Json::arrayValue: {
-    const auto size = value.size();
-    sol::table table = view.create_table(static_cast<int>(size), 0);
-    for (Json::ArrayIndex i = 0; i < size; ++i) {
-      const sol::object item = json_to_lua(view, value[i], depth + 1, error);
-      if (!error.empty()) {
-        return sol::object(L, sol::lua_nil);
-      }
-      table[static_cast<lua_Integer>(i) + 1] = item;
-    }
-    return table;
-  }
-  case Json::objectValue: {
-    const auto names = value.getMemberNames();
-    sol::table table = view.create_table(0, static_cast<int>(names.size()));
-    for (const auto &name : names) {
-      const sol::object item = json_to_lua(view, value[name], depth + 1, error);
-      if (!error.empty()) {
-        return sol::object(L, sol::lua_nil);
-      }
-      table[name] = item;
-    }
-    return table;
-  }
-  }
-  error = "未知的 JSON 类型";
-  return sol::object(L, sol::lua_nil);
-}
-
-bool lua_to_json(const sol::object &value, Json::Value &out, int depth,
-                 std::unordered_set<const void *> &seen, std::string &error) {
-  if (depth > kMaxJsonDepth) {
-    error = "Lua 表嵌套层级过深";
-    return false;
-  }
-  switch (value.get_type()) {
-  case sol::type::lua_nil:
-    out = Json::Value();
-    return true;
-  case sol::type::boolean:
-    out = Json::Value(value.as<bool>());
-    return true;
-  case sol::type::number:
-    if (sol::utility::is_integer(value)) {
-      out = Json::Value(static_cast<Json::Int64>(value.as<lua_Integer>()));
-    } else {
-      out = Json::Value(static_cast<double>(value.as<double>()));
-    }
-    return true;
-  case sol::type::string:
-    out = Json::Value(value.as<std::string>());
-    return true;
-  case sol::type::table: {
-    const void *identity = value.pointer();
-    if (!seen.insert(identity).second) {
-      error = "Lua 表存在循环引用";
-      return false;
-    }
-    const sol::table table = value.as<sol::table>();
-
-    bool all_integer_keys = true;
-    lua_Integer count = 0;
-    lua_Integer maximum = 0;
-    for (const auto &entry : table) {
-      const sol::object &key = entry.first;
-      if (key.get_type() == sol::type::number &&
-          sol::utility::is_integer(key)) {
-        const lua_Integer number = key.as<lua_Integer>();
-        if (number <= 0) {
-          all_integer_keys = false;
-        }
-        ++count;
-        if (number > maximum) {
-          maximum = number;
-        }
-      } else {
-        all_integer_keys = false;
-      }
-    }
-
-    if (all_integer_keys && count == maximum && maximum > 0) {
-      out = Json::Value(Json::arrayValue);
-      for (lua_Integer i = 1; i <= maximum; ++i) {
-        const sol::object item_object = table.get<sol::object>(i);
-        Json::Value item;
-        if (!lua_to_json(item_object, item, depth + 1, seen, error)) {
-          seen.erase(identity);
-          return false;
-        }
-        out.append(std::move(item));
-      }
-    } else {
-      out = Json::Value(Json::objectValue);
-      for (const auto &entry : table) {
-        const sol::object &key = entry.first;
-        std::string key_name;
-        if (key.get_type() == sol::type::string) {
-          key_name = key.as<std::string>();
-        } else if (key.get_type() == sol::type::number) {
-          key_name = tostring_object(value.lua_state(), key);
-        } else {
-          error = "Lua 表的键必须是字符串或数字";
-          seen.erase(identity);
-          return false;
-        }
-        Json::Value item;
-        if (!lua_to_json(entry.second, item, depth + 1, seen, error)) {
-          seen.erase(identity);
-          return false;
-        }
-        out[key_name] = std::move(item);
-      }
-    }
-    seen.erase(identity);
-    return true;
-  }
-  default:
-    error = "Lua 值无法转换为 JSON";
-    return false;
-  }
-}
-
 sol::table create_host_table(sol::state_view view, const std::string &plugin_id) {
   lua_State *L = view.lua_state();
   sol::table host = view.create_table();
@@ -428,7 +282,7 @@ sol::table create_host_table(sol::state_view view, const std::string &plugin_id)
   const auto make_log = [plugin_id](const char *level) {
     return [plugin_id, level](sol::this_state ts) {
       std::cerr << "[plugin:" << plugin_id << "] [" << level << "] "
-                << tostring_at(ts.lua_state(), 1) << "\n";
+                << json_convert::tostring_at(ts.lua_state(), 1) << "\n";
     };
   };
 
@@ -472,7 +326,7 @@ sol::table create_host_table(sol::state_view view, const std::string &plugin_id)
       return out;
     }
     std::string error;
-    sol::object value = json_to_lua(sol::state_view(state), *parsed, 0, error);
+    sol::object value = json_convert::json_to_lua(sol::state_view(state), *parsed, 0, error);
     if (!error.empty()) {
       out.push_back(sol::object(state, sol::lua_nil));
       out.push_back(sol::make_object(state, error));
@@ -495,7 +349,7 @@ sol::table create_host_table(sol::state_view view, const std::string &plugin_id)
     std::unordered_set<const void *> seen;
     std::string error;
     const sol::object input = args[0];
-    if (!lua_to_json(input, value, 0, seen, error)) {
+    if (!json_convert::lua_to_json(input, value, 0, seen, error)) {
       out.push_back(sol::object(state, sol::lua_nil));
       out.push_back(sol::make_object(state, error));
       return out;
@@ -697,7 +551,7 @@ private:
 
   PluginModuleContext context() const {
     return PluginModuleContext{spec_.id, spec_.directory, sol::state_view(lua_),
-                               host_table_, executor_};
+                               host_table_, executor_, spec_.settings};
   }
 
   // Executor::track 的落点。只允许 runner 线程调用。
@@ -1284,7 +1138,7 @@ private:
     Coroutine *call = new_coroutine();
 
     const sol::object setup_fn = view["setup"];
-    const sol::object settings = json_to_lua(view, spec_.settings, 0, error);
+    const sol::object settings = json_convert::json_to_lua(view, spec_.settings, 0, error);
     if (!error.empty()) {
       lua_settop(lua_, stack_top);
       release_coroutine(*call);

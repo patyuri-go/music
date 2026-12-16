@@ -25,6 +25,7 @@
 #include "plugin/http/http_module.h"
 #include "plugin/media/media_library_module.h"
 #include "plugin/plugin_host.h"
+#include "plugin/settings/settings_module.h"
 
 
 #include <algorithm>
@@ -670,6 +671,8 @@ int main(int argc, char *argv[]) {
                 std::move(registry)));
         plugin_options.modules.push_back(
             std::make_shared<musicd::plugin::HttpModule>());
+        plugin_options.modules.push_back(
+            std::make_shared<musicd::plugin::SettingsModule>());
         plugin_host = std::make_unique<musicd::plugin::PluginHost>(
             std::move(plugin_options));
 

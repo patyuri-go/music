@@ -279,6 +279,7 @@ target_link_libraries(runtime
 
 musicd_component(plugin plugin
   ./src/plugin/src/plugin_host.cpp
+  ./src/plugin/src/json_convert.cpp
 )
 target_link_libraries(plugin
   PUBLIC musicd::core sol2::sol2
@@ -306,6 +307,15 @@ musicd_component(plugin_http plugin/http
 )
 target_link_libraries(plugin_http
   PUBLIC musicd::plugin musicd::net sol2::sol2
+  PRIVATE unofficial::lua::lua
+)
+
+# 配置扩展：向插件注入 host.settings（读写插件目录下 settings.json）。
+musicd_component(plugin_settings plugin/settings
+  ./src/plugin/settings/src/settings_module.cpp
+)
+target_link_libraries(plugin_settings
+  PUBLIC musicd::plugin sol2::sol2
   PRIVATE unofficial::lua::lua
 )
 
@@ -374,6 +384,7 @@ target_link_libraries(musicd PRIVATE
   musicd::plugin
   musicd::plugin_media
   musicd::plugin_http
+  musicd::plugin_settings
   Drogon::Drogon
   JsonCpp::JsonCpp
   SOCI::SOCI

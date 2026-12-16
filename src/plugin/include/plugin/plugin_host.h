@@ -3,8 +3,10 @@
 
 #include "core/error.h"
 
+#include <json/json.h>
 #include <sol/sol.hpp>
 
+#include <cstddef>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -12,6 +14,9 @@
 #include <vector>
 
 namespace musicd::plugin {
+
+// settings.json 的最大读写字节数（初始加载与 host.settings 共用）。
+inline constexpr std::size_t kMaxSettingsBytes = 1024 * 1024;
 
 // 一次异步等待。核心只关心“是否就绪 / 如何把结果压栈 / 如何取消”，
 // 具体请求类型（HTTP、未来的其他 IO）由扩展模块实现。
@@ -79,16 +84,19 @@ public:
 struct PluginModuleContext {
   PluginModuleContext(std::string plugin_id_, std::filesystem::path directory_,
                       sol::state_view lua_, sol::table host_table_,
-                      std::shared_ptr<PluginExecutor> executor_)
+                      std::shared_ptr<PluginExecutor> executor_,
+                      Json::Value settings_ = Json::Value(Json::objectValue))
       : plugin_id(std::move(plugin_id_)), directory(std::move(directory_)),
         lua(std::move(lua_)), host_table(std::move(host_table_)),
-        executor(std::move(executor_)) {}
+        executor(std::move(executor_)), settings(std::move(settings_)) {}
 
   std::string plugin_id;                  // manifest.id
   std::filesystem::path directory;        // 插件目录
   sol::state_view lua;                    // 插件自己的 Lua 状态
   sol::table host_table;                  // 传给 setup 的 host 表
   std::shared_ptr<PluginExecutor> executor;
+  // 扫描阶段读到的初始 settings.json 副本（缺失为 {}），与 setup 参数同源。
+  Json::Value settings;
 };
 
 // 宿主扩展点。核心只负责生命周期；媒体库、HTTP 等能力由模块注入。

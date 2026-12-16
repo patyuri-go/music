@@ -45,6 +45,7 @@
 #include "net/http_transport.h"
 #include "playlist/playlist.h"
 #include "plugin/plugin_host.h"
+#include "plugin/settings/settings_module.h"
 #include "protocol/error.h"
 #include "protocol/jellyfin/problem.h"
 #include "protocol/protocol.h"
