@@ -9,6 +9,7 @@
 #include "media/library.h"
 #include "media/registry.h"
 #include "plugin/byte_io.h"
+#include "plugin/media/lua_library.h"
 #include "plugin/media/media_library_module.h"
 #include "plugin/plugin_host.h"
 
@@ -1103,14 +1104,19 @@ end
 
 namespace {
 
+using media_library::ArtworkBytes;
+using media_library::ArtworkProvider;
+using media_library::ArtworkRef;
 using media_library::CallContext;
 using media_library::EntityType;
 using media_library::RequestCancel;
 using media_library::ResolvedStream;
 using media_library::RestrictionCode;
+using media_library::SourceRef;
 using media_library::StreamIntent;
 using media_library::StreamResolver;
 using media_library::TrackRef;
+using musicd::plugin::LuaLibrary;
 using musicd::Error;
 using musicd::ErrorCode;
 using musicd::Status;
@@ -1132,6 +1138,25 @@ std::string stream_plugin(const std::string &callback_body) {
          "    id = \"lua-stream\",\n"
          "    capabilities = { \"stream_resolve\" },\n"
          "    resolve_playback = resolve_playback,\n"
+         "  })\n"
+         "  if not ok then return false, tostring(err) end\n"
+         "end\n";
+}
+
+std::string artwork_plugin(const std::string &provider_body,
+                           const std::string &location_body) {
+  return "function setup(host, settings)\n"
+         "  local function get_artwork(owner, ctx)\n" +
+         provider_body +
+         "\n  end\n"
+         "  local function artwork_location(ref, intent, ctx)\n" +
+         location_body +
+         "\n  end\n"
+         "  local ok, err = host.register_library({\n"
+         "    id = \"lua-artwork\",\n"
+         "    capabilities = { \"artwork_read\" },\n"
+         "    get_artwork = get_artwork,\n"
+         "    artwork_location = artwork_location,\n"
          "  })\n"
          "  if not ok then return false, tostring(err) end\n"
          "end\n";
@@ -1195,6 +1220,26 @@ public:
   Status prepare() override { return Status::success(); }
 };
 
+class AbortTrackingReader final : public IByteReader,
+                                  public IStreamMetadata {
+public:
+  static std::atomic<int> aborted;
+  musicd::Result<std::size_t, ByteIoError> read(ByteSpan) override {
+    return musicd::Result<std::size_t, ByteIoError>::success(0);
+  }
+  StreamInfo info() const override {
+    StreamInfo info;
+    info.mime_type = "image/abort";
+    info.size_bytes = 1;
+    info.seekable = false;
+    return info;
+  }
+  Status prepare() override { return Status::success(); }
+  void abort() noexcept override { aborted.fetch_add(1); }
+};
+
+std::atomic<int> AbortTrackingReader::aborted{0};
+
 class TestReaderModule final : public PluginHostModule {
 public:
   Status install(const PluginModuleContext &ctx) override {
@@ -1222,6 +1267,11 @@ public:
       return wrap_byte_reader(sol::state_view(ts), executor,
                               std::make_unique<PendingReader>(),
                               std::move(submit));
+    };
+    host["abort_tracking_reader"] =
+        [executor](sol::this_state ts) -> sol::object {
+      return wrap_byte_reader(sol::state_view(ts), executor,
+                              std::make_unique<AbortTrackingReader>());
     };
     return Status::success();
   }
@@ -1650,6 +1700,530 @@ TEST(PluginMediaModuleTest, StreamResolveOpenStreamReaderValidation) {
   EXPECT_NE(closed_reader.error().message.find("已关闭"), std::string::npos);
   EXPECT_EQ(closed_reader.error().library_id, "lua-stream");
   EXPECT_EQ(closed_reader.error().capability, "stream_resolve");
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest,
+     ArtworkReadRequiresBothCallbacksAndRegistersCapabilities) {
+  TempTree tree;
+  tree.add_plugin("01-good", "good", artwork_plugin(R"(
+    return { owner = owner, kind = "primary", width = 300, height = 200 }
+  )", R"(
+    return { metadata = {} }
+  )"));
+  tree.add_plugin("02-no-provider", "bad-provider", R"(
+function setup(host, settings)
+  local ok, err = host.register_library({
+    id = "missing-provider",
+    capabilities = { "artwork_read" },
+    artwork_location = function(ref, intent, ctx) return { metadata = {} } end,
+  })
+  if not ok then return false, tostring(err) end
+end
+)");
+  tree.add_plugin("03-no-bytes", "bad-bytes", R"(
+function setup(host, settings)
+  local ok, err = host.register_library({
+    id = "missing-bytes",
+    capabilities = { "artwork_read" },
+    get_artwork = function(owner, ctx) return { owner = owner } end,
+  })
+  if not ok then return false, tostring(err) end
+end
+)");
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  ASSERT_EQ(result.value().plugins.size(), 1u);
+  ASSERT_EQ(result.value().errors.size(), 2u);
+  EXPECT_TRUE(has_error_containing(result.value(), "get_artwork"))
+      << result.value().errors[0];
+  EXPECT_TRUE(has_error_containing(result.value(), "artwork_location"))
+      << result.value().errors[1];
+  EXPECT_FALSE(registry->find("missing-provider").has_value());
+  EXPECT_FALSE(registry->find("missing-bytes").has_value());
+
+  auto library = registry->library("lua-artwork");
+  ASSERT_NE(library, nullptr);
+  auto capabilities = library->capabilities();
+  auto artwork_capability = capabilities.find(CapabilityId::ArtworkRead);
+  ASSERT_TRUE(artwork_capability.has_value());
+  EXPECT_TRUE(artwork_capability->get().supported);
+  EXPECT_TRUE(artwork_capability->get().available);
+  EXPECT_TRUE(library->capability<ArtworkProvider>().has_value());
+  EXPECT_TRUE(library->capability<ArtworkBytes>().has_value());
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, ArtworkProviderReturnsRefAndValidatesOwner) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo", artwork_plugin(R"(
+    if owner.entity_id == "track-1" then
+      return {
+        owner = { library_id = "lua-artwork", entity_type = "album", entity_id = "album-1" },
+        kind = "",
+        width = 300,
+        height = 200,
+      }
+    end
+    if owner.entity_id == "default-kind" then
+      return { owner = owner }
+    end
+    if owner.entity_id == "missing" then
+      return nil, { code = "not_found", message = "no cover" }
+    end
+    if owner.entity_id == "bare-nil" then
+      return nil
+    end
+    if owner.entity_id == "bad-owner" then
+      return { owner = { library_id = "other", entity_type = "album", entity_id = "x" } }
+    end
+    if owner.entity_id == "non-table" then
+      return "bad"
+    end
+    return { owner = owner }
+  )", R"(
+    return { metadata = {} }
+  )"));
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  auto library = registry->library("lua-artwork");
+  ASSERT_NE(library, nullptr);
+  auto provider_opt = library->capability<ArtworkProvider>();
+  ASSERT_TRUE(provider_opt.has_value());
+  auto &provider = provider_opt->get();
+
+  CallContext ctx;
+  ctx.cancel = std::make_shared<RequestCancel>();
+
+  auto normalized = provider.get_artwork(
+      SourceRef{"lua-artwork", EntityType::Track, "track-1"}, ctx);
+  ASSERT_TRUE(normalized.ok());
+  EXPECT_EQ(normalized.value().owner.library_id, "lua-artwork");
+  EXPECT_EQ(normalized.value().owner.entity_type, EntityType::Album);
+  EXPECT_EQ(normalized.value().owner.entity_id, "album-1");
+  EXPECT_EQ(normalized.value().kind, "primary");
+  ASSERT_TRUE(normalized.value().width.has_value());
+  ASSERT_TRUE(normalized.value().height.has_value());
+  EXPECT_EQ(*normalized.value().width, 300);
+  EXPECT_EQ(*normalized.value().height, 200);
+
+  auto default_kind = provider.get_artwork(
+      SourceRef{"lua-artwork", EntityType::Artist, "default-kind"}, ctx);
+  ASSERT_TRUE(default_kind.ok());
+  EXPECT_EQ(default_kind.value().kind, "primary");
+  EXPECT_FALSE(default_kind.value().width.has_value());
+  EXPECT_FALSE(default_kind.value().height.has_value());
+
+  auto missing = provider.get_artwork(
+      SourceRef{"lua-artwork", EntityType::Album, "missing"}, ctx);
+  ASSERT_FALSE(missing.ok());
+  EXPECT_EQ(missing.error().code, ErrorCode::NotFound);
+  EXPECT_EQ(missing.error().message, "no cover");
+  EXPECT_EQ(missing.error().library_id, "lua-artwork");
+  EXPECT_EQ(missing.error().capability, "artwork_read");
+
+  auto bare_nil = provider.get_artwork(
+      SourceRef{"lua-artwork", EntityType::Album, "bare-nil"}, ctx);
+  ASSERT_FALSE(bare_nil.ok());
+  EXPECT_EQ(bare_nil.error().code, ErrorCode::InvalidRequest);
+  EXPECT_EQ(bare_nil.error().library_id, "lua-artwork");
+  EXPECT_EQ(bare_nil.error().capability, "artwork_read");
+
+  auto bad_owner = provider.get_artwork(
+      SourceRef{"lua-artwork", EntityType::Album, "bad-owner"}, ctx);
+  ASSERT_FALSE(bad_owner.ok());
+  EXPECT_EQ(bad_owner.error().code, ErrorCode::InvalidRequest);
+  EXPECT_EQ(bad_owner.error().library_id, "lua-artwork");
+  EXPECT_EQ(bad_owner.error().capability, "artwork_read");
+
+  auto non_table = provider.get_artwork(
+      SourceRef{"lua-artwork", EntityType::Album, "non-table"}, ctx);
+  ASSERT_FALSE(non_table.ok());
+  EXPECT_EQ(non_table.error().code, ErrorCode::InvalidRequest);
+  EXPECT_EQ(non_table.error().library_id, "lua-artwork");
+  EXPECT_EQ(non_table.error().capability, "artwork_read");
+
+  auto foreign = provider.get_artwork(
+      SourceRef{"other", EntityType::Track, "track-1"}, ctx);
+  ASSERT_FALSE(foreign.ok());
+  EXPECT_EQ(foreign.error().code, ErrorCode::InvalidRequest);
+  EXPECT_EQ(foreign.error().library_id, "lua-artwork");
+  EXPECT_EQ(foreign.error().capability, "artwork_read");
+
+  auto empty_id = provider.get_artwork(
+      SourceRef{"lua-artwork", EntityType::Album, ""}, ctx);
+  ASSERT_FALSE(empty_id.ok());
+  EXPECT_EQ(empty_id.error().code, ErrorCode::InvalidRequest);
+  EXPECT_EQ(empty_id.error().library_id, "lua-artwork");
+  EXPECT_EQ(empty_id.error().capability, "artwork_read");
+
+  CallContext stopped;
+  stopped.cancel = std::make_shared<RequestCancel>();
+  stopped.cancel->cancel(media_library::StopReason::ClientGone);
+  auto cancelled = provider.get_artwork(
+      SourceRef{"lua-artwork", EntityType::Track, "track-1"}, stopped);
+  ASSERT_FALSE(cancelled.ok());
+  EXPECT_EQ(cancelled.error().code, ErrorCode::Cancelled);
+  EXPECT_EQ(cancelled.error().message, "client disconnected");
+  EXPECT_EQ(cancelled.error().library_id, "lua-artwork");
+  EXPECT_EQ(cancelled.error().capability, "artwork_read");
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, ArtworkLocationMetadataOnlyDefaultsAndContract) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo", artwork_plugin(R"(
+    return { owner = owner }
+  )", R"(
+    if intent ~= "metadata_only" then
+      return nil, { code = "invalid_request", message = "unexpected intent " .. tostring(intent) }
+    end
+    if ref.owner.entity_id == "fields" then
+      if ref.kind ~= "primary" or ref.width ~= 300 or ref.height ~= 200 then
+        return nil, { code = "invalid_request", message = "bad artwork table" }
+      end
+      return {
+        metadata = {
+          mime_type = "image/png",
+          size_bytes = 123,
+          seekable = false,
+          etag = "etag-1",
+          bitrate_kbps = 64,
+          quality = "lossless",
+          restrictions = { { code = "auth_required", message = "login" } },
+        },
+      }
+    end
+    if ref.owner.entity_id == "defaults" then
+      return { metadata = {} }
+    end
+    if ref.owner.entity_id == "with-reader" then
+      return { metadata = {}, reader = host.bytes.reader("x") }
+    end
+    if ref.owner.entity_id == "missing-metadata" then
+      return {}
+    end
+    if ref.owner.entity_id == "bad-size" then
+      return { metadata = { size_bytes = -2 } }
+    end
+    if ref.owner.entity_id == "script-error" then
+      return nil, { code = "provider_unavailable", message = "upstream unavailable", retryable = true }
+    end
+    return nil, { code = "invalid_request", message = "unknown case" }
+  )"));
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  auto library = registry->library("lua-artwork");
+  ASSERT_NE(library, nullptr);
+  auto bytes_opt = library->capability<ArtworkBytes>();
+  ASSERT_TRUE(bytes_opt.has_value());
+  auto &bytes = bytes_opt->get();
+
+  CallContext ctx;
+  ctx.cancel = std::make_shared<RequestCancel>();
+
+  ArtworkRef fields_ref;
+  fields_ref.owner = SourceRef{"lua-artwork", EntityType::Album, "fields"};
+  fields_ref.kind = "primary";
+  fields_ref.width = 300;
+  fields_ref.height = 200;
+  auto fields = bytes.artwork_location(fields_ref, StreamIntent::MetadataOnly, ctx);
+  ASSERT_TRUE(fields.ok());
+  EXPECT_EQ(fields.value().metadata.owner, fields_ref.owner);
+  EXPECT_EQ(fields.value().metadata.mime_type, "image/png");
+  EXPECT_EQ(fields.value().metadata.size_bytes, 123);
+  EXPECT_FALSE(fields.value().metadata.seekable);
+  ASSERT_TRUE(fields.value().metadata.etag.has_value());
+  EXPECT_EQ(*fields.value().metadata.etag, "etag-1");
+  EXPECT_EQ(fields.value().metadata.bitrate_kbps, 0);
+  EXPECT_TRUE(fields.value().metadata.quality.empty());
+  EXPECT_TRUE(fields.value().metadata.restrictions.empty());
+  EXPECT_EQ(fields.value().stream, nullptr);
+
+  ArtworkRef defaults_ref;
+  defaults_ref.owner = SourceRef{"lua-artwork", EntityType::Artist, "defaults"};
+  defaults_ref.kind = "primary";
+  auto defaults =
+      bytes.artwork_location(defaults_ref, StreamIntent::MetadataOnly, ctx);
+  ASSERT_TRUE(defaults.ok());
+  EXPECT_EQ(defaults.value().metadata.owner, defaults_ref.owner);
+  EXPECT_EQ(defaults.value().metadata.mime_type, "image/jpeg");
+  EXPECT_EQ(defaults.value().metadata.size_bytes, -1);
+  EXPECT_FALSE(defaults.value().metadata.seekable);
+  EXPECT_FALSE(defaults.value().metadata.etag.has_value());
+  EXPECT_EQ(defaults.value().stream, nullptr);
+
+  auto with_reader = bytes.artwork_location(
+      ArtworkRef{SourceRef{"lua-artwork", EntityType::Album, "with-reader"},
+                 "primary", std::nullopt, std::nullopt},
+      StreamIntent::MetadataOnly, ctx);
+  ASSERT_FALSE(with_reader.ok());
+  EXPECT_EQ(with_reader.error().code, ErrorCode::InvalidRequest);
+  EXPECT_EQ(with_reader.error().library_id, "lua-artwork");
+  EXPECT_EQ(with_reader.error().capability, "artwork_read");
+
+  auto missing_metadata = bytes.artwork_location(
+      ArtworkRef{
+          SourceRef{"lua-artwork", EntityType::Album, "missing-metadata"},
+          "primary", std::nullopt, std::nullopt},
+      StreamIntent::MetadataOnly, ctx);
+  ASSERT_FALSE(missing_metadata.ok());
+  EXPECT_EQ(missing_metadata.error().code, ErrorCode::InvalidRequest);
+  EXPECT_EQ(missing_metadata.error().library_id, "lua-artwork");
+  EXPECT_EQ(missing_metadata.error().capability, "artwork_read");
+
+  auto bad_size = bytes.artwork_location(
+      ArtworkRef{SourceRef{"lua-artwork", EntityType::Album, "bad-size"},
+                 "primary", std::nullopt, std::nullopt},
+      StreamIntent::MetadataOnly, ctx);
+  ASSERT_FALSE(bad_size.ok());
+  EXPECT_EQ(bad_size.error().code, ErrorCode::InvalidRequest);
+  EXPECT_EQ(bad_size.error().library_id, "lua-artwork");
+  EXPECT_EQ(bad_size.error().capability, "artwork_read");
+
+  auto script_error = bytes.artwork_location(
+      ArtworkRef{SourceRef{"lua-artwork", EntityType::Album, "script-error"},
+                 "primary", std::nullopt, std::nullopt},
+      StreamIntent::MetadataOnly, ctx);
+  ASSERT_FALSE(script_error.ok());
+  EXPECT_EQ(script_error.error().code, ErrorCode::ProviderUnavailable);
+  EXPECT_EQ(script_error.error().message, "upstream unavailable");
+  EXPECT_TRUE(script_error.error().retryable);
+  EXPECT_EQ(script_error.error().library_id, "lua-artwork");
+  EXPECT_EQ(script_error.error().capability, "artwork_read");
+
+  auto foreign = bytes.artwork_location(
+      ArtworkRef{SourceRef{"other", EntityType::Album, "fields"}, "primary",
+                 std::nullopt, std::nullopt},
+      StreamIntent::MetadataOnly, ctx);
+  ASSERT_FALSE(foreign.ok());
+  EXPECT_EQ(foreign.error().code, ErrorCode::InvalidRequest);
+  EXPECT_EQ(foreign.error().library_id, "lua-artwork");
+  EXPECT_EQ(foreign.error().capability, "artwork_read");
+
+  CallContext stopped;
+  stopped.cancel = std::make_shared<RequestCancel>();
+  stopped.cancel->cancel(media_library::StopReason::ClientGone);
+  auto cancelled = bytes.artwork_location(
+      fields_ref, StreamIntent::MetadataOnly, stopped);
+  ASSERT_FALSE(cancelled.ok());
+  EXPECT_EQ(cancelled.error().code, ErrorCode::Cancelled);
+  EXPECT_EQ(cancelled.error().message, "client disconnected");
+  EXPECT_EQ(cancelled.error().library_id, "lua-artwork");
+  EXPECT_EQ(cancelled.error().capability, "artwork_read");
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, ArtworkLocationOpenStreamTransfersReaderAndValidates) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo", artwork_plugin(R"(
+    return { owner = owner }
+  )", R"(
+    if intent ~= "open_stream" then
+      return nil, { code = "invalid_request", message = "unexpected intent" }
+    end
+    local id = ref.owner.entity_id
+    if id == "reader" then
+      return {
+        metadata = { mime_type = "image/webp" },
+        reader = host.bytes.reader("hello"),
+      }
+    end
+    if id == "reader-info" then
+      return { metadata = {}, reader = host.non_seekable_reader() }
+    end
+    if id == "plain" then
+      return { metadata = {}, reader = host.plain_reader() }
+    end
+    if id == "fail-prepare" then
+      return { metadata = {}, reader = host.failing_prepare_reader() }
+    end
+    if id == "seek-true" then
+      return { metadata = { seekable = true }, reader = host.non_seekable_reader() }
+    end
+    if id == "abort-seek" then
+      return { metadata = { seekable = true }, reader = host.abort_tracking_reader() }
+    end
+    if id == "bad-reader" then
+      return { metadata = {}, reader = 42 }
+    end
+    if id == "missing-reader" then
+      return { metadata = {} }
+    end
+    if id == "closed-reader" then
+      local reader = host.bytes.reader("x")
+      reader:close()
+      return { metadata = {}, reader = reader }
+    end
+    if id == "script-error" then
+      return nil, { code = "provider_unavailable", message = "upstream unavailable", retryable = true }
+    end
+    return nil, { code = "invalid_request", message = "unknown case" }
+  )"));
+  auto registry = media_library::make_library_registry();
+  PluginHost host(stream_host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  auto library = registry->library("lua-artwork");
+  ASSERT_NE(library, nullptr);
+  auto bytes_opt = library->capability<ArtworkBytes>();
+  ASSERT_TRUE(bytes_opt.has_value());
+  auto &bytes = bytes_opt->get();
+  CallContext ctx;
+  ctx.cancel = std::make_shared<RequestCancel>();
+
+  AbortTrackingReader::aborted.store(0);
+  auto resolve = [&](const std::string &id) {
+    ArtworkRef ref;
+    ref.owner = SourceRef{"lua-artwork", EntityType::Album, id};
+    ref.kind = "primary";
+    return bytes.artwork_location(ref, StreamIntent::OpenStream, ctx);
+  };
+
+  auto reader_result = resolve("reader");
+  ASSERT_TRUE(reader_result.ok());
+  const auto &reader_metadata = reader_result.value().metadata;
+  EXPECT_EQ(reader_metadata.owner.entity_id, "reader");
+  EXPECT_EQ(reader_metadata.mime_type, "image/webp");
+  EXPECT_EQ(reader_metadata.size_bytes, 5);
+  EXPECT_TRUE(reader_metadata.seekable);
+  EXPECT_FALSE(reader_metadata.etag.has_value());
+  ASSERT_NE(reader_result.value().stream, nullptr);
+  std::byte buffer[16];
+  auto first = reader_result.value().stream->read(ByteSpan(buffer, sizeof(buffer)));
+  ASSERT_TRUE(first.ok());
+  ASSERT_EQ(first.value(), 5u);
+  EXPECT_EQ(std::string(reinterpret_cast<const char *>(buffer), first.value()),
+            "hello");
+  auto *seekable = musicd::io::as_seekable(reader_result.value().stream.get());
+  ASSERT_NE(seekable, nullptr);
+  ASSERT_TRUE(seekable->seek(0).ok());
+  auto second = reader_result.value().stream->read(ByteSpan(buffer, sizeof(buffer)));
+  ASSERT_TRUE(second.ok());
+  ASSERT_EQ(second.value(), 5u);
+  EXPECT_EQ(std::string(reinterpret_cast<const char *>(buffer), second.value()),
+            "hello");
+  reader_result.value().stream.reset();
+
+  auto reader_info = resolve("reader-info");
+  ASSERT_TRUE(reader_info.ok());
+  EXPECT_EQ(reader_info.value().metadata.mime_type, "audio/nonseek");
+  EXPECT_EQ(reader_info.value().metadata.size_bytes, 7);
+  EXPECT_FALSE(reader_info.value().metadata.seekable);
+  ASSERT_TRUE(reader_info.value().metadata.etag.has_value());
+  EXPECT_EQ(*reader_info.value().metadata.etag, "etag-1");
+  EXPECT_NE(reader_info.value().stream, nullptr);
+
+  auto plain = resolve("plain");
+  ASSERT_FALSE(plain.ok());
+  EXPECT_EQ(plain.error().code, ErrorCode::Internal);
+  EXPECT_NE(plain.error().message.find("流元数据"), std::string::npos);
+  EXPECT_EQ(plain.error().library_id, "lua-artwork");
+  EXPECT_EQ(plain.error().capability, "artwork_read");
+
+  auto fail_prepare = resolve("fail-prepare");
+  ASSERT_FALSE(fail_prepare.ok());
+  EXPECT_EQ(fail_prepare.error().code, ErrorCode::ProviderUnavailable);
+  EXPECT_EQ(fail_prepare.error().message, "upstream down");
+  EXPECT_TRUE(fail_prepare.error().retryable);
+  EXPECT_EQ(fail_prepare.error().library_id, "lua-artwork");
+  EXPECT_EQ(fail_prepare.error().capability, "artwork_read");
+
+  auto seek_true = resolve("seek-true");
+  ASSERT_FALSE(seek_true.ok());
+  EXPECT_EQ(seek_true.error().code, ErrorCode::Internal);
+  EXPECT_NE(seek_true.error().message.find("seek"), std::string::npos);
+  EXPECT_EQ(seek_true.error().library_id, "lua-artwork");
+  EXPECT_EQ(seek_true.error().capability, "artwork_read");
+
+  auto abort_seek = resolve("abort-seek");
+  ASSERT_FALSE(abort_seek.ok());
+  EXPECT_EQ(abort_seek.error().code, ErrorCode::Internal);
+  EXPECT_NE(abort_seek.error().message.find("seek"), std::string::npos);
+  EXPECT_EQ(abort_seek.error().library_id, "lua-artwork");
+  EXPECT_EQ(abort_seek.error().capability, "artwork_read");
+  EXPECT_EQ(AbortTrackingReader::aborted.load(), 1);
+
+  auto bad_reader = resolve("bad-reader");
+  ASSERT_FALSE(bad_reader.ok());
+  EXPECT_EQ(bad_reader.error().code, ErrorCode::InvalidRequest);
+  EXPECT_EQ(bad_reader.error().library_id, "lua-artwork");
+  EXPECT_EQ(bad_reader.error().capability, "artwork_read");
+
+  auto missing_reader = resolve("missing-reader");
+  ASSERT_FALSE(missing_reader.ok());
+  EXPECT_EQ(missing_reader.error().code, ErrorCode::InvalidRequest);
+  EXPECT_EQ(missing_reader.error().library_id, "lua-artwork");
+  EXPECT_EQ(missing_reader.error().capability, "artwork_read");
+
+  auto closed_reader = resolve("closed-reader");
+  ASSERT_FALSE(closed_reader.ok());
+  EXPECT_EQ(closed_reader.error().code, ErrorCode::InvalidRequest);
+  EXPECT_NE(closed_reader.error().message.find("已关闭"), std::string::npos);
+  EXPECT_EQ(closed_reader.error().library_id, "lua-artwork");
+  EXPECT_EQ(closed_reader.error().capability, "artwork_read");
+
+  auto script_error = resolve("script-error");
+  ASSERT_FALSE(script_error.ok());
+  EXPECT_EQ(script_error.error().code, ErrorCode::ProviderUnavailable);
+  EXPECT_EQ(script_error.error().message, "upstream unavailable");
+  EXPECT_TRUE(script_error.error().retryable);
+  EXPECT_EQ(script_error.error().library_id, "lua-artwork");
+  EXPECT_EQ(script_error.error().capability, "artwork_read");
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, ArtworkReleaseCallbacksClearsBothCallbacks) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo", artwork_plugin(R"(
+    return { owner = owner }
+  )", R"(
+    return { metadata = {} }
+  )"));
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  auto library = registry->library("lua-artwork");
+  ASSERT_NE(library, nullptr);
+  auto lua_library = dynamic_cast<LuaLibrary *>(library.get());
+  ASSERT_NE(lua_library, nullptr);
+  auto provider_opt = library->capability<ArtworkProvider>();
+  auto bytes_opt = library->capability<ArtworkBytes>();
+  ASSERT_TRUE(provider_opt.has_value());
+  ASSERT_TRUE(bytes_opt.has_value());
+  CallContext ctx;
+  ctx.cancel = std::make_shared<RequestCancel>();
+
+  lua_library->release_callbacks();
+
+  auto provider_result = provider_opt->get().get_artwork(
+      SourceRef{"lua-artwork", EntityType::Track, "track-1"}, ctx);
+  ASSERT_FALSE(provider_result.ok());
+  EXPECT_EQ(provider_result.error().code, ErrorCode::Internal);
+  EXPECT_EQ(provider_result.error().library_id, "lua-artwork");
+  EXPECT_EQ(provider_result.error().capability, "artwork_read");
+
+  ArtworkRef ref;
+  ref.owner = SourceRef{"lua-artwork", EntityType::Track, "track-1"};
+  ref.kind = "primary";
+  auto bytes_result = bytes_opt->get().artwork_location(
+      ref, StreamIntent::MetadataOnly, ctx);
+  ASSERT_FALSE(bytes_result.ok());
+  EXPECT_EQ(bytes_result.error().code, ErrorCode::Internal);
+  EXPECT_EQ(bytes_result.error().library_id, "lua-artwork");
+  EXPECT_EQ(bytes_result.error().capability, "artwork_read");
 
   host.close();
 }

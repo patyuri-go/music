@@ -15,6 +15,7 @@ namespace musicd::plugin {
 
 // 一个由 Lua 插件注册的媒体库。负责身份/能力声明与回调生命周期；
 // CatalogReader 的调用与类型转换在 lua_catalog_reader 中实现。
+class LuaArtwork;
 class LuaCatalogReader;
 class LuaPlaylistReader;
 class LuaStreamResolver;
@@ -33,6 +34,8 @@ public:
     sol::main_protected_function list_playlists;
     sol::main_protected_function get_playlist;
     sol::main_protected_function resolve_playback;
+    sol::main_protected_function get_artwork;
+    sol::main_protected_function artwork_location;
   };
   // 库与 reader 共享同一份引用，discard 时一处失效即可。
   using CallbacksPtr = std::shared_ptr<Callbacks>;
@@ -59,6 +62,7 @@ private:
   std::shared_ptr<LuaCatalogReader> reader_;
   std::shared_ptr<LuaPlaylistReader> playlist_reader_;
   std::shared_ptr<LuaStreamResolver> stream_resolver_;
+  std::shared_ptr<LuaArtwork> artwork_;
 };
 
 } // namespace musicd::plugin

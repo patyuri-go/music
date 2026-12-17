@@ -14,6 +14,7 @@ namespace {
 constexpr const char *kCatalogRead = "catalog_read";
 constexpr const char *kPlaylistRead = "playlist_read";
 constexpr const char *kStreamResolve = "stream_resolve";
+constexpr const char *kArtworkRead = "artwork_read";
 
 constexpr const char *kCatalogFunctions[] = {
     "get_tracks", "get_album", "get_artist", "list_album_tracks",
@@ -22,6 +23,8 @@ constexpr const char *kCatalogFunctions[] = {
 constexpr const char *kPlaylistFunctions[] = {"list_playlists",
                                               "get_playlist"};
 constexpr const char *kStreamFunctions[] = {"resolve_playback"};
+constexpr const char *kArtworkFunctions[] = {"get_artwork",
+                                             "artwork_location"};
 
 // host.register_library 的失败返回值：nil, message。
 sol::variadic_results register_error(lua_State *L, const std::string &message) {
@@ -32,8 +35,7 @@ sol::variadic_results register_error(lua_State *L, const std::string &message) {
 }
 
 bool is_known_v1_capability(const std::string &name) {
-  return name == "search" || name == "lyrics_read" ||
-         name == "artwork_read";
+  return name == "search" || name == "lyrics_read";
 }
 
 } // namespace
@@ -113,6 +115,7 @@ Status MediaLibraryModule::install(const PluginModuleContext &ctx) {
     bool has_catalog_read = false;
     bool has_playlist_read = false;
     bool has_stream_resolve = false;
+    bool has_artwork_read = false;
     const sol::object caps_obj = spec.get<sol::object>("capabilities");
     if (caps_obj.get_type() == sol::type::lua_nil) {
       // 未声明能力：允许，稍后告警。
@@ -133,6 +136,8 @@ Status MediaLibraryModule::install(const PluginModuleContext &ctx) {
           has_playlist_read = true;
         } else if (capability == kStreamResolve) {
           has_stream_resolve = true;
+        } else if (capability == kArtworkRead) {
+          has_artwork_read = true;
         } else if (is_known_v1_capability(capability)) {
           return register_error(L, "能力 '" + capability + "' 本阶段尚未支持");
         } else {
@@ -188,7 +193,22 @@ Status MediaLibraryModule::install(const PluginModuleContext &ctx) {
         *refs[i] = sol::main_protected_function(fn);
       }
     }
-    if (!has_catalog_read && !has_playlist_read && !has_stream_resolve) {
+    if (has_artwork_read) {
+      sol::main_protected_function *refs[] = {&callbacks->get_artwork,
+                                              &callbacks->artwork_location};
+      for (std::size_t i = 0;
+           i < sizeof(kArtworkFunctions) / sizeof(kArtworkFunctions[0]); ++i) {
+        const sol::object fn = spec.get<sol::object>(kArtworkFunctions[i]);
+        if (fn.get_type() != sol::type::function) {
+          return register_error(
+              L, "能力 artwork_read 需要函数 " +
+                     std::string(kArtworkFunctions[i]));
+        }
+        *refs[i] = sol::main_protected_function(fn);
+      }
+    }
+    if (!has_catalog_read && !has_playlist_read && !has_stream_resolve &&
+        !has_artwork_read) {
       std::cerr << "[plugin:" << raw->plugin_id << "] [warn] library '"
                 << library_id << "' 没有声明任何能力\n";
     }
@@ -211,6 +231,13 @@ Status MediaLibraryModule::install(const PluginModuleContext &ctx) {
     if (has_stream_resolve) {
       media_library::CapabilityState capability;
       capability.id = media_library::CapabilityId::StreamResolve;
+      capability.supported = true;
+      capability.available = true;
+      capabilities.items.push_back(capability);
+    }
+    if (has_artwork_read) {
+      media_library::CapabilityState capability;
+      capability.id = media_library::CapabilityId::ArtworkRead;
       capability.supported = true;
       capability.available = true;
       capabilities.items.push_back(capability);

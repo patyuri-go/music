@@ -850,6 +850,19 @@ sol::table make_ref_table(sol::state_view lua, const SourceRef &ref) {
   return table;
 }
 
+sol::table make_artwork_table(sol::state_view lua, const ArtworkRef &artwork) {
+  sol::table table = lua.create_table();
+  table["owner"] = make_ref_table(lua, artwork.owner);
+  table["kind"] = artwork.kind;
+  if (artwork.width.has_value()) {
+    table["width"] = *artwork.width;
+  }
+  if (artwork.height.has_value()) {
+    table["height"] = *artwork.height;
+  }
+  return table;
+}
+
 sol::table make_ctx_table(sol::state_view lua, const CallContext &ctx) {
   sol::table table = lua.create_table();
   const std::shared_ptr<RequestCancel> cancel = ctx.cancel;

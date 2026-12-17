@@ -30,6 +30,8 @@ bool read_artist(const sol::object &value, const std::string &library_id,
                  Artist &out, std::string &error);
 bool read_playlist(const sol::object &value, const std::string &library_id,
                    Playlist &out, std::string &error);
+bool read_artwork(const sol::object &value, const std::string &library_id,
+                  std::optional<ArtworkRef> &out, std::string &error);
 
 template <typename T>
 using ItemReader =
@@ -66,6 +68,7 @@ bool read_batch(const sol::object &value, const std::vector<TrackRef> &refs,
                 std::vector<TrackBatchItem> &out, std::string &error);
 
 sol::table make_ref_table(sol::state_view lua, const SourceRef &ref);
+sol::table make_artwork_table(sol::state_view lua, const ArtworkRef &artwork);
 sol::table make_ctx_table(sol::state_view lua, const CallContext &ctx);
 sol::table make_page_table(sol::state_view lua, const PageRequest &page);
 
