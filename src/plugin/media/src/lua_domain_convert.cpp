@@ -1287,6 +1287,17 @@ bool read_lyrics(const sol::object &value, Lyrics &out, std::string &error) {
   return true;
 }
 
+bool read_info_description(const sol::object &value, std::string &out,
+                           std::string &error) {
+  if (value.get_type() != sol::type::table) {
+    return fail(error, "info 必须是表");
+  }
+  out.clear();
+  const sol::table table = value.as<sol::table>();
+  return read_string(table.get<sol::object>("description"),
+                     "info.description", out, error);
+}
+
 template bool read_page<Track>(const sol::object &, const char *,
                                const ItemReader<Track> &, Page<Track> &,
                                std::string &);

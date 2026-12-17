@@ -33,6 +33,8 @@ bool read_playlist(const sol::object &value, const std::string &library_id,
 bool read_artwork(const sol::object &value, const std::string &library_id,
                   std::optional<ArtworkRef> &out, std::string &error);
 bool read_lyrics(const sol::object &value, Lyrics &out, std::string &error);
+bool read_info_description(const sol::object &value, std::string &out,
+                           std::string &error);
 
 template <typename T>
 using ItemReader =

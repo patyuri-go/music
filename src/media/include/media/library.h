@@ -62,6 +62,7 @@ enum class CapabilityId {
   StreamResolve,
   LyricsRead,
   ArtworkRead,
+  InfoRead,
   PlaylistRead,
   PlaylistWrite,
   FavoriteRead,
@@ -85,6 +86,8 @@ constexpr std::string_view capability_name(CapabilityId id) noexcept {
     return "lyrics_read";
   case CapabilityId::ArtworkRead:
     return "artwork_read";
+  case CapabilityId::InfoRead:
+    return "info_read";
   case CapabilityId::PlaylistRead:
     return "playlist_read";
   case CapabilityId::PlaylistWrite:

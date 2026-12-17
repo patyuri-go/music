@@ -1124,6 +1124,9 @@ using media_library::LyricWord;
 using media_library::Lyrics;
 using media_library::LyricsMode;
 using media_library::LyricsProvider;
+using media_library::AlbumInfo;
+using media_library::ArtistInfo;
+using media_library::InfoProvider;
 using musicd::plugin::LuaLibrary;
 using musicd::Error;
 using musicd::ErrorCode;
@@ -1179,6 +1182,25 @@ std::string lyrics_plugin(const std::string &callback_body) {
          "    id = \"lua-lyrics\",\n"
          "    capabilities = { \"lyrics_read\" },\n"
          "    get_lyrics = get_lyrics,\n"
+         "  })\n"
+         "  if not ok then return false, tostring(err) end\n"
+         "end\n";
+}
+
+std::string info_plugin(const std::string &album_body,
+                        const std::string &artist_body) {
+  return "function setup(host, settings)\n"
+         "  local function get_album_info(ref, ctx)\n" +
+         album_body +
+         "\n  end\n"
+         "  local function get_artist_info(ref, ctx)\n" +
+         artist_body +
+         "\n  end\n"
+         "  local ok, err = host.register_library({\n"
+         "    id = \"lua-info\",\n"
+         "    capabilities = { \"info_read\" },\n"
+         "    get_album_info = get_album_info,\n"
+         "    get_artist_info = get_artist_info,\n"
          "  })\n"
          "  if not ok then return false, tostring(err) end\n"
          "end\n";
@@ -2710,6 +2732,351 @@ TEST(PluginMediaModuleTest, LyricsReleaseCallbacksClearsLyricsCallback) {
   EXPECT_EQ(released.error().code, ErrorCode::Internal);
   EXPECT_EQ(released.error().library_id, "lua-lyrics");
   EXPECT_EQ(released.error().capability, "lyrics_read");
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, InfoReadRequiresBothCallbacksAndRegistersCapability) {
+  TempTree tree;
+  tree.add_plugin("good", "good", info_plugin(R"(
+    return { description = "album bio" }
+  )", R"(
+    return { description = "artist bio" }
+  )"));
+  tree.add_plugin("missing-album", "missing-album", R"(
+    function setup(host, settings)
+      local ok, err = host.register_library({
+        id = "missing-album",
+        capabilities = { "info_read" },
+        get_artist_info = function(ref, ctx) return { description = "x" } end,
+      })
+      if not ok then return false, tostring(err) end
+    end
+  )");
+  tree.add_plugin("missing-artist", "missing-artist", R"(
+    function setup(host, settings)
+      local ok, err = host.register_library({
+        id = "missing-artist",
+        capabilities = { "info_read" },
+        get_album_info = function(ref, ctx) return { description = "x" } end,
+      })
+      if not ok then return false, tostring(err) end
+    end
+  )");
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  ASSERT_EQ(result.value().plugins.size(), 1u);
+  ASSERT_EQ(result.value().errors.size(), 2u);
+  EXPECT_TRUE(has_error_containing(result.value(), "get_album_info"));
+  EXPECT_TRUE(has_error_containing(result.value(), "get_artist_info"));
+  EXPECT_FALSE(registry->find("missing-album").has_value());
+  EXPECT_FALSE(registry->find("missing-artist").has_value());
+
+  auto library = registry->library("lua-info");
+  ASSERT_NE(library, nullptr);
+  auto capability = library->capabilities().find(CapabilityId::InfoRead);
+  ASSERT_TRUE(capability.has_value());
+  EXPECT_TRUE(capability->get().supported);
+  EXPECT_TRUE(capability->get().available);
+  EXPECT_TRUE(library->capability<InfoProvider>().has_value());
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, InfoProviderParsesDescriptionsAndPreservesRequestRef) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo", info_plugin(R"(
+    local id = ref.entity_id
+    if id == "missing" then return { unknown = 1 } end
+    if id == "nil-desc" then return { description = nil } end
+    if id == "empty-desc" then
+      return {
+        description = "",
+        extra = "ignored",
+        ref = { library_id = "wrong", entity_type = "album", entity_id = "wrong" },
+      }
+    end
+    return {
+      description = "  line1\nline2\n",
+      ref = { library_id = "wrong", entity_type = "album", entity_id = "wrong" },
+    }
+  )", R"(
+    local id = ref.entity_id
+    if id == "empty-desc" then return { description = "", unknown = true } end
+    return {
+      description = "artist bio",
+      ref = { library_id = "wrong", entity_type = "artist", entity_id = "wrong" },
+    }
+  )"));
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  auto library = registry->library("lua-info");
+  ASSERT_NE(library, nullptr);
+  auto provider_opt = library->capability<InfoProvider>();
+  ASSERT_TRUE(provider_opt.has_value());
+  auto &provider = provider_opt->get();
+  CallContext ctx;
+  ctx.cancel = std::make_shared<RequestCancel>();
+
+  auto album = provider.get_album_info(
+      media_library::AlbumRef{"lua-info", EntityType::Album, "album-1"}, ctx);
+  ASSERT_TRUE(album.ok()) << (album.ok() ? "" : album.error().message);
+  EXPECT_EQ(album.value().description, "  line1\nline2\n");
+  EXPECT_EQ(album.value().ref.library_id, "lua-info");
+  EXPECT_EQ(album.value().ref.entity_type, EntityType::Album);
+  EXPECT_EQ(album.value().ref.entity_id, "album-1");
+
+  for (const char *id : {"missing", "nil-desc", "empty-desc"}) {
+    auto empty = provider.get_album_info(
+        media_library::AlbumRef{"lua-info", EntityType::Album, id}, ctx);
+    ASSERT_TRUE(empty.ok()) << id;
+    EXPECT_TRUE(empty.value().description.empty()) << id;
+    EXPECT_EQ(empty.value().ref.entity_id, id) << id;
+  }
+
+  auto artist = provider.get_artist_info(
+      SourceRef{"lua-info", EntityType::Artist, "artist-1"}, ctx);
+  ASSERT_TRUE(artist.ok()) << (artist.ok() ? "" : artist.error().message);
+  EXPECT_EQ(artist.value().description, "artist bio");
+  EXPECT_EQ(artist.value().ref.library_id, "lua-info");
+  EXPECT_EQ(artist.value().ref.entity_type, EntityType::Artist);
+  EXPECT_EQ(artist.value().ref.entity_id, "artist-1");
+
+  auto album_artist = provider.get_artist_info(
+      SourceRef{"lua-info", EntityType::AlbumArtist, "aa-1"}, ctx);
+  ASSERT_TRUE(album_artist.ok())
+      << (album_artist.ok() ? "" : album_artist.error().message);
+  EXPECT_EQ(album_artist.value().description, "artist bio");
+  EXPECT_EQ(album_artist.value().ref.entity_type, EntityType::AlbumArtist);
+  EXPECT_EQ(album_artist.value().ref.entity_id, "aa-1");
+
+  auto empty_artist = provider.get_artist_info(
+      SourceRef{"lua-info", EntityType::Artist, "empty-desc"}, ctx);
+  ASSERT_TRUE(empty_artist.ok())
+      << (empty_artist.ok() ? "" : empty_artist.error().message);
+  EXPECT_TRUE(empty_artist.value().description.empty());
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, InfoProviderRejectsMalformedResults) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo", info_plugin(R"(
+    local id = ref.entity_id
+    if id == "bad-desc" then return { description = 42 } end
+    if id == "bad-table" then return { description = {} } end
+    if id == "bare-nil" then return nil end
+    if id == "non-table" then return "bad" end
+    return { description = "ok" }
+  )", R"(
+    local id = ref.entity_id
+    if id == "bad-desc" then return { description = true } end
+    if id == "bare-nil" then return nil end
+    if id == "non-table" then return 7 end
+    return { description = "ok" }
+  )"));
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  auto library = registry->library("lua-info");
+  ASSERT_NE(library, nullptr);
+  auto provider_opt = library->capability<InfoProvider>();
+  ASSERT_TRUE(provider_opt.has_value());
+  auto &provider = provider_opt->get();
+  CallContext ctx;
+  ctx.cancel = std::make_shared<RequestCancel>();
+
+  for (const char *id : {"bad-desc", "bad-table", "bare-nil", "non-table"}) {
+    auto bad = provider.get_album_info(
+        media_library::AlbumRef{"lua-info", EntityType::Album, id}, ctx);
+    ASSERT_FALSE(bad.ok()) << id;
+    EXPECT_EQ(bad.error().code, ErrorCode::InvalidRequest) << id;
+    EXPECT_EQ(bad.error().library_id, "lua-info") << id;
+    EXPECT_EQ(bad.error().capability, "info_read") << id;
+  }
+  for (const char *id : {"bad-desc", "bare-nil", "non-table"}) {
+    auto bad = provider.get_artist_info(
+        SourceRef{"lua-info", EntityType::Artist, id}, ctx);
+    ASSERT_FALSE(bad.ok()) << id;
+    EXPECT_EQ(bad.error().code, ErrorCode::InvalidRequest) << id;
+    EXPECT_EQ(bad.error().library_id, "lua-info") << id;
+    EXPECT_EQ(bad.error().capability, "info_read") << id;
+  }
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, InfoProviderValidatesRefsBeforeCallingLua) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo", info_plugin(R"(
+    error("callback should not run")
+  )", R"(
+    error("callback should not run")
+  )"));
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  auto library = registry->library("lua-info");
+  ASSERT_NE(library, nullptr);
+  auto provider_opt = library->capability<InfoProvider>();
+  ASSERT_TRUE(provider_opt.has_value());
+  auto &provider = provider_opt->get();
+  CallContext ctx;
+  ctx.cancel = std::make_shared<RequestCancel>();
+
+  const media_library::AlbumRef bad_albums[] = {
+      media_library::AlbumRef{"other", EntityType::Album, "album-1"},
+      media_library::AlbumRef{"lua-info", EntityType::Artist, "album-1"},
+      media_library::AlbumRef{"lua-info", EntityType::Track, "album-1"},
+      media_library::AlbumRef{"lua-info", EntityType::Album, ""},
+  };
+  for (const auto &ref : bad_albums) {
+    auto bad = provider.get_album_info(ref, ctx);
+    ASSERT_FALSE(bad.ok());
+    EXPECT_EQ(bad.error().code, ErrorCode::InvalidRequest);
+    EXPECT_EQ(bad.error().library_id, "lua-info");
+    EXPECT_EQ(bad.error().capability, "info_read");
+  }
+  const SourceRef bad_artists[] = {
+      SourceRef{"other", EntityType::Artist, "artist-1"},
+      SourceRef{"lua-info", EntityType::Track, "artist-1"},
+      SourceRef{"lua-info", EntityType::Album, "artist-1"},
+      SourceRef{"lua-info", EntityType::Artist, ""},
+  };
+  for (const auto &ref : bad_artists) {
+    auto bad = provider.get_artist_info(ref, ctx);
+    ASSERT_FALSE(bad.ok());
+    EXPECT_EQ(bad.error().code, ErrorCode::InvalidRequest);
+    EXPECT_EQ(bad.error().library_id, "lua-info");
+    EXPECT_EQ(bad.error().capability, "info_read");
+  }
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, InfoProviderPreservesScriptErrorsAndHandlesStop) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo", info_plugin(R"(
+    local id = ref.entity_id
+    if id == "not-found" then
+      return nil, { code = "not_found", message = "no album info", retryable = true }
+    end
+    if id == "throw" then error("boom") end
+    return { description = "ok" }
+  )", R"(
+    local id = ref.entity_id
+    if id == "unavailable" then
+      return nil, { code = "provider_unavailable", message = "upstream down", retryable = true }
+    end
+    if id == "throw" then error("boom") end
+    return { description = "ok" }
+  )"));
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  auto library = registry->library("lua-info");
+  ASSERT_NE(library, nullptr);
+  auto provider_opt = library->capability<InfoProvider>();
+  ASSERT_TRUE(provider_opt.has_value());
+  auto &provider = provider_opt->get();
+  CallContext ctx;
+  ctx.cancel = std::make_shared<RequestCancel>();
+
+  auto not_found = provider.get_album_info(
+      media_library::AlbumRef{"lua-info", EntityType::Album, "not-found"}, ctx);
+  ASSERT_FALSE(not_found.ok());
+  EXPECT_EQ(not_found.error().code, ErrorCode::NotFound);
+  EXPECT_EQ(not_found.error().message, "no album info");
+  EXPECT_TRUE(not_found.error().retryable);
+  EXPECT_EQ(not_found.error().library_id, "lua-info");
+  EXPECT_EQ(not_found.error().capability, "info_read");
+
+  auto unavailable = provider.get_artist_info(
+      SourceRef{"lua-info", EntityType::Artist, "unavailable"}, ctx);
+  ASSERT_FALSE(unavailable.ok());
+  EXPECT_EQ(unavailable.error().code, ErrorCode::ProviderUnavailable);
+  EXPECT_EQ(unavailable.error().message, "upstream down");
+  EXPECT_TRUE(unavailable.error().retryable);
+  EXPECT_EQ(unavailable.error().library_id, "lua-info");
+  EXPECT_EQ(unavailable.error().capability, "info_read");
+
+  auto album_throw = provider.get_album_info(
+      media_library::AlbumRef{"lua-info", EntityType::Album, "throw"}, ctx);
+  ASSERT_FALSE(album_throw.ok());
+  EXPECT_EQ(album_throw.error().code, ErrorCode::Internal);
+  EXPECT_EQ(album_throw.error().library_id, "lua-info");
+  EXPECT_EQ(album_throw.error().capability, "info_read");
+
+  auto artist_throw = provider.get_artist_info(
+      SourceRef{"lua-info", EntityType::Artist, "throw"}, ctx);
+  ASSERT_FALSE(artist_throw.ok());
+  EXPECT_EQ(artist_throw.error().code, ErrorCode::Internal);
+  EXPECT_EQ(artist_throw.error().library_id, "lua-info");
+  EXPECT_EQ(artist_throw.error().capability, "info_read");
+
+  CallContext stopped;
+  stopped.cancel = std::make_shared<RequestCancel>();
+  stopped.cancel->cancel(media_library::StopReason::ClientGone);
+  auto album_stop = provider.get_album_info(
+      media_library::AlbumRef{"lua-info", EntityType::Album, "throw"}, stopped);
+  ASSERT_FALSE(album_stop.ok());
+  EXPECT_EQ(album_stop.error().code, ErrorCode::Cancelled);
+  EXPECT_EQ(album_stop.error().message, "client disconnected");
+  EXPECT_EQ(album_stop.error().library_id, "lua-info");
+  EXPECT_EQ(album_stop.error().capability, "info_read");
+  auto artist_stop = provider.get_artist_info(
+      SourceRef{"lua-info", EntityType::Artist, "throw"}, stopped);
+  ASSERT_FALSE(artist_stop.ok());
+  EXPECT_EQ(artist_stop.error().code, ErrorCode::Cancelled);
+  EXPECT_EQ(artist_stop.error().message, "client disconnected");
+  EXPECT_EQ(artist_stop.error().library_id, "lua-info");
+  EXPECT_EQ(artist_stop.error().capability, "info_read");
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, InfoReleaseCallbacksClearsBothInfoCallbacks) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo", info_plugin(R"(
+    return { description = "album bio" }
+  )", R"(
+    return { description = "artist bio" }
+  )"));
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  auto library = registry->library("lua-info");
+  ASSERT_NE(library, nullptr);
+  auto lua_library = dynamic_cast<LuaLibrary *>(library.get());
+  ASSERT_NE(lua_library, nullptr);
+  auto provider_opt = library->capability<InfoProvider>();
+  ASSERT_TRUE(provider_opt.has_value());
+  CallContext ctx;
+  ctx.cancel = std::make_shared<RequestCancel>();
+
+  lua_library->release_callbacks();
+
+  auto album = provider_opt->get().get_album_info(
+      media_library::AlbumRef{"lua-info", EntityType::Album, "album-1"}, ctx);
+  ASSERT_FALSE(album.ok());
+  EXPECT_EQ(album.error().code, ErrorCode::Internal);
+  EXPECT_EQ(album.error().library_id, "lua-info");
+  EXPECT_EQ(album.error().capability, "info_read");
+
+  auto artist = provider_opt->get().get_artist_info(
+      SourceRef{"lua-info", EntityType::Artist, "artist-1"}, ctx);
+  ASSERT_FALSE(artist.ok());
+  EXPECT_EQ(artist.error().code, ErrorCode::Internal);
+  EXPECT_EQ(artist.error().library_id, "lua-info");
+  EXPECT_EQ(artist.error().capability, "info_read");
 
   host.close();
 }
