@@ -886,6 +886,50 @@ sol::table make_page_table(sol::state_view lua, const PageRequest &page) {
   return table;
 }
 
+sol::table make_search_query_table(sol::state_view lua,
+                                   const std::string &library_id,
+                                   const SearchQuery &query) {
+  sol::table table = lua.create_table();
+  table["text"] = query.text;
+  table["library_id"] = library_id;
+
+  sol::table types = lua.create_table();
+  if (query.types.empty()) {
+    types[1] = "track";
+    types[2] = "album";
+    types[3] = "artist";
+  } else {
+    std::size_t index = 1;
+    for (const EntityType type : query.types) {
+      types[index++] = std::string(entity_type_name(type));
+    }
+  }
+  table["types"] = types;
+
+  sol::table artists = lua.create_table();
+  for (std::size_t i = 0; i < query.artists.size(); ++i) {
+    artists[i + 1] = query.artists[i];
+  }
+  table["artists"] = artists;
+
+  sol::table album_artists = lua.create_table();
+  for (std::size_t i = 0; i < query.album_artists.size(); ++i) {
+    album_artists[i + 1] = query.album_artists[i];
+  }
+  table["album_artists"] = album_artists;
+
+  table["limit"] = query.page.limit;
+  table["offset"] = query.page.offset;
+  if (query.page.cursor.has_value()) {
+    table["cursor"] = *query.page.cursor;
+  }
+  if (query.locale.has_value()) {
+    table["locale"] = *query.locale;
+  }
+  table["include_unplayable"] = query.include_unplayable;
+  return table;
+}
+
 void invalid_ref(std::string &error, const char *method) {
   error = std::string(method) + " 的 ref 不属于本库或类型不匹配";
 }
@@ -1287,6 +1331,85 @@ bool read_lyrics(const sol::object &value, Lyrics &out, std::string &error) {
   return true;
 }
 
+bool read_search_hit(const sol::object &value, const std::string &library_id,
+                     SearchHit &out, std::string &error) {
+  if (value.get_type() != sol::type::table) {
+    return fail(error, "search hit 必须是表");
+  }
+  const sol::table table = value.as<sol::table>();
+  SearchHit hit;
+
+  std::string kind_text;
+  if (!read_required_string(table.get<sol::object>("kind"), "hit.kind",
+                            kind_text, error)) {
+    return false;
+  }
+  const std::optional<EntityType> kind = parse_entity_type(kind_text);
+  if (!kind) {
+    return fail(error, "hit.kind 非法");
+  }
+  hit.kind = *kind;
+
+  if (!read_ref(table.get<sol::object>("ref"), "hit.ref", library_id, *kind,
+                hit.ref, error)) {
+    return false;
+  }
+  if (!read_required_string(table.get<sol::object>("title"), "hit.title",
+                            hit.title, error)) {
+    return false;
+  }
+  if (hit.title.empty()) {
+    return fail(error, "hit.title 不能为空");
+  }
+  if (!read_optional_string(table.get<sol::object>("subtitle"),
+                            "hit.subtitle", hit.subtitle, error)) {
+    return false;
+  }
+  if (!read_artist_links(table.get<sol::object>("artists"), library_id,
+                         hit.artists, error)) {
+    return false;
+  }
+  if (!read_album_artist_links(table.get<sol::object>("album_artists"),
+                               library_id, hit.album_artists, error)) {
+    return false;
+  }
+
+  const sol::object album_value = table.get<sol::object>("album");
+  if (!is_nil(album_value)) {
+    if (album_value.get_type() != sol::type::table) {
+      return fail(error, "hit.album 必须是表");
+    }
+    const sol::table album_table = album_value.as<sol::table>();
+    AlbumLink album;
+    if (!read_ref(album_table.get<sol::object>("ref"), "hit.album.ref",
+                  library_id, EntityType::Album, album.ref, error)) {
+      return false;
+    }
+    if (!read_string(album_table.get<sol::object>("title"),
+                     "hit.album.title", album.title, error)) {
+      return false;
+    }
+    hit.album = std::move(album);
+  }
+
+  if (!read_artwork(table.get<sol::object>("artwork"), library_id,
+                    hit.artwork, error)) {
+    return false;
+  }
+  if (!read_optional_int64(table.get<sol::object>("duration_ms"),
+                           "hit.duration_ms", hit.duration_ms, error)) {
+    return false;
+  }
+  hit.playable = true;
+  if (!read_bool(table.get<sol::object>("playable"), "hit.playable",
+                 hit.playable, error)) {
+    return false;
+  }
+
+  out = std::move(hit);
+  return true;
+}
+
 bool read_info_description(const sol::object &value, std::string &out,
                            std::string &error) {
   if (value.get_type() != sol::type::table) {
@@ -1307,5 +1430,8 @@ template bool read_page<Album>(const sol::object &, const char *,
 template bool read_page<Playlist>(const sol::object &, const char *,
                                   const ItemReader<Playlist> &,
                                   Page<Playlist> &, std::string &);
+template bool read_page<SearchHit>(const sol::object &, const char *,
+                                   const ItemReader<SearchHit> &,
+                                   Page<SearchHit> &, std::string &);
 
 } // namespace musicd::plugin::lua_domain_convert

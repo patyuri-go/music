@@ -742,19 +742,10 @@ TEST(PluginMediaModuleTest, MissingCatalogFunctionFailsPlugin) {
   host.close();
 }
 
-TEST(PluginMediaModuleTest, UnknownOrUnsupportedCapabilityFailsPlugin) {
+TEST(PluginMediaModuleTest, UnknownCapabilityFailsPlugin) {
   TempTree tree;
   tree.add_plugin("01-good", "good", catalog_plugin(register_catalog_body("good-lib")));
-  tree.add_plugin("02-search", "search-plugin", R"(
-function setup(host, settings)
-  local ok, err = host.register_library({
-    id = "search-lib",
-    capabilities = { "search" },
-  })
-  if not ok then return false, tostring(err) end
-end
-)");
-  tree.add_plugin("03-unknown", "unknown-plugin", R"(
+  tree.add_plugin("02-unknown", "unknown-plugin", R"(
 function setup(host, settings)
   local ok, err = host.register_library({
     id = "weird-lib",
@@ -770,10 +761,8 @@ end
 
   ASSERT_TRUE(result.ok());
   ASSERT_EQ(result.value().plugins.size(), 1u);
-  ASSERT_EQ(result.value().errors.size(), 2u);
-  EXPECT_TRUE(has_error_containing(result.value(), "本阶段尚未支持"));
+  ASSERT_EQ(result.value().errors.size(), 1u);
   EXPECT_TRUE(has_error_containing(result.value(), "未知能力"));
-  EXPECT_FALSE(registry->find("search-lib").has_value());
   EXPECT_FALSE(registry->find("weird-lib").has_value());
 
   host.close();
@@ -1127,6 +1116,9 @@ using media_library::LyricsProvider;
 using media_library::AlbumInfo;
 using media_library::ArtistInfo;
 using media_library::InfoProvider;
+using media_library::SearchHit;
+using media_library::SearchQuery;
+using media_library::Searcher;
 using musicd::plugin::LuaLibrary;
 using musicd::Error;
 using musicd::ErrorCode;
@@ -1201,6 +1193,20 @@ std::string info_plugin(const std::string &album_body,
          "    capabilities = { \"info_read\" },\n"
          "    get_album_info = get_album_info,\n"
          "    get_artist_info = get_artist_info,\n"
+         "  })\n"
+         "  if not ok then return false, tostring(err) end\n"
+         "end\n";
+}
+
+std::string search_plugin(const std::string &callback_body) {
+  return "function setup(host, settings)\n"
+         "  local function search(query, ctx)\n" +
+         callback_body +
+         "\n  end\n"
+         "  local ok, err = host.register_library({\n"
+         "    id = \"lua-search\",\n"
+         "    capabilities = { \"search\" },\n"
+         "    search = search,\n"
          "  })\n"
          "  if not ok then return false, tostring(err) end\n"
          "end\n";
@@ -3077,6 +3083,457 @@ TEST(PluginMediaModuleTest, InfoReleaseCallbacksClearsBothInfoCallbacks) {
   EXPECT_EQ(artist.error().code, ErrorCode::Internal);
   EXPECT_EQ(artist.error().library_id, "lua-info");
   EXPECT_EQ(artist.error().capability, "info_read");
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, SearchRequiresCallbackAndRegistersCapability) {
+  TempTree tree;
+  tree.add_plugin("01-good", "good", search_plugin(R"(
+    return { items = {} }
+  )"));
+  tree.add_plugin("02-missing", "missing", R"(
+function setup(host, settings)
+  local ok, err = host.register_library({
+    id = "missing-search",
+    capabilities = { "search" },
+  })
+  if not ok then return false, tostring(err) end
+end
+)");
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  ASSERT_EQ(result.value().plugins.size(), 1u);
+  ASSERT_EQ(result.value().errors.size(), 1u);
+  EXPECT_TRUE(has_error_containing(result.value(), "search"));
+  EXPECT_FALSE(registry->find("missing-search").has_value());
+
+  auto library = registry->library("lua-search");
+  ASSERT_NE(library, nullptr);
+  auto state = library->capabilities().find(CapabilityId::Search);
+  ASSERT_TRUE(state.has_value());
+  EXPECT_TRUE(state->get().supported);
+  EXPECT_TRUE(state->get().available);
+  EXPECT_TRUE(library->capability<Searcher>().has_value());
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, SearchBuildsQueryTableAndParsesHits) {
+  TempTree tree;
+  tree.add_plugin("01-search", "search", search_plugin(R"(
+    if query.text == "" then
+      assert(query.library_id == "lua-search")
+      assert(#query.types == 3)
+      assert(query.types[1] == "track")
+      assert(query.types[2] == "album")
+      assert(query.types[3] == "artist")
+      assert(#query.artists == 0)
+      assert(#query.album_artists == 0)
+      assert(query.limit == 50)
+      assert(query.offset == 0)
+      assert(query.cursor == nil)
+      assert(query.locale == nil)
+      assert(query.include_unplayable == false)
+      return { items = {} }
+    end
+    assert(query.text == "full")
+    assert(query.library_id == "lua-search")
+    assert(#query.types == 2)
+    assert(query.types[1] == "track")
+    assert(query.types[2] == "album_artist")
+    assert(#query.artists == 2)
+    assert(query.artists[1] == "A")
+    assert(query.artists[2] == "B")
+    assert(#query.album_artists == 1)
+    assert(query.album_artists[1] == "AA")
+    assert(query.limit == 7)
+    assert(query.offset == 3)
+    assert(query.cursor == "cur-1")
+    assert(query.locale == "zh-CN")
+    assert(query.include_unplayable == true)
+    assert(ctx.locale == "zh-CN")
+    assert(not ctx.cancelled())
+    local function ref(entity_type, entity_id)
+      return {
+        library_id = "lua-search",
+        entity_type = entity_type,
+        entity_id = entity_id,
+      }
+    end
+    return {
+      next_cursor = "next-1",
+      has_more = true,
+      extra = "ignored",
+      items = {
+        {
+          kind = "track",
+          ref = ref("track", "t1"),
+          title = "Song",
+          subtitle = "Sub",
+          artists = {
+            { ref = ref("artist", "a1"), name = "Artist A" },
+          },
+          album_artists = {
+            { ref = ref("album_artist", "aa1"), name = "Album Artist" },
+          },
+          album = { ref = ref("album", "al1"), title = "Album" },
+          artwork = {
+            owner = ref("track", "t1"),
+            kind = "primary",
+            width = 100,
+            height = 200,
+          },
+          duration_ms = 123456,
+          playable = false,
+          unknown = "ignored",
+        },
+        { kind = "album", ref = ref("album", "al2"), title = "Album Only" },
+        {
+          kind = "album_artist",
+          ref = ref("album_artist", "aa2"),
+          title = "AA Only",
+        },
+        { kind = "playlist", ref = ref("playlist", "p1"), title = "PL" },
+      },
+    }
+  )"));
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  auto library = registry->library("lua-search");
+  ASSERT_NE(library, nullptr);
+  auto provider_opt = library->capability<Searcher>();
+  ASSERT_TRUE(provider_opt.has_value());
+  auto &provider = provider_opt->get();
+  CallContext ctx;
+  ctx.cancel = std::make_shared<RequestCancel>();
+  ctx.locale = "zh-CN";
+
+  SearchQuery defaults;
+  auto empty = provider.search(defaults, ctx);
+  ASSERT_TRUE(empty.ok()) << (empty.ok() ? "" : empty.error().message);
+  EXPECT_TRUE(empty.value().items.empty());
+  EXPECT_FALSE(empty.value().has_more);
+  EXPECT_FALSE(empty.value().next_cursor.has_value());
+
+  SearchQuery query;
+  query.text = "full";
+  query.types = {EntityType::Track, EntityType::AlbumArtist};
+  query.artists = {"A", "B"};
+  query.album_artists = {"AA"};
+  query.page.limit = 7;
+  query.page.offset = 3;
+  query.page.cursor = "cur-1";
+  query.locale = "zh-CN";
+  query.include_unplayable = true;
+  auto page = provider.search(query, ctx);
+  ASSERT_TRUE(page.ok()) << (page.ok() ? "" : page.error().message);
+  EXPECT_TRUE(page.value().has_more);
+  ASSERT_TRUE(page.value().next_cursor.has_value());
+  EXPECT_EQ(*page.value().next_cursor, "next-1");
+  ASSERT_EQ(page.value().items.size(), 4u);
+
+  const SearchHit &rich = page.value().items[0];
+  EXPECT_EQ(rich.kind, EntityType::Track);
+  EXPECT_EQ(rich.ref, (SourceRef{"lua-search", EntityType::Track, "t1"}));
+  EXPECT_EQ(rich.title, "Song");
+  ASSERT_TRUE(rich.subtitle.has_value());
+  EXPECT_EQ(*rich.subtitle, "Sub");
+  ASSERT_EQ(rich.artists.size(), 1u);
+  EXPECT_EQ(rich.artists[0].ref,
+            (SourceRef{"lua-search", EntityType::Artist, "a1"}));
+  EXPECT_EQ(rich.artists[0].name, "Artist A");
+  ASSERT_EQ(rich.album_artists.size(), 1u);
+  EXPECT_EQ(rich.album_artists[0].ref,
+            (SourceRef{"lua-search", EntityType::AlbumArtist, "aa1"}));
+  EXPECT_EQ(rich.album_artists[0].name, "Album Artist");
+  ASSERT_TRUE(rich.album.has_value());
+  EXPECT_EQ(rich.album->ref,
+            (SourceRef{"lua-search", EntityType::Album, "al1"}));
+  EXPECT_EQ(rich.album->title, "Album");
+  ASSERT_TRUE(rich.artwork.has_value());
+  EXPECT_EQ(rich.artwork->owner,
+            (SourceRef{"lua-search", EntityType::Track, "t1"}));
+  EXPECT_EQ(rich.artwork->kind, "primary");
+  ASSERT_TRUE(rich.artwork->width.has_value());
+  EXPECT_EQ(*rich.artwork->width, 100);
+  ASSERT_TRUE(rich.artwork->height.has_value());
+  EXPECT_EQ(*rich.artwork->height, 200);
+  ASSERT_TRUE(rich.duration_ms.has_value());
+  EXPECT_EQ(*rich.duration_ms, 123456);
+  EXPECT_FALSE(rich.playable);
+
+  const SearchHit &minimal = page.value().items[1];
+  EXPECT_EQ(minimal.kind, EntityType::Album);
+  EXPECT_EQ(minimal.ref,
+            (SourceRef{"lua-search", EntityType::Album, "al2"}));
+  EXPECT_EQ(minimal.title, "Album Only");
+  EXPECT_FALSE(minimal.subtitle.has_value());
+  EXPECT_TRUE(minimal.artists.empty());
+  EXPECT_TRUE(minimal.album_artists.empty());
+  EXPECT_FALSE(minimal.album.has_value());
+  EXPECT_FALSE(minimal.artwork.has_value());
+  EXPECT_FALSE(minimal.duration_ms.has_value());
+  EXPECT_TRUE(minimal.playable);
+
+  EXPECT_EQ(page.value().items[2].kind, EntityType::AlbumArtist);
+  EXPECT_EQ(page.value().items[2].ref,
+            (SourceRef{"lua-search", EntityType::AlbumArtist, "aa2"}));
+  EXPECT_EQ(page.value().items[3].kind, EntityType::Playlist);
+  EXPECT_EQ(page.value().items[3].ref,
+            (SourceRef{"lua-search", EntityType::Playlist, "p1"}));
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, SearchRejectsMalformedResultsAndHits) {
+  TempTree tree;
+  tree.add_plugin("01-search", "search", search_plugin(R"(
+    local function ref(entity_type, entity_id)
+      return {
+        library_id = "lua-search",
+        entity_type = entity_type,
+        entity_id = entity_id,
+      }
+    end
+    local function hit(kind, entity_type, entity_id, title)
+      return { kind = kind, ref = ref(entity_type, entity_id), title = title }
+    end
+    if query.text == "bare-nil" then return nil end
+    if query.text == "non-table" then return 7 end
+    if query.text == "missing-items" then return {} end
+    if query.text == "bad-items" then return { items = "x" } end
+    if query.text == "bad-has-more" then
+      return { items = {}, has_more = "yes" }
+    end
+    if query.text == "bad-cursor" then
+      return { items = {}, next_cursor = 1 }
+    end
+    if query.text == "bad-kind" then
+      return { items = { hit("bogus", "track", "t1", "x") } }
+    end
+    if query.text == "kind-mismatch" then
+      return { items = { hit("album", "track", "t1", "x") } }
+    end
+    if query.text == "missing-title" then
+      return { items = { { kind = "track", ref = ref("track", "t1") } } }
+    end
+    if query.text == "empty-title" then
+      return { items = { hit("track", "track", "t1", "") } }
+    end
+    if query.text == "foreign-ref" then
+      return {
+        items = {
+          {
+            kind = "track",
+            ref = {
+              library_id = "other",
+              entity_type = "track",
+              entity_id = "t1",
+            },
+            title = "x",
+          },
+        },
+      }
+    end
+    if query.text == "empty-id" then
+      return { items = { hit("track", "track", "", "x") } }
+    end
+    if query.text == "bad-ref-type" then
+      return { items = { hit("track", "bogus", "t1", "x") } }
+    end
+    if query.text == "bad-subtitle" then
+      local h = hit("track", "track", "t1", "x")
+      h.subtitle = 1
+      return { items = { h } }
+    end
+    if query.text == "bad-playable" then
+      local h = hit("track", "track", "t1", "x")
+      h.playable = "yes"
+      return { items = { h } }
+    end
+    if query.text == "bad-artwork" then
+      return {
+        items = {
+          {
+            kind = "track",
+            ref = ref("track", "t1"),
+            title = "x",
+            artwork = {
+              owner = {
+                library_id = "other",
+                entity_type = "track",
+                entity_id = "t2",
+              },
+            },
+          },
+        },
+      }
+    end
+    if query.text == "bad-artist-link" then
+      return {
+        items = {
+          {
+            kind = "track",
+            ref = ref("track", "t1"),
+            title = "x",
+            artists = {
+              { ref = ref("track", "a1"), name = "A" },
+            },
+          },
+        },
+      }
+    end
+    if query.text == "bad-album" then
+      return {
+        items = {
+          {
+            kind = "track",
+            ref = ref("track", "t1"),
+            title = "x",
+            album = { ref = ref("track", "al1"), title = "Al" },
+          },
+        },
+      }
+    end
+    return { items = {} }
+  )"));
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  auto library = registry->library("lua-search");
+  ASSERT_NE(library, nullptr);
+  auto provider_opt = library->capability<Searcher>();
+  ASSERT_TRUE(provider_opt.has_value());
+  auto &provider = provider_opt->get();
+  CallContext ctx;
+  ctx.cancel = std::make_shared<RequestCancel>();
+
+  const char *bad_queries[] = {
+      "bare-nil",        "non-table",     "missing-items", "bad-items",
+      "bad-has-more",    "bad-cursor",    "bad-kind",      "kind-mismatch",
+      "missing-title",   "empty-title",   "foreign-ref",   "empty-id",
+      "bad-ref-type",    "bad-subtitle",  "bad-playable",  "bad-artwork",
+      "bad-artist-link", "bad-album",
+  };
+  for (const char *text : bad_queries) {
+    SearchQuery query;
+    query.text = text;
+    auto bad = provider.search(query, ctx);
+    ASSERT_FALSE(bad.ok()) << text;
+    EXPECT_EQ(bad.error().code, ErrorCode::InvalidRequest) << text;
+    EXPECT_EQ(bad.error().library_id, "lua-search") << text;
+    EXPECT_EQ(bad.error().capability, "search") << text;
+  }
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, SearchPreservesScriptErrorsAndHandlesStop) {
+  TempTree tree;
+  tree.add_plugin("01-search", "search", search_plugin(R"(
+    if query.text == "not-found" then
+      return nil, {
+        code = "not_found",
+        message = "no match",
+        retryable = true,
+      }
+    end
+    if query.text == "unavailable" then
+      return nil, {
+        code = "provider_unavailable",
+        message = "upstream down",
+        retryable = true,
+      }
+    end
+    if query.text == "throw" then error("boom") end
+    return { items = {} }
+  )"));
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  auto library = registry->library("lua-search");
+  ASSERT_NE(library, nullptr);
+  auto provider_opt = library->capability<Searcher>();
+  ASSERT_TRUE(provider_opt.has_value());
+  auto &provider = provider_opt->get();
+  CallContext ctx;
+  ctx.cancel = std::make_shared<RequestCancel>();
+
+  SearchQuery not_found_query;
+  not_found_query.text = "not-found";
+  auto not_found = provider.search(not_found_query, ctx);
+  ASSERT_FALSE(not_found.ok());
+  EXPECT_EQ(not_found.error().code, ErrorCode::NotFound);
+  EXPECT_EQ(not_found.error().message, "no match");
+  EXPECT_TRUE(not_found.error().retryable);
+  EXPECT_EQ(not_found.error().library_id, "lua-search");
+  EXPECT_EQ(not_found.error().capability, "search");
+
+  SearchQuery unavailable_query;
+  unavailable_query.text = "unavailable";
+  auto unavailable = provider.search(unavailable_query, ctx);
+  ASSERT_FALSE(unavailable.ok());
+  EXPECT_EQ(unavailable.error().code, ErrorCode::ProviderUnavailable);
+  EXPECT_EQ(unavailable.error().message, "upstream down");
+  EXPECT_TRUE(unavailable.error().retryable);
+  EXPECT_EQ(unavailable.error().library_id, "lua-search");
+  EXPECT_EQ(unavailable.error().capability, "search");
+
+  SearchQuery throw_query;
+  throw_query.text = "throw";
+  auto thrown = provider.search(throw_query, ctx);
+  ASSERT_FALSE(thrown.ok());
+  EXPECT_EQ(thrown.error().code, ErrorCode::Internal);
+  EXPECT_EQ(thrown.error().library_id, "lua-search");
+  EXPECT_EQ(thrown.error().capability, "search");
+
+  CallContext stopped;
+  stopped.cancel = std::make_shared<RequestCancel>();
+  stopped.cancel->cancel(media_library::StopReason::ClientGone);
+  auto stopped_result = provider.search(throw_query, stopped);
+  ASSERT_FALSE(stopped_result.ok());
+  EXPECT_EQ(stopped_result.error().code, ErrorCode::Cancelled);
+  EXPECT_EQ(stopped_result.error().message, "client disconnected");
+  EXPECT_EQ(stopped_result.error().library_id, "lua-search");
+  EXPECT_EQ(stopped_result.error().capability, "search");
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, SearchReleaseCallbacksClearsSearchCallback) {
+  TempTree tree;
+  tree.add_plugin("01-search", "search", search_plugin(R"(
+    return { items = {} }
+  )"));
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  auto library = registry->library("lua-search");
+  ASSERT_NE(library, nullptr);
+  auto lua_library = dynamic_cast<LuaLibrary *>(library.get());
+  ASSERT_NE(lua_library, nullptr);
+  auto provider_opt = library->capability<Searcher>();
+  ASSERT_TRUE(provider_opt.has_value());
+  CallContext ctx;
+  ctx.cancel = std::make_shared<RequestCancel>();
+
+  lua_library->release_callbacks();
+
+  SearchQuery query;
+  query.text = "anything";
+  auto failed = provider_opt->get().search(query, ctx);
+  ASSERT_FALSE(failed.ok());
+  EXPECT_EQ(failed.error().code, ErrorCode::Internal);
+  EXPECT_EQ(failed.error().library_id, "lua-search");
+  EXPECT_EQ(failed.error().capability, "search");
 
   host.close();
 }
