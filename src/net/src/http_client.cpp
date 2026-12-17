@@ -14,7 +14,9 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sys/socket.h>
 #include <thread>
+#include <unistd.h>
 #include <utility>
 
 namespace http_client {
@@ -123,15 +125,51 @@ struct SharedStream {
   bool timed_out = false;
   // 是否跟随 3xx：中间跳转的响应头不能当作最终响应头。
   bool follow_redirects = false;
+  // 当前传输使用的 socket；cancel() 主动 shutdown 它，立即打断阻塞 recv。
+  curl_socket_t socket_fd = CURL_SOCKET_BAD;
 
   void cancel() {
     cancelled.store(true);
     if (buffer) {
       buffer->cancel();
     }
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (socket_fd != CURL_SOCKET_BAD) {
+        ::shutdown(socket_fd, SHUT_RDWR);
+      }
+    }
     cv.notify_all();
   }
 };
+
+int stream_sockopt_cb(void *user, curl_socket_t curlfd,
+                      curlsocktype purpose) {
+  if (purpose != CURLSOCKTYPE_IPCXN) {
+    return CURL_SOCKOPT_OK;
+  }
+  auto *shared = static_cast<SharedStream *>(user);
+  std::lock_guard<std::mutex> lock(shared->mutex);
+  if (shared->cancelled.load()) {
+    return CURL_SOCKOPT_ERROR;
+  }
+  shared->socket_fd = curlfd;
+  return CURL_SOCKOPT_OK;
+}
+
+int stream_closesocket_cb(void *user, curl_socket_t item) {
+  auto *shared = static_cast<SharedStream *>(user);
+  {
+    std::lock_guard<std::mutex> lock(shared->mutex);
+    if (shared->socket_fd == item) {
+      shared->socket_fd = CURL_SOCKET_BAD;
+    }
+  }
+  if (item == CURL_SOCKET_BAD) {
+    return 0;
+  }
+  return ::close(item) == 0 ? 0 : -1;
+}
 
 std::size_t stream_appendix_cb(char *buffer, std::size_t size,
                                std::size_t count, void *user) {
@@ -469,6 +507,11 @@ Stream openStream(const Url &base, const std::string &path,
     curl_easy_setopt(handle, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(handle, CURLOPT_XFERINFOFUNCTION, progress_cb);
     curl_easy_setopt(handle, CURLOPT_XFERINFODATA, shared.get());
+    curl_easy_setopt(handle, CURLOPT_SOCKOPTFUNCTION, stream_sockopt_cb);
+    curl_easy_setopt(handle, CURLOPT_SOCKOPTDATA, shared.get());
+    curl_easy_setopt(handle, CURLOPT_CLOSESOCKETFUNCTION,
+                     stream_closesocket_cb);
+    curl_easy_setopt(handle, CURLOPT_CLOSESOCKETDATA, shared.get());
     setCommonOptions(handle, base_copy);
     if (max_redirects > 0) {
       curl_easy_setopt(handle, CURLOPT_FOLLOWLOCATION, 1L);

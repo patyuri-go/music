@@ -39,6 +39,7 @@ using musicd::plugin::LoadResult;
 using musicd::plugin::PendingRequest;
 using musicd::plugin::PluginHost;
 using musicd::plugin::PluginHostModule;
+using musicd::plugin::PluginExecutor;
 using musicd::plugin::PluginHostOptions;
 using musicd::plugin::PluginModuleContext;
 
@@ -258,6 +259,31 @@ public:
 
 private:
   std::mutex mutex_;
+};
+
+class WeakExecutorModule final : public PluginHostModule {
+public:
+  Status install(const PluginModuleContext &ctx) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    weak_by_id_[ctx.plugin_id] = ctx.executor;
+    return Status::success();
+  }
+  Status commit(const PluginModuleContext &) override {
+    return Status::success();
+  }
+  void discard(const PluginModuleContext &) noexcept override {}
+  void close() noexcept override {}
+
+  std::weak_ptr<PluginExecutor> weak_for(const std::string &plugin_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = weak_by_id_.find(plugin_id);
+    return it == weak_by_id_.end() ? std::weak_ptr<PluginExecutor>()
+                                   : it->second;
+  }
+
+private:
+  std::mutex mutex_;
+  std::map<std::string, std::weak_ptr<PluginExecutor>> weak_by_id_;
 };
 
 constexpr const char *kExpectInvalidHelper = R"LUA(
@@ -925,5 +951,49 @@ end
   EXPECT_EQ(inspect->close_status, "ok");
   EXPECT_TRUE(state->requests.empty());
 }
+
+TEST(PluginHttpModuleTest, AwaitYieldDoesNotLeakRequest) {
+  TempTree tree;
+  auto state = std::make_shared<FakeState>();
+  state->set_responder([](const CapturedRequest &) {
+    ScriptedResponse scripted = reply(200, "ok");
+    scripted.delay_ms = 100;
+    return scripted;
+  });
+  auto module = make_http_module(state);
+  auto weak_module = std::make_shared<WeakExecutorModule>();
+  tree.add_plugin("demo", "demo-id", R"LUA(
+local response, err = host.http.request{
+  url = "https://example.test/slow",
+  timeout_ms = 5000,
+}:await()
+assert(response ~= nil and err == nil and response.body == "ok")
+)LUA");
+
+  std::weak_ptr<PluginExecutor> weak_executor;
+  bool assigned = false;
+  bool loaded_ok = false;
+  std::string load_error;
+  {
+    PluginHost host(options_for(tree, {module, weak_module}));
+    auto loaded = host.load_all();
+    if (!loaded.ok()) {
+      load_error = loaded.error().message;
+    } else if (!loaded.value().errors.empty()) {
+      load_error = loaded.value().errors.front();
+    } else {
+      loaded_ok = true;
+    }
+    weak_executor = weak_module->weak_for("demo-id");
+    assigned = true;
+    host.close();
+  }
+
+  ASSERT_TRUE(loaded_ok) << load_error;
+  ASSERT_TRUE(assigned);
+  EXPECT_TRUE(weak_executor.expired())
+      << "lua_pending_await 在挂起路径泄漏了 PendingRequest/executor";
+}
+
 
 } // namespace

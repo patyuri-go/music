@@ -55,6 +55,10 @@ public:
   // 当前没有正在执行的调用时（例如模块 commit），awaitable 会被立即取消。
   virtual void track(std::shared_ptr<PluginAwaitable> awaitable) = 0;
 
+  // 登记到当前宿主→Lua 调用协程的结束清理。协程结束（正常返回、出错、
+  // 取消或关闭）时执行；当前没有正在执行的协程时立即执行。
+  virtual void bind_coroutine_cleanup(std::function<void()> cleanup) = 0;
+
   // 只能在 runner 线程、当前调用的 Lua C 函数内调用：
   // - 已就绪：压入结果并返回压栈数量；
   // - 未就绪：登记为当前等待对象并挂起协程（内部 lua_yield，不返回）。

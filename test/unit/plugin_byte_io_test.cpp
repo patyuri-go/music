@@ -5,12 +5,15 @@
 // 本机监听的真实 POSIX HTTP 服务，覆盖 open_stream 的结果表、元数据推导、
 // 状态码、重定向、超时、取消以及阻塞 read 的 close 中断。
 
+#include "net/http_stream.h"
 #include "plugin/byte_io.h"
 #include "plugin/http/http_module.h"
 #include "plugin/plugin_host.h"
 
 #include <arpa/inet.h>
+#include <cerrno>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -18,15 +21,20 @@
 #include <gtest/gtest.h>
 #include <sol/sol.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -47,9 +55,13 @@ using musicd::plugin::LoadResult;
 using musicd::plugin::PluginHost;
 using musicd::plugin::PluginHostModule;
 using musicd::plugin::PluginHostOptions;
+using musicd::plugin::ByteIoSubmit;
+using musicd::plugin::PluginExecutor;
 using musicd::plugin::PluginModuleContext;
 using musicd::plugin::take_byte_reader;
 using musicd::plugin::take_byte_writer;
+using musicd::plugin::wrap_byte_reader;
+using musicd::plugin::wrap_byte_writer;
 
 class TempTree {
 public:
@@ -198,6 +210,241 @@ void expect_load_ok(PluginHost &host, LoadResult *out = nullptr) {
     *out = std::move(loaded).value();
   }
 }
+
+// 审计测试用的字节对象状态与受控调度队列。任务只在测试主线程显式
+// drain 时执行，用来确定性地观察排队期间 close/cancel/take 的交互。
+struct AuditSharedState {
+  bool push(std::function<void()> task) {
+    {
+      std::lock_guard<std::mutex> lock(task_mutex);
+      tasks.push_back(std::move(task));
+    }
+    task_cv.notify_all();
+    return true;
+  }
+
+  bool wait_for_tasks(std::size_t count, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(task_mutex);
+    return task_cv.wait_for(lock, timeout, [&]() {
+      return tasks.size() >= count;
+    });
+  }
+
+  void run_all() {
+    std::deque<std::function<void()>> local;
+    {
+      std::lock_guard<std::mutex> lock(task_mutex);
+      local.swap(tasks);
+    }
+    while (!local.empty()) {
+      auto task = std::move(local.front());
+      local.pop_front();
+      task();
+    }
+  }
+
+  std::mutex task_mutex;
+  std::condition_variable task_cv;
+  std::deque<std::function<void()>> tasks;
+  std::atomic<int> read_calls{0};
+  std::atomic<int> abort_calls{0};
+  std::atomic<int> write_calls{0};
+  std::atomic<int> finish_calls{0};
+  std::weak_ptr<PluginExecutor> executor_weak;
+};
+
+class AuditReader final : public IByteReader {
+public:
+  AuditReader(AuditSharedState *state, std::string data)
+      : state_(state), data_(std::move(data)) {}
+
+  musicd::Result<std::size_t, musicd::io::ByteIoError>
+  read(musicd::io::ByteSpan buffer) override {
+    state_->read_calls.fetch_add(1);
+    if (aborted_.load()) {
+      return musicd::Result<std::size_t, musicd::io::ByteIoError>::failure(
+          musicd::io::ByteIoError::Aborted);
+    }
+    if (buffer.size() == 0 || offset_ >= data_.size()) {
+      return musicd::Result<std::size_t, musicd::io::ByteIoError>::success(0);
+    }
+    const std::size_t count =
+        std::min(buffer.size(), data_.size() - offset_);
+    std::memcpy(buffer.data(), data_.data() + offset_, count);
+    offset_ += count;
+    return musicd::Result<std::size_t, musicd::io::ByteIoError>::success(
+        count);
+  }
+
+  void abort() noexcept override {
+    state_->abort_calls.fetch_add(1);
+    aborted_.store(true);
+  }
+
+private:
+  AuditSharedState *state_;
+  std::string data_;
+  std::size_t offset_ = 0;
+  std::atomic<bool> aborted_{false};
+};
+
+class AuditWriter final : public IByteWriter {
+public:
+  explicit AuditWriter(AuditSharedState *state) : state_(state) {}
+
+  musicd::Result<std::size_t, musicd::io::ByteIoError>
+  write(musicd::io::ConstByteSpan buffer) override {
+    state_->write_calls.fetch_add(1);
+    return musicd::Result<std::size_t, musicd::io::ByteIoError>::success(
+        buffer.size());
+  }
+
+  musicd::Result<void, musicd::io::ByteIoError> finish() override {
+    state_->finish_calls.fetch_add(1);
+    return musicd::Result<void, musicd::io::ByteIoError>::success();
+  }
+
+private:
+  AuditSharedState *state_;
+};
+
+class AuditPlainReader final : public IByteReader {
+public:
+  musicd::Result<std::size_t, musicd::io::ByteIoError>
+  read(musicd::io::ByteSpan) override {
+    if (aborted_.load()) {
+      return musicd::Result<std::size_t, musicd::io::ByteIoError>::failure(
+          musicd::io::ByteIoError::Aborted);
+    }
+    return musicd::Result<std::size_t, musicd::io::ByteIoError>::success(0);
+  }
+
+  void abort() noexcept override { aborted_.store(true); }
+
+private:
+  std::atomic<bool> aborted_{false};
+};
+
+class AuditFailingReader final : public IByteReader {
+public:
+  musicd::Result<std::size_t, musicd::io::ByteIoError>
+  read(musicd::io::ByteSpan) override {
+    return musicd::Result<std::size_t, musicd::io::ByteIoError>::failure(
+        musicd::io::ByteIoError::Disconnected);
+  }
+};
+
+class AuditModule final : public PluginHostModule {
+public:
+  Status install(const PluginModuleContext &ctx) override {
+    auto state = std::make_shared<AuditSharedState>();
+    state->executor_weak = ctx.executor;
+    AuditSharedState *raw_state = state.get();
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      states_[ctx.plugin_id] = std::move(state);
+    }
+
+    lua_State *L = ctx.lua.lua_state();
+    sol::table host = ctx.host_table;
+    sol::table audit = sol::state_view(L).create_table();
+    host["audit"] = audit;
+    add_audit_fn(L, audit, "reader", &AuditModule::audit_reader, raw_state);
+    add_audit_fn(L, audit, "writer", &AuditModule::audit_writer, raw_state);
+    add_audit_fn(L, audit, "plain_reader", &AuditModule::audit_plain_reader,
+                 raw_state);
+    add_audit_fn(L, audit, "failing_reader", &AuditModule::audit_failing_reader,
+                 raw_state);
+    add_audit_fn(L, audit, "sleep_ms", &AuditModule::audit_sleep_ms, raw_state);
+    return Status::success();
+  }
+
+  Status commit(const PluginModuleContext &) override {
+    return Status::success();
+  }
+  void discard(const PluginModuleContext &) noexcept override {}
+  void close() noexcept override {}
+
+  std::shared_ptr<AuditSharedState> state_for(const std::string &plugin_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = states_.find(plugin_id);
+    return it == states_.end() ? nullptr : it->second;
+  }
+
+private:
+  static void add_audit_fn(lua_State *L, sol::table &audit, const char *name,
+                           lua_CFunction fn, AuditSharedState *state) {
+    sol::stack::push(L, sol::make_closure(fn, static_cast<void *>(state)));
+    audit[name] = sol::stack::pop<sol::object>(L);
+  }
+
+  static AuditSharedState *state_of(lua_State *L) {
+    return static_cast<AuditSharedState *>(
+        sol::stack::get<void *>(L, lua_upvalueindex(1)));
+  }
+
+  static ByteIoSubmit submit_for(AuditSharedState *state) {
+    return [state](std::function<void()> task) {
+      return state->push(std::move(task));
+    };
+  }
+
+  static int audit_reader(lua_State *L) {
+    AuditSharedState *state = state_of(L);
+    if (lua_gettop(L) < 1 || lua_type(L, 1) != LUA_TSTRING) {
+      lua_pushliteral(L, "audit.reader 需要字符串参数");
+      return lua_error(L);
+    }
+    std::size_t length = 0;
+    const char *bytes = lua_tolstring(L, 1, &length);
+    std::string data(bytes, length);
+    sol::object handle = wrap_byte_reader(
+        sol::state_view(L), state->executor_weak.lock(),
+        std::unique_ptr<IByteReader>(new AuditReader(state, std::move(data))),
+        submit_for(state));
+    sol::stack::push(L, handle);
+    return 1;
+  }
+
+  static int audit_writer(lua_State *L) {
+    AuditSharedState *state = state_of(L);
+    sol::object handle = wrap_byte_writer(
+        sol::state_view(L), state->executor_weak.lock(),
+        std::unique_ptr<IByteWriter>(new AuditWriter(state)),
+        submit_for(state));
+    sol::stack::push(L, handle);
+    return 1;
+  }
+
+  static int audit_plain_reader(lua_State *L) {
+    AuditSharedState *state = state_of(L);
+    sol::object handle = wrap_byte_reader(
+        sol::state_view(L), state->executor_weak.lock(),
+        std::unique_ptr<IByteReader>(new AuditPlainReader()));
+    sol::stack::push(L, handle);
+    return 1;
+  }
+
+  static int audit_failing_reader(lua_State *L) {
+    AuditSharedState *state = state_of(L);
+    sol::object handle = wrap_byte_reader(
+        sol::state_view(L), state->executor_weak.lock(),
+        std::unique_ptr<IByteReader>(new AuditFailingReader()));
+    sol::stack::push(L, handle);
+    return 1;
+  }
+
+  static int audit_sleep_ms(lua_State *L) {
+    const int ms = luaL_optinteger(L, 1, 0);
+    if (ms > 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    }
+    return 0;
+  }
+
+  std::mutex mutex_;
+  std::map<std::string, std::shared_ptr<AuditSharedState>> states_;
+};
 
 // ---------------------------------------------------------------------------
 // 本机最小 HTTP 服务：支持自定义路由行为，给 open_stream 测试真实 socket。
@@ -811,24 +1058,22 @@ TEST(PluginByteIoHttpTest, OpenStreamTimeoutCancelAndCloseInterruptRead) {
   TempTree tree;
   const std::string script =
       "local BASE = \"" + base + "\"\n" + R"(
-function setup(host, settings)
-  local slow = host.http.open_stream{url = BASE .. "/slow", timeout_ms = 60}
-  local sr, serr = slow:await()
-  assert(sr == nil and serr ~= nil and serr.code == "timeout")
+local slow = host.http.open_stream{url = BASE .. "/slow", timeout_ms = 60}
+local sr, serr = slow:await()
+assert(sr == nil and serr ~= nil and serr.code == "timeout")
 
-  local pending = host.http.open_stream{url = BASE .. "/slow", timeout_ms = 5000}
-  pending:cancel()
-  local cr, cerr = pending:await()
-  assert(cr == nil and cerr ~= nil and cerr.code == "cancelled")
+local pending = host.http.open_stream{url = BASE .. "/slow", timeout_ms = 5000}
+pending:cancel()
+local cr, cerr = pending:await()
+assert(cr == nil and cerr ~= nil and cerr.code == "cancelled")
 
-  local held = host.http.open_stream{url = BASE .. "/hold"}:await()
-  assert(held ~= nil and held.status == 200)
-  local op = held.reader:read(4)
-  assert(op ~= nil)
-  assert(held.reader:close() == true)
-  local data, derr = op:await()
-  assert(data == nil and derr ~= nil and derr.code == "cancelled")
-end
+local held = host.http.open_stream{url = BASE .. "/hold"}:await()
+assert(held ~= nil and held.status == 200)
+local op = held.reader:read(4)
+assert(op ~= nil)
+assert(held.reader:close() == true)
+local data, derr = op:await()
+assert(data == nil and derr ~= nil and derr.code == "cancelled")
 )";
   tree.add_plugin("demo", "demo-id", script);
 
@@ -836,5 +1081,389 @@ end
   expect_load_ok(host);
   host.close();
 }
+
+// ---------------------------------------------------------------------------
+// 字节 IO / HTTP 流式设计不一致审计项的行为断言。
+// 需要修复后转绿的用例在此阶段保持失败，作为问题存在的红灯证据。
+// ---------------------------------------------------------------------------
+
+TEST(PluginByteIoAuditTest, ReaderCloseCannotLetQueuedTaskAccessReader) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", R"LUA(
+local r = host.audit.reader("abcd")
+local op = r:read(4)
+assert(op ~= nil)
+assert(r:close() == true)
+host.capture_reader(r)
+)LUA");
+
+  auto audit = std::make_shared<AuditModule>();
+  auto capture = std::make_shared<CaptureModule>();
+  PluginHost host(options_for(tree, {audit, capture}));
+  expect_load_ok(host);
+
+  auto capture_state = capture->state_for("demo-id");
+  ASSERT_NE(capture_state, nullptr);
+  {
+    std::lock_guard<std::mutex> lock(capture_state->mutex);
+    EXPECT_EQ(capture_state->reader, nullptr);
+    EXPECT_EQ(capture_state->reader_error, "invalid_request");
+  }
+
+  auto audit_state = audit->state_for("demo-id");
+  ASSERT_NE(audit_state, nullptr);
+  ASSERT_TRUE(audit_state->wait_for_tasks(1, std::chrono::milliseconds(1000)));
+  audit_state->run_all();
+  EXPECT_EQ(audit_state->read_calls.load(), 0)
+      << "排队任务在 close/cancel 后仍然调用了底层 reader";
+  EXPECT_EQ(audit_state->abort_calls.load(), 1);
+  host.close();
+}
+
+TEST(PluginByteIoAuditHttpTest, CompletedOpenStreamNotAwaitedClosesOnReturn) {
+  std::atomic<bool> headers_sent{false};
+  std::atomic<bool> peer_closed{false};
+  LocalHttpServer server([&headers_sent, &peer_closed](
+                             const HttpRequest &request, int fd) {
+    if (request.path != "/linger") {
+      send_all(fd, response_bytes(404, "Not Found",
+                                  {{"Content-Length", "0"}}, ""));
+      return;
+    }
+    send_all(fd,
+             "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\n"
+             "Content-Length: 100000\r\nConnection: close\r\n\r\n");
+    headers_sent.store(true);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    while (std::chrono::steady_clock::now() < deadline) {
+      pollfd pfd{};
+      pfd.fd = fd;
+      pfd.events = POLLIN | POLLHUP | POLLERR;
+      const int rc = ::poll(&pfd, 1, 25);
+      if (rc < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        break;
+      }
+      if (rc == 0) {
+        continue;
+      }
+      if ((pfd.revents & (POLLHUP | POLLERR)) != 0) {
+        peer_closed.store(true);
+        return;
+      }
+      if ((pfd.revents & POLLIN) != 0) {
+        char buffer[256];
+        const ssize_t n =
+            ::recv(fd, buffer, sizeof(buffer), MSG_DONTWAIT);
+        if (n == 0) {
+          peer_closed.store(true);
+          return;
+        }
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+            errno != EINTR) {
+          peer_closed.store(true);
+          return;
+        }
+      }
+    }
+  });
+  const std::string base =
+      "http://127.0.0.1:" + std::to_string(server.port());
+
+  TempTree tree;
+  const std::string script =
+      "local BASE = \"" + base + "\"\n" + R"(
+held = host.http.open_stream{url = BASE .. "/linger"}
+assert(held ~= nil)
+host.audit.sleep_ms(300)
+)";
+  tree.add_plugin("demo", "demo-id", script);
+
+  auto audit = std::make_shared<AuditModule>();
+  PluginHost host(options_for(tree, {audit, make_http_module()}));
+  expect_load_ok(host);
+
+  const auto sent_deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+  while (!headers_sent.load() &&
+         std::chrono::steady_clock::now() < sent_deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_TRUE(headers_sent.load());
+
+  const auto close_deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+  while (!peer_closed.load() &&
+         std::chrono::steady_clock::now() < close_deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_TRUE(peer_closed.load())
+      << "capability 返回后未 await 的 open_stream 句柄仍保持连接";
+  host.close();
+}
+
+TEST(PluginByteIoAuditTest, TakeWriterRejectsBusyQueuedWriter) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", R"LUA(
+local w = host.audit.writer()
+local op = w:write("x")
+assert(op ~= nil)
+host.capture_writer(w)
+op:cancel()
+)LUA");
+
+  auto audit = std::make_shared<AuditModule>();
+  auto capture = std::make_shared<CaptureModule>();
+  PluginHost host(options_for(tree, {audit, capture}));
+  expect_load_ok(host);
+
+  auto capture_state = capture->state_for("demo-id");
+  ASSERT_NE(capture_state, nullptr);
+  {
+    std::lock_guard<std::mutex> lock(capture_state->mutex);
+    EXPECT_EQ(capture_state->writer, nullptr);
+    EXPECT_EQ(capture_state->writer_error, "conflict");
+  }
+  auto audit_state = audit->state_for("demo-id");
+  ASSERT_NE(audit_state, nullptr);
+  ASSERT_TRUE(audit_state->wait_for_tasks(1, std::chrono::milliseconds(1000)));
+  audit_state->run_all();
+  EXPECT_EQ(audit_state->write_calls.load(), 0);
+  host.close();
+}
+
+TEST(PluginByteIoAuditTest, TakeReaderRejectsFailedReader) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", R"LUA(
+local r = host.audit.failing_reader()
+local op = r:read(4)
+local data, err = op:await()
+assert(data == nil and err ~= nil and err.code == "provider_unavailable")
+host.capture_reader(r)
+)LUA");
+
+  auto audit = std::make_shared<AuditModule>();
+  auto capture = std::make_shared<CaptureModule>();
+  PluginHost host(options_for(tree, {audit, capture}));
+  expect_load_ok(host);
+
+  auto capture_state = capture->state_for("demo-id");
+  ASSERT_NE(capture_state, nullptr);
+  {
+    std::lock_guard<std::mutex> lock(capture_state->mutex);
+    EXPECT_EQ(capture_state->reader, nullptr);
+    EXPECT_EQ(capture_state->reader_error, "invalid_request")
+        << "失败后的 reader 仍可以被 take_byte_reader 转移";
+  }
+  host.close();
+}
+
+TEST(PluginByteIoAuditTest, AwaitYieldDoesNotLeakByteOperation) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", R"LUA(
+local r = host.audit.reader("abcdef")
+local op = r:read(2)
+assert(op ~= nil)
+local data, err = op:await()
+assert(data == "ab" and err == nil)
+)LUA");
+
+  auto audit = std::make_shared<AuditModule>();
+  std::weak_ptr<PluginExecutor> weak_executor;
+  bool assigned = false;
+  bool loaded_ok = false;
+  std::string load_error;
+  {
+    PluginHost host(options_for(tree, {audit}));
+    std::thread loader([&]() {
+      auto loaded = host.load_all();
+      if (!loaded.ok()) {
+        load_error = loaded.error().message;
+      } else if (!loaded.value().errors.empty()) {
+        load_error = loaded.value().errors.front();
+      } else {
+        loaded_ok = true;
+      }
+    });
+
+    std::shared_ptr<AuditSharedState> audit_state;
+    for (int i = 0; i < 2000 && !audit_state; ++i) {
+      audit_state = audit->state_for("demo-id");
+      if (!audit_state) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    }
+    bool queued = false;
+    if (audit_state) {
+      queued = audit_state->wait_for_tasks(1, std::chrono::milliseconds(2000));
+    }
+    if (queued) {
+      audit_state->run_all();
+    }
+    loader.join();
+    if (audit_state) {
+      weak_executor = audit_state->executor_weak;
+      assigned = true;
+    }
+    host.close();
+  }
+
+  ASSERT_TRUE(loaded_ok) << load_error;
+  ASSERT_TRUE(assigned);
+  EXPECT_TRUE(weak_executor.expired())
+      << "lua_op_await 在挂起路径泄漏了 PendingByteOp/executor";
+}
+
+TEST(PluginByteIoAuditHttpTest, AwaitYieldDoesNotLeakOpenStream) {
+  LocalHttpServer server(make_test_handler());
+  const std::string base =
+      "http://127.0.0.1:" + std::to_string(server.port());
+
+  TempTree tree;
+  const std::string script =
+      "local BASE = \"" + base + "\"\n" + R"(
+local res, err = host.http.open_stream{url = BASE .. "/slow", timeout_ms = 5000}:await()
+assert(res ~= nil and err == nil)
+)";
+  tree.add_plugin("demo", "demo-id", script);
+
+  auto audit = std::make_shared<AuditModule>();
+  std::weak_ptr<PluginExecutor> weak_executor;
+  bool assigned = false;
+  bool loaded_ok = false;
+  std::string load_error;
+  {
+    PluginHost host(options_for(tree, {audit, make_http_module()}));
+    auto loaded = host.load_all();
+    if (!loaded.ok()) {
+      load_error = loaded.error().message;
+    } else if (!loaded.value().errors.empty()) {
+      load_error = loaded.value().errors.front();
+    } else {
+      loaded_ok = true;
+    }
+    auto audit_state = audit->state_for("demo-id");
+    if (audit_state) {
+      weak_executor = audit_state->executor_weak;
+      assigned = true;
+    }
+    host.close();
+  }
+
+  ASSERT_TRUE(loaded_ok) << load_error;
+  ASSERT_TRUE(assigned);
+  EXPECT_TRUE(weak_executor.expired())
+      << "lua_stream_open_await 在挂起路径泄漏了 PendingStreamOpen/executor";
+}
+
+TEST(PluginByteIoAuditTest, ByteWritersShareMetaTable) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", R"LUA(
+local memory_writer = host.bytes.writer()
+local wrapped_writer = host.audit.writer()
+assert(memory_writer ~= nil and wrapped_writer ~= nil)
+local memory_meta = getmetatable(memory_writer)
+local wrapped_meta = getmetatable(wrapped_writer)
+assert(memory_meta == wrapped_meta,
+       "writer 元表不同: memory=" .. tostring(memory_meta) ..
+       " wrapped=" .. tostring(wrapped_meta))
+
+local memory_reader = host.bytes.reader("x")
+local wrapped_reader = host.audit.reader("y")
+assert(getmetatable(memory_reader) == getmetatable(wrapped_reader))
+)LUA");
+
+  auto audit = std::make_shared<AuditModule>();
+  PluginHost host(options_for(tree, {audit}));
+  auto loaded = host.load_all();
+  ASSERT_TRUE(loaded.ok()) << (loaded.ok() ? "" : loaded.error().message);
+  EXPECT_TRUE(loaded.value().errors.empty())
+      << (loaded.value().errors.empty() ? "" : loaded.value().errors.front());
+  host.close();
+}
+
+TEST(PluginByteIoAuditHttpTest, FailedOpenStreamAwaitIsOneShot) {
+  LocalHttpServer server(make_test_handler());
+  const std::string base =
+      "http://127.0.0.1:" + std::to_string(server.port());
+
+  TempTree tree;
+  const std::string script =
+      "local BASE = \"" + base + "\"\n" + R"(
+local p = host.http.open_stream{url = BASE .. "/slow", timeout_ms = 60}
+local a, err1 = p:await()
+assert(a == nil and err1 ~= nil and err1.code == "timeout")
+local b, err2 = p:await()
+assert(b == nil and err2 ~= nil and err2.code == "invalid_request",
+       "失败后再次 await 应返回 invalid_request，实际: " .. tostring(err2 and err2.code))
+)";
+  tree.add_plugin("demo", "demo-id", script);
+
+  PluginHost host(options_for(tree, {make_http_module()}));
+  auto loaded = host.load_all();
+  ASSERT_TRUE(loaded.ok()) << (loaded.ok() ? "" : loaded.error().message);
+  EXPECT_TRUE(loaded.value().errors.empty())
+      << (loaded.value().errors.empty() ? "" : loaded.value().errors.front());
+  host.close();
+}
+
+TEST(PluginByteIoAuditTest, PlainReaderClosedCapabilityErrorsAreConsistent) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", R"LUA(
+local r = host.audit.plain_reader()
+assert(r ~= nil)
+assert(r:close() == true)
+local i, ie = r:info()
+local p, pe = r:prepare()
+local s, se = r:seek(0)
+assert(i == nil and ie ~= nil and ie.code == "cancelled",
+       "closed plain reader info 应返回 cancelled，实际: " .. tostring(ie and ie.code))
+assert(p == nil and pe ~= nil and pe.code == "cancelled")
+assert(s == nil and se ~= nil and se.code == "cancelled")
+)LUA");
+
+  PluginHost host(options_for(tree, {std::make_shared<AuditModule>()}));
+  auto loaded = host.load_all();
+  ASSERT_TRUE(loaded.ok()) << (loaded.ok() ? "" : loaded.error().message);
+  EXPECT_TRUE(loaded.value().errors.empty())
+      << (loaded.value().errors.empty() ? "" : loaded.value().errors.front());
+  host.close();
+}
+
+TEST(PluginByteIoAuditHttpTest, OpenStreamBypassesTransportFactory) {
+  LocalHttpServer server(make_test_handler());
+  const std::string base =
+      "http://127.0.0.1:" + std::to_string(server.port());
+
+  TempTree tree;
+  const std::string script =
+      "local BASE = \"" + base + "\"\n" + R"(
+local res, err = host.http.open_stream{url = BASE .. "/hello"}:await()
+assert(res ~= nil and err == nil)
+local data, derr = res.reader:read(5):await()
+assert(data == "hello" and derr == nil)
+)";
+  tree.add_plugin("demo", "demo-id", script);
+
+  std::atomic<int> factory_calls{0};
+  HttpModule::Options options;
+  options.worker_threads = 2;
+  options.stream_worker_threads = 2;
+  options.transport_factory = [&factory_calls](const http_client::Url &)
+      -> std::unique_ptr<http_client::HttpTransport> {
+    factory_calls.fetch_add(1);
+    return nullptr;
+  };
+  auto http = std::make_shared<HttpModule>(std::move(options));
+  PluginHost host(options_for(tree, {http}));
+  expect_load_ok(host);
+  EXPECT_EQ(factory_calls.load(), 0)
+      << "open_stream 仍绕过 TransportFactory（审计项 13）";
+  host.close();
+}
+
 
 } // namespace

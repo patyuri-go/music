@@ -442,6 +442,8 @@ public:
 
   void track(std::shared_ptr<PluginAwaitable> awaitable) override;
 
+  void bind_coroutine_cleanup(std::function<void()> cleanup) override;
+
   int await(std::shared_ptr<PluginAwaitable> awaitable) override;
 
   LuaCallStatus call_lua(
@@ -545,6 +547,7 @@ private:
     std::string error;
     std::shared_ptr<PluginAwaitable> waiting;
     std::vector<std::shared_ptr<PluginAwaitable>> tracked;
+    std::vector<std::function<void()>> cleanups;
 
     // 仅 call_lua 创建的协程使用；setup/close 协程这三个字段为空。
     std::shared_ptr<LuaCall> lua_call;
@@ -570,6 +573,21 @@ private:
       return;
     }
     current_->tracked.push_back(std::move(awaitable));
+  }
+
+  // Executor::bind_coroutine_cleanup 的落点。只允许 runner 线程调用。
+  void bind_coroutine_cleanup(std::function<void()> cleanup) {
+    if (!cleanup) {
+      return;
+    }
+    if (current_ == nullptr || current_->done) {
+      try {
+        cleanup();
+      } catch (...) {
+      }
+      return;
+    }
+    current_->cleanups.push_back(std::move(cleanup));
   }
 
   // Executor::await 的落点。只允许 runner 线程、当前调用的 Lua C 函数内调用。
@@ -642,6 +660,14 @@ private:
     cancel_waiting(call);
     call.waiting.reset();
     call.tracked.clear();
+    std::vector<std::function<void()>> cleanups;
+    cleanups.swap(call.cleanups);
+    for (auto &cleanup : cleanups) {
+      try {
+        cleanup();
+      } catch (...) {
+      }
+    }
   }
 
   // 一次 call_lua 协程结束：把结果/失败映射回等待的调用线程。
@@ -1357,6 +1383,20 @@ void Executor::track(std::shared_ptr<PluginAwaitable> awaitable) {
     return;
   }
   runner->track(std::move(awaitable));
+}
+
+void Executor::bind_coroutine_cleanup(std::function<void()> cleanup) {
+  Runner *runner = state_->runner.load(std::memory_order_acquire);
+  if (runner == nullptr) {
+    if (cleanup) {
+      try {
+        cleanup();
+      } catch (...) {
+      }
+    }
+    return;
+  }
+  runner->bind_coroutine_cleanup(std::move(cleanup));
 }
 
 int Executor::await(std::shared_ptr<PluginAwaitable> awaitable) {

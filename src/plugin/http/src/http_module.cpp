@@ -127,13 +127,13 @@ int lua_pending_await(lua_State *L) {
   if (slot == nullptr || !*slot) {
     return reject(L, "internal", "无效的请求句柄");
   }
-  PendingPtr pending = *slot;
+  PendingRequest *pending = slot->get();
   if (!pending->mark_awaiting()) {
     return reject(L, "invalid_request", "该请求已在等待中");
   }
   int count = 0;
-  if (pending->executor()) {
-    count = pending->executor()->await(pending);
+  if (PluginExecutor *executor = pending->executor().get()) {
+    count = executor->await(*slot);
   }
   if (count == 0 && pending->ready()) {
     count = pending->push_results(sol::state_view(L));
@@ -573,13 +573,14 @@ public:
       if (!resolved_) {
         code = "internal";
         message = "流打开尚未完成";
-      } else if (!result_ok_) {
-        code = error_code_;
-        message = error_message_;
-        retryable = error_retryable_;
       } else if (taken_) {
         code = "invalid_request";
         message = "流打开结果已被取走";
+      } else if (!result_ok_) {
+        taken_ = true;
+        code = error_code_;
+        message = error_message_;
+        retryable = error_retryable_;
       } else {
         taken_ = true;
         ok = true;
@@ -767,13 +768,13 @@ int lua_stream_open_await(lua_State *L) {
   if (slot == nullptr || !*slot) {
     return reject(L, "internal", "无效的流打开句柄");
   }
-  StreamOpenPtr pending = *slot;
+  PendingStreamOpen *pending = slot->get();
   if (!pending->mark_awaiting()) {
     return reject(L, "invalid_request", "该请求已在等待中");
   }
   int count = 0;
-  if (pending->executor()) {
-    count = pending->executor()->await(pending);
+  if (PluginExecutor *executor = pending->executor().get()) {
+    count = executor->await(*slot);
   }
   if (count == 0 && pending->ready()) {
     count = pending->push_results(sol::state_view(L));
@@ -1508,6 +1509,12 @@ struct HttpModule::Impl {
       pending->cancel();
     }
     state->executor->track(pending);
+    std::weak_ptr<PendingStreamOpen> weak_pending = pending;
+    state->executor->bind_coroutine_cleanup([weak_pending]() {
+      if (auto locked = weak_pending.lock()) {
+        locked->cancel();
+      }
+    });
     return stream_open_handle(L, std::move(pending));
   }
 

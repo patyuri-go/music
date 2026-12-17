@@ -22,7 +22,6 @@ namespace {
 
 constexpr const char *kReaderMeta = "musicd.bytes.reader";
 constexpr const char *kWriterMeta = "musicd.bytes.writer";
-constexpr const char *kMemoryWriterMeta = "musicd.bytes.memory_writer";
 constexpr const char *kOpMeta = "musicd.bytes.op";
 constexpr const char *kScopeMeta = "musicd.bytes.scope.meta";
 constexpr const char *kScopeKey = "musicd.bytes.scope";
@@ -178,6 +177,8 @@ struct ReaderState : std::enable_shared_from_this<ReaderState> {
   std::shared_ptr<PendingByteOp> active;
   bool closed = false;
   bool transferred = false;
+  bool failed = false;
+  std::size_t in_flight = 0;
   bool has_snapshot = false;
   io::StreamInfo snapshot;
 };
@@ -210,7 +211,8 @@ struct OpOutcome {
 };
 
 void clear_reader_active(const std::shared_ptr<ReaderState> &state,
-                         const PendingByteOp *op) noexcept;
+                         const PendingByteOp *op,
+                         bool failed = false) noexcept;
 void clear_writer_active(const std::shared_ptr<WriterState> &state,
                          const PendingByteOp *op) noexcept;
 void abort_reader_state(const std::shared_ptr<ReaderState> &state) noexcept;
@@ -271,6 +273,9 @@ public:
       return;
     }
     if (kind_ == Kind::Read) {
+      int expected = 0;
+      exec_state_.compare_exchange_strong(expected, 2,
+                                          std::memory_order_acq_rel);
       if (auto state = reader_.lock()) {
         abort_reader_state(state);
       }
@@ -339,6 +344,9 @@ public:
     if (ready()) {
       return;
     }
+    int expected = 0;
+    exec_state_.compare_exchange_strong(expected, 2,
+                                        std::memory_order_acq_rel);
     OpOutcome outcome;
     outcome.ok = false;
     outcome.error = io::to_error(io::ByteIoError::Aborted);
@@ -372,13 +380,19 @@ private:
 };
 
 void clear_reader_active(const std::shared_ptr<ReaderState> &state,
-                         const PendingByteOp *op) noexcept {
+                         const PendingByteOp *op, bool failed) noexcept {
   if (!state) {
     return;
   }
   std::lock_guard<std::mutex> lock(state->mutex);
   if (state->active && state->active.get() == op) {
     state->active.reset();
+  }
+  if (state->in_flight > 0) {
+    --state->in_flight;
+  }
+  if (failed) {
+    state->failed = true;
   }
 }
 
@@ -437,10 +451,7 @@ std::shared_ptr<ReaderState> reader_at(lua_State *L, int index) {
 }
 
 std::shared_ptr<WriterState> writer_at(lua_State *L, int index) {
-  if (auto state = userdata_shared<WriterState>(L, index, kWriterMeta)) {
-    return state;
-  }
-  return userdata_shared<WriterState>(L, index, kMemoryWriterMeta);
+  return userdata_shared<WriterState>(L, index, kWriterMeta);
 }
 
 int push_stream_info(lua_State *L, const io::StreamInfo &info) {
@@ -513,6 +524,7 @@ int lua_reader_read(lua_State *L) {
         PendingByteOp::Kind::Read, state->executor, state,
         std::weak_ptr<WriterState>{}, max_bytes, std::string());
     state->active = op;
+    ++state->in_flight;
     executor = state->executor;
     submit = state->submit;
   }
@@ -520,6 +532,7 @@ int lua_reader_read(lua_State *L) {
   auto task = [state, op]() {
     if (op->mark_started()) {
       OpOutcome outcome;
+      bool failed = false;
       try {
         std::vector<std::byte> buffer(op->max_bytes());
         auto result = state->reader->read(
@@ -531,24 +544,27 @@ int lua_reader_read(lua_State *L) {
               reinterpret_cast<const char *>(buffer.data()), got);
         } else {
           outcome.error = io::to_error(result.error());
+          failed = true;
         }
       } catch (const std::exception &error) {
         outcome.error =
             Error::make(ErrorCode::Internal, error.what());
+        failed = true;
       } catch (...) {
         outcome.error =
             Error::make(ErrorCode::Internal, "字节读取异常");
+        failed = true;
       }
-      clear_reader_active(state, op.get());
+      clear_reader_active(state, op.get(), failed);
       op->finish_outcome(std::move(outcome));
     } else {
-      clear_reader_active(state, op.get());
+      clear_reader_active(state, op.get(), false);
       op->finish_cancelled();
     }
   };
 
   if (!submit_op(executor, submit, std::move(task))) {
-    clear_reader_active(state, op.get());
+    clear_reader_active(state, op.get(), false);
     return reject(L, ErrorCode::RateLimited, "未完成的字节操作过多", true);
   }
   if (executor) {
@@ -588,17 +604,22 @@ int lua_reader_info(lua_State *L) {
     if (state->transferred) {
       return reject(L, ErrorCode::InvalidRequest, "字节句柄已转移给 C++");
     }
-    meta = io::as_stream_metadata(state->reader.get());
-    if (meta == nullptr) {
-      return reject(L, ErrorCode::Unsupported,
-                    "该字节 reader 不支持元数据");
-    }
     closed = state->closed;
     has_snapshot = state->has_snapshot;
     snapshot = state->snapshot;
+    if (!closed) {
+      meta = io::as_stream_metadata(state->reader.get());
+      if (meta == nullptr) {
+        return reject(L, ErrorCode::Unsupported,
+                      "该字节 reader 不支持元数据");
+      }
+    }
   }
-  if (closed && has_snapshot) {
-    return push_stream_info(L, snapshot);
+  if (closed) {
+    if (has_snapshot) {
+      return push_stream_info(L, snapshot);
+    }
+    return push_error(L, io::to_error(io::ByteIoError::Aborted));
   }
   try {
     return push_stream_info(L, meta->info());
@@ -855,7 +876,7 @@ int lua_writer_finish(lua_State *L) {
 }
 
 int lua_memory_writer_data(lua_State *L) {
-  auto state = userdata_shared<WriterState>(L, 1, kMemoryWriterMeta);
+  auto state = userdata_shared<WriterState>(L, 1, kWriterMeta);
   if (!state) {
     return reject(L, ErrorCode::InvalidRequest, "无效的字节 writer");
   }
@@ -867,7 +888,8 @@ int lua_memory_writer_data(lua_State *L) {
     }
     auto *memory = dynamic_cast<MemoryByteWriter *>(state->writer.get());
     if (memory == nullptr) {
-      return reject(L, ErrorCode::Internal, "writer 不是内存实现");
+      return reject(L, ErrorCode::Unsupported,
+                    "该 writer 不支持读取内存数据");
     }
     data = memory->data();
   }
@@ -876,23 +898,20 @@ int lua_memory_writer_data(lua_State *L) {
 }
 
 int lua_writer_gc(lua_State *L) {
-  for (const char *meta_key : {kWriterMeta, kMemoryWriterMeta}) {
-    auto *slot = static_cast<std::shared_ptr<WriterState> *>(
-        luaL_testudata(L, 1, meta_key));
-    if (slot != nullptr) {
-      if (*slot) {
-        std::shared_ptr<PendingByteOp> active;
-        {
-          std::lock_guard<std::mutex> lock((*slot)->mutex);
-          active = (*slot)->active;
-        }
-        if (active) {
-          active->cancel();
-        }
+  auto *slot = static_cast<std::shared_ptr<WriterState> *>(
+      luaL_testudata(L, 1, kWriterMeta));
+  if (slot != nullptr) {
+    if (*slot) {
+      std::shared_ptr<PendingByteOp> active;
+      {
+        std::lock_guard<std::mutex> lock((*slot)->mutex);
+        active = (*slot)->active;
       }
-      std::destroy_at(slot);
-      return 0;
+      if (active) {
+        active->cancel();
+      }
     }
+    std::destroy_at(slot);
   }
   return 0;
 }
@@ -903,13 +922,13 @@ int lua_op_await(lua_State *L) {
   if (slot == nullptr || !*slot) {
     return reject(L, ErrorCode::Internal, "无效的字节操作句柄");
   }
-  auto op = *slot;
+  PendingByteOp *op = slot->get();
   if (!op->mark_awaiting()) {
     return reject(L, ErrorCode::InvalidRequest, "该操作已在等待中");
   }
   int count = 0;
-  if (auto executor = op->executor()) {
-    count = executor->await(op);
+  if (PluginExecutor *executor = op->executor().get()) {
+    count = executor->await(*slot);
   }
   if (count == 0 && op->ready()) {
     count = op->push_results(sol::state_view(L));
@@ -997,13 +1016,8 @@ bool setup_reader_meta(lua_State *L) {
 bool setup_writer_meta(lua_State *L) {
   set_raw_method(L, "write", &lua_writer_write);
   set_raw_method(L, "finish", &lua_writer_finish);
-  set_raw_method(L, "__gc", &lua_writer_gc);
-  return true;
-}
-
-bool setup_memory_writer_meta(lua_State *L) {
-  setup_writer_meta(L);
   set_raw_method(L, "data", &lua_memory_writer_data);
+  set_raw_method(L, "__gc", &lua_writer_gc);
   return true;
 }
 
@@ -1023,7 +1037,6 @@ void ensure_metatables(sol::state_view view) {
   lua_State *L = view.lua_state();
   register_meta(L, kReaderMeta, &setup_reader_meta);
   register_meta(L, kWriterMeta, &setup_writer_meta);
-  register_meta(L, kMemoryWriterMeta, &setup_memory_writer_meta);
   register_meta(L, kOpMeta, &setup_op_meta);
   register_meta(L, kScopeMeta, &setup_scope_meta);
 }
@@ -1139,16 +1152,13 @@ sol::object wrap_byte_writer(sol::state_view view,
                              std::unique_ptr<io::IByteWriter> writer,
                              ByteIoSubmit submit) {
   ensure_metatables(view);
-  const bool memory_writer =
-      dynamic_cast<MemoryByteWriter *>(writer.get()) != nullptr;
   auto state = std::make_shared<WriterState>();
   state->executor = std::move(executor);
   state->submit = std::move(submit);
   state->writer = std::move(writer);
 
   lua_State *L = view.lua_state();
-  push_shared_userdata(
-      L, memory_writer ? kMemoryWriterMeta : kWriterMeta, std::move(state));
+  push_shared_userdata(L, kWriterMeta, std::move(state));
   return sol::stack::pop<sol::object>(L);
 }
 
@@ -1182,7 +1192,11 @@ take_byte_reader(const sol::object &handle) {
     return Result<std::unique_ptr<io::IByteReader>>::failure(
         Error::make(ErrorCode::InvalidRequest, "字节 reader 已关闭"));
   }
-  if (state->active) {
+  if (state->failed) {
+    return Result<std::unique_ptr<io::IByteReader>>::failure(
+        Error::make(ErrorCode::InvalidRequest, "字节 reader 已失败"));
+  }
+  if (state->active || state->in_flight > 0) {
     return Result<std::unique_ptr<io::IByteReader>>::failure(
         Error::make(ErrorCode::Conflict, "字节 reader 仍有未完成操作"));
   }
@@ -1205,10 +1219,6 @@ take_byte_writer(const sol::object &handle) {
   sol::stack::push(L, handle);
   auto *slot = static_cast<std::shared_ptr<WriterState> *>(
       luaL_testudata(L, -1, kWriterMeta));
-  if (slot == nullptr) {
-    slot = static_cast<std::shared_ptr<WriterState> *>(
-        luaL_testudata(L, -1, kMemoryWriterMeta));
-  }
   if (slot == nullptr) {
     lua_pop(L, 1);
     return Result<std::unique_ptr<io::IByteWriter>>::failure(
