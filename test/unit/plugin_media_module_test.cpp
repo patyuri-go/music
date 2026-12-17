@@ -1116,6 +1116,14 @@ using media_library::SourceRef;
 using media_library::StreamIntent;
 using media_library::StreamResolver;
 using media_library::TrackRef;
+using media_library::LyricItem;
+using media_library::LyricItemKind;
+using media_library::LyricLine;
+using media_library::LyricRuby;
+using media_library::LyricWord;
+using media_library::Lyrics;
+using media_library::LyricsMode;
+using media_library::LyricsProvider;
 using musicd::plugin::LuaLibrary;
 using musicd::Error;
 using musicd::ErrorCode;
@@ -1157,6 +1165,20 @@ std::string artwork_plugin(const std::string &provider_body,
          "    capabilities = { \"artwork_read\" },\n"
          "    get_artwork = get_artwork,\n"
          "    artwork_location = artwork_location,\n"
+         "  })\n"
+         "  if not ok then return false, tostring(err) end\n"
+         "end\n";
+}
+
+std::string lyrics_plugin(const std::string &callback_body) {
+  return "function setup(host, settings)\n"
+         "  local function get_lyrics(ref, ctx)\n" +
+         callback_body +
+         "\n  end\n"
+         "  local ok, err = host.register_library({\n"
+         "    id = \"lua-lyrics\",\n"
+         "    capabilities = { \"lyrics_read\" },\n"
+         "    get_lyrics = get_lyrics,\n"
          "  })\n"
          "  if not ok then return false, tostring(err) end\n"
          "end\n";
@@ -2224,6 +2246,470 @@ TEST(PluginMediaModuleTest, ArtworkReleaseCallbacksClearsBothCallbacks) {
   EXPECT_EQ(bytes_result.error().code, ErrorCode::Internal);
   EXPECT_EQ(bytes_result.error().library_id, "lua-artwork");
   EXPECT_EQ(bytes_result.error().capability, "artwork_read");
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, LyricsReadRequiresCallbackAndRegistersCapabilities) {
+  TempTree tree;
+  tree.add_plugin("lyrics", "lyrics", lyrics_plugin(R"(
+    return {
+      modes = { "unsynced" },
+      lines = { { items = { { kind = "text", text = "hi" } } } },
+    }
+  )"));
+  tree.add_plugin("missing", "missing", R"(
+    function setup(host, settings)
+      local ok, err = host.register_library({
+        id = "missing-lyrics",
+        capabilities = { "lyrics_read" },
+      })
+      if not ok then return false, tostring(err) end
+    end
+  )");
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  ASSERT_EQ(result.value().plugins.size(), 1u);
+  ASSERT_EQ(result.value().errors.size(), 1u);
+  EXPECT_TRUE(has_error_containing(result.value(), "get_lyrics"));
+  EXPECT_FALSE(registry->find("missing-lyrics").has_value());
+
+  auto library = registry->library("lua-lyrics");
+  ASSERT_NE(library, nullptr);
+  auto capability = library->capabilities().find(CapabilityId::LyricsRead);
+  ASSERT_TRUE(capability.has_value());
+  EXPECT_TRUE(capability->get().supported);
+  EXPECT_TRUE(capability->get().available);
+  EXPECT_TRUE(library->capability<LyricsProvider>().has_value());
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, LyricsProviderParsesAllFieldsAndDerivesPlainText) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo", lyrics_plugin(R"(
+    return {
+      track = { library_id = "wrong", entity_type = "track", entity_id = "wrong" },
+      language = "zh-CN",
+      unknown_top = 123,
+      modes = { "line_synced", "has_translation", "has_romanization", "has_background" },
+      lines = {
+        {
+          start_ms = 1000,
+          end_ms = 5000,
+          items = {
+            { kind = "text", text = "Hello " },
+            { kind = "word", text = "world", start_ms = 1000, end_ms = 1500 },
+            {
+              kind = "ruby",
+              ruby = {
+                base = "漢",
+                texts = { { text = "かん", start_ms = 1600, end_ms = 1800 } },
+              },
+            },
+            {
+              kind = "background",
+              start_ms = 2000,
+              end_ms = 3000,
+              children = {
+                { kind = "word", text = "bg", start_ms = 2000, end_ms = 2500 },
+              },
+            },
+            {
+              kind = "translation",
+              text = "你好",
+              lang = "zh-CN",
+              children = {
+                { kind = "word", text = "ni", start_ms = 1000, end_ms = 1200 },
+              },
+            },
+            { kind = "romanization", text = "ni hao" },
+          },
+        },
+        {
+          start_ms = 5000,
+          items = { { kind = "text", text = "Second" } },
+        },
+      },
+    }
+  )"));
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  auto library = registry->library("lua-lyrics");
+  ASSERT_NE(library, nullptr);
+  auto provider_opt = library->capability<LyricsProvider>();
+  ASSERT_TRUE(provider_opt.has_value());
+  CallContext ctx;
+  ctx.cancel = std::make_shared<RequestCancel>();
+
+  const TrackRef ref{"lua-lyrics", EntityType::Track, "track-1"};
+  auto lyrics_result = provider_opt->get().get_lyrics(ref, ctx);
+  ASSERT_TRUE(lyrics_result.ok())
+      << (lyrics_result.ok() ? "" : lyrics_result.error().message);
+  const Lyrics &lyrics = lyrics_result.value();
+  EXPECT_EQ(lyrics.track.library_id, "lua-lyrics");
+  EXPECT_EQ(lyrics.track.entity_type, EntityType::Track);
+  EXPECT_EQ(lyrics.track.entity_id, "track-1");
+  ASSERT_TRUE(lyrics.language.has_value());
+  EXPECT_EQ(*lyrics.language, "zh-CN");
+  ASSERT_EQ(lyrics.modes.size(), 4u);
+  EXPECT_EQ(lyrics.modes[0], LyricsMode::LineSynced);
+  EXPECT_EQ(lyrics.modes[1], LyricsMode::HasTranslation);
+  EXPECT_EQ(lyrics.modes[2], LyricsMode::HasRomanization);
+  EXPECT_EQ(lyrics.modes[3], LyricsMode::HasBackground);
+  ASSERT_TRUE(lyrics.plain_text.has_value());
+  EXPECT_EQ(*lyrics.plain_text, "Hello world漢\nSecond");
+
+  ASSERT_EQ(lyrics.lines.size(), 2u);
+  const LyricLine &line = lyrics.lines[0];
+  ASSERT_TRUE(line.start_ms.has_value());
+  EXPECT_EQ(*line.start_ms, 1000);
+  ASSERT_TRUE(line.end_ms.has_value());
+  EXPECT_EQ(*line.end_ms, 5000);
+  ASSERT_EQ(line.items.size(), 6u);
+  EXPECT_EQ(line.items[0].kind, LyricItemKind::Text);
+  EXPECT_EQ(line.items[0].text, "Hello ");
+  EXPECT_EQ(line.items[1].kind, LyricItemKind::Word);
+  EXPECT_EQ(line.items[1].text, "world");
+  ASSERT_TRUE(line.items[1].start_ms.has_value());
+  EXPECT_EQ(*line.items[1].start_ms, 1000);
+  ASSERT_TRUE(line.items[1].end_ms.has_value());
+  EXPECT_EQ(*line.items[1].end_ms, 1500);
+  EXPECT_EQ(line.items[2].kind, LyricItemKind::Ruby);
+  EXPECT_EQ(line.items[2].ruby.base, "漢");
+  ASSERT_EQ(line.items[2].ruby.texts.size(), 1u);
+  EXPECT_EQ(line.items[2].ruby.texts[0].text, "かん");
+  EXPECT_EQ(line.items[2].ruby.texts[0].start_ms, 1600);
+  ASSERT_TRUE(line.items[2].ruby.texts[0].end_ms.has_value());
+  EXPECT_EQ(*line.items[2].ruby.texts[0].end_ms, 1800);
+  EXPECT_EQ(line.items[3].kind, LyricItemKind::Background);
+  ASSERT_EQ(line.items[3].children.size(), 1u);
+  EXPECT_EQ(line.items[3].children[0].text, "bg");
+  EXPECT_EQ(line.items[4].kind, LyricItemKind::Translation);
+  EXPECT_EQ(line.items[4].text, "你好");
+  ASSERT_TRUE(line.items[4].lang.has_value());
+  EXPECT_EQ(*line.items[4].lang, "zh-CN");
+  ASSERT_EQ(line.items[4].children.size(), 1u);
+  EXPECT_EQ(line.items[4].children[0].text, "ni");
+  EXPECT_EQ(line.items[5].kind, LyricItemKind::Romanization);
+  EXPECT_EQ(line.items[5].text, "ni hao");
+  EXPECT_TRUE(line.items[5].children.empty());
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, LyricsProviderValidatesModes) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo", lyrics_plugin(R"(
+    local lines = { { items = { { kind = "text", text = "x" } } } }
+    local id = ref.entity_id
+    if id == "missing" then
+      return { lines = lines }
+    end
+    if id == "unknown" then
+      return { modes = { "line_synced", "bogus" }, lines = lines }
+    end
+    if id == "duplicate" then
+      return { modes = { "line_synced", "line_synced" }, lines = lines }
+    end
+    if id == "two-timing" then
+      return { modes = { "word_synced", "line_synced" }, lines = lines }
+    end
+    if id == "no-timing" then
+      return { modes = { "has_translation" }, lines = lines }
+    end
+    return { modes = { "unsynced", "has_background" }, lines = lines }
+  )"));
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  auto library = registry->library("lua-lyrics");
+  ASSERT_NE(library, nullptr);
+  auto provider_opt = library->capability<LyricsProvider>();
+  ASSERT_TRUE(provider_opt.has_value());
+  CallContext ctx;
+  ctx.cancel = std::make_shared<RequestCancel>();
+  auto call = [&](const std::string &id) {
+    return provider_opt->get().get_lyrics(
+        TrackRef{"lua-lyrics", EntityType::Track, id}, ctx);
+  };
+
+  for (const char *id : {"missing", "unknown", "duplicate", "two-timing",
+                         "no-timing"}) {
+    auto bad = call(id);
+    ASSERT_FALSE(bad.ok()) << id;
+    EXPECT_EQ(bad.error().code, ErrorCode::InvalidRequest) << id;
+    EXPECT_EQ(bad.error().library_id, "lua-lyrics") << id;
+    EXPECT_EQ(bad.error().capability, "lyrics_read") << id;
+  }
+  auto ok = call("ok");
+  ASSERT_TRUE(ok.ok()) << (ok.ok() ? "" : ok.error().message);
+  EXPECT_FALSE(ok.value().modes.empty());
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, LyricsProviderValidatesItemsAndStructure) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo", lyrics_plugin(R"(
+    local id = ref.entity_id
+    if id == "missing-lines" then return { modes = { "unsynced" } } end
+    if id == "empty-lines" then return { modes = { "unsynced" }, lines = {} } end
+    if id == "bad-line" then return { modes = { "unsynced" }, lines = { 42 } } end
+    if id == "missing-items" then return { modes = { "unsynced" }, lines = { {} } } end
+    if id == "bad-kind" then
+      return { modes = { "unsynced" }, lines = { { items = { { kind = "bogus" } } } } }
+    end
+    if id == "word-no-start" then
+      return { modes = { "word_synced" }, lines = { { items = { { kind = "word", text = "x" } } } } }
+    end
+    if id == "text-no-text" then
+      return { modes = { "unsynced" }, lines = { { items = { { kind = "text" } } } } }
+    end
+    if id == "ruby-no-base" then
+      return { modes = { "unsynced" }, lines = { { items = { { kind = "ruby", ruby = { texts = {} } } } } } }
+    end
+    if id == "ruby-no-start" then
+      return { modes = { "unsynced" }, lines = { { items = { { kind = "ruby", ruby = { base = "a", texts = { { text = "a" } } } } } } } }
+    end
+    if id == "bg-no-children" then
+      return { modes = { "unsynced" }, lines = { { items = { { kind = "background" } } } } }
+    end
+    if id == "bad-lang" then
+      return { modes = { "unsynced" }, lines = { { items = { { kind = "text", text = "x", lang = 1 } } } } }
+    end
+    if id == "bad-plain" then
+      return { modes = { "unsynced" }, plain_text = 1, lines = { { items = { { kind = "text", text = "x" } } } } }
+    end
+    if id == "bad-language" then
+      return { modes = { "unsynced" }, language = 1, lines = { { items = { { kind = "text", text = "x" } } } } }
+    end
+    if id == "translation-default" then
+      return {
+        modes = { "unsynced" },
+        lines = {
+          {
+            items = {
+              { kind = "translation" },
+              {
+                kind = "romanization",
+                children = { { kind = "word", text = "w", start_ms = 0 } },
+              },
+            },
+          },
+        },
+      }
+    end
+    return {
+      modes = { "unsynced" },
+      language = "",
+      plain_text = "",
+      unknown = true,
+      lines = {
+        {
+          items = {
+            { kind = "text", text = "", children = "ignored" },
+          },
+        },
+      },
+    }
+  )"));
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  auto library = registry->library("lua-lyrics");
+  ASSERT_NE(library, nullptr);
+  auto provider_opt = library->capability<LyricsProvider>();
+  ASSERT_TRUE(provider_opt.has_value());
+  CallContext ctx;
+  ctx.cancel = std::make_shared<RequestCancel>();
+  auto call = [&](const std::string &id) {
+    return provider_opt->get().get_lyrics(
+        TrackRef{"lua-lyrics", EntityType::Track, id}, ctx);
+  };
+
+  for (const char *id : {"missing-lines", "empty-lines", "bad-line",
+                         "missing-items", "bad-kind", "word-no-start",
+                         "text-no-text", "ruby-no-base", "ruby-no-start",
+                         "bg-no-children", "bad-lang", "bad-plain",
+                         "bad-language"}) {
+    auto bad = call(id);
+    ASSERT_FALSE(bad.ok()) << id;
+    EXPECT_EQ(bad.error().code, ErrorCode::InvalidRequest) << id;
+    EXPECT_EQ(bad.error().library_id, "lua-lyrics") << id;
+    EXPECT_EQ(bad.error().capability, "lyrics_read") << id;
+  }
+
+  auto empty = call("empty-values");
+  ASSERT_TRUE(empty.ok()) << (empty.ok() ? "" : empty.error().message);
+  EXPECT_FALSE(empty.value().language.has_value());
+  ASSERT_TRUE(empty.value().plain_text.has_value());
+  EXPECT_TRUE(empty.value().plain_text->empty());
+  ASSERT_EQ(empty.value().lines.size(), 1u);
+  ASSERT_EQ(empty.value().lines[0].items.size(), 1u);
+  EXPECT_EQ(empty.value().lines[0].items[0].kind, LyricItemKind::Text);
+  EXPECT_TRUE(empty.value().lines[0].items[0].text.empty());
+  EXPECT_TRUE(empty.value().lines[0].items[0].children.empty());
+
+  auto defaults = call("translation-default");
+  ASSERT_TRUE(defaults.ok()) << (defaults.ok() ? "" : defaults.error().message);
+  ASSERT_EQ(defaults.value().lines.size(), 1u);
+  ASSERT_EQ(defaults.value().lines[0].items.size(), 2u);
+  const LyricItem &translation = defaults.value().lines[0].items[0];
+  EXPECT_EQ(translation.kind, LyricItemKind::Translation);
+  EXPECT_TRUE(translation.text.empty());
+  EXPECT_FALSE(translation.lang.has_value());
+  EXPECT_TRUE(translation.children.empty());
+  const LyricItem &romanization = defaults.value().lines[0].items[1];
+  EXPECT_EQ(romanization.kind, LyricItemKind::Romanization);
+  EXPECT_TRUE(romanization.text.empty());
+  ASSERT_EQ(romanization.children.size(), 1u);
+  EXPECT_EQ(romanization.children[0].text, "w");
+  ASSERT_TRUE(romanization.children[0].start_ms.has_value());
+  EXPECT_EQ(*romanization.children[0].start_ms, 0);
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, LyricsProviderValidatesRefBeforeCallingLua) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo", lyrics_plugin(R"(
+    return {
+      modes = { "unsynced" },
+      lines = { { items = { { kind = "text", text = "ok" } } } },
+    }
+  )"));
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  auto library = registry->library("lua-lyrics");
+  ASSERT_NE(library, nullptr);
+  auto provider_opt = library->capability<LyricsProvider>();
+  ASSERT_TRUE(provider_opt.has_value());
+  CallContext ctx;
+  ctx.cancel = std::make_shared<RequestCancel>();
+
+  const TrackRef bad_refs[] = {
+      TrackRef{"other", EntityType::Track, "track-1"},
+      TrackRef{"lua-lyrics", EntityType::Album, "track-1"},
+      TrackRef{"lua-lyrics", EntityType::Track, ""},
+  };
+  for (const TrackRef &ref : bad_refs) {
+    auto bad = provider_opt->get().get_lyrics(ref, ctx);
+    ASSERT_FALSE(bad.ok());
+    EXPECT_EQ(bad.error().code, ErrorCode::InvalidRequest);
+    EXPECT_EQ(bad.error().library_id, "lua-lyrics");
+    EXPECT_EQ(bad.error().capability, "lyrics_read");
+  }
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, LyricsProviderPreservesScriptErrorsAndHandlesCancel) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo", lyrics_plugin(R"(
+    local id = ref.entity_id
+    if id == "not-found" then
+      return nil, { code = "not_found", message = "no lyrics", retryable = true }
+    end
+    if id == "unavailable" then
+      return nil, { code = "provider_unavailable", message = "upstream down", retryable = true }
+    end
+    if id == "bare-nil" then return nil end
+    if id == "bad-return" then return 42 end
+    return {
+      modes = { "unsynced" },
+      lines = { { items = { { kind = "text", text = "ok" } } } },
+    }
+  )"));
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  auto library = registry->library("lua-lyrics");
+  ASSERT_NE(library, nullptr);
+  auto provider_opt = library->capability<LyricsProvider>();
+  ASSERT_TRUE(provider_opt.has_value());
+  CallContext ctx;
+  ctx.cancel = std::make_shared<RequestCancel>();
+  auto call = [&](const std::string &id, const CallContext &call_ctx) {
+    return provider_opt->get().get_lyrics(
+        TrackRef{"lua-lyrics", EntityType::Track, id}, call_ctx);
+  };
+
+  auto not_found = call("not-found", ctx);
+  ASSERT_FALSE(not_found.ok());
+  EXPECT_EQ(not_found.error().code, ErrorCode::NotFound);
+  EXPECT_EQ(not_found.error().message, "no lyrics");
+  EXPECT_TRUE(not_found.error().retryable);
+  EXPECT_EQ(not_found.error().library_id, "lua-lyrics");
+  EXPECT_EQ(not_found.error().capability, "lyrics_read");
+
+  auto unavailable = call("unavailable", ctx);
+  ASSERT_FALSE(unavailable.ok());
+  EXPECT_EQ(unavailable.error().code, ErrorCode::ProviderUnavailable);
+  EXPECT_EQ(unavailable.error().message, "upstream down");
+  EXPECT_TRUE(unavailable.error().retryable);
+  EXPECT_EQ(unavailable.error().library_id, "lua-lyrics");
+  EXPECT_EQ(unavailable.error().capability, "lyrics_read");
+
+  for (const char *id : {"bare-nil", "bad-return"}) {
+    auto bad = call(id, ctx);
+    ASSERT_FALSE(bad.ok()) << id;
+    EXPECT_EQ(bad.error().code, ErrorCode::InvalidRequest) << id;
+    EXPECT_EQ(bad.error().library_id, "lua-lyrics") << id;
+    EXPECT_EQ(bad.error().capability, "lyrics_read") << id;
+  }
+
+  CallContext cancelled;
+  cancelled.cancel = std::make_shared<RequestCancel>();
+  cancelled.cancel->cancel(media_library::StopReason::ClientGone);
+  auto stop = call("ok", cancelled);
+  ASSERT_FALSE(stop.ok());
+  EXPECT_EQ(stop.error().code, ErrorCode::Cancelled);
+  EXPECT_EQ(stop.error().message, "client disconnected");
+  EXPECT_EQ(stop.error().library_id, "lua-lyrics");
+  EXPECT_EQ(stop.error().capability, "lyrics_read");
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, LyricsReleaseCallbacksClearsLyricsCallback) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo", lyrics_plugin(R"(
+    return {
+      modes = { "unsynced" },
+      lines = { { items = { { kind = "text", text = "ok" } } } },
+    }
+  )"));
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  auto library = registry->library("lua-lyrics");
+  ASSERT_NE(library, nullptr);
+  auto lua_library = dynamic_cast<LuaLibrary *>(library.get());
+  ASSERT_NE(lua_library, nullptr);
+  auto provider_opt = library->capability<LyricsProvider>();
+  ASSERT_TRUE(provider_opt.has_value());
+  CallContext ctx;
+  ctx.cancel = std::make_shared<RequestCancel>();
+
+  lua_library->release_callbacks();
+
+  auto released = provider_opt->get().get_lyrics(
+      TrackRef{"lua-lyrics", EntityType::Track, "track-1"}, ctx);
+  ASSERT_FALSE(released.ok());
+  EXPECT_EQ(released.error().code, ErrorCode::Internal);
+  EXPECT_EQ(released.error().library_id, "lua-lyrics");
+  EXPECT_EQ(released.error().capability, "lyrics_read");
 
   host.close();
 }

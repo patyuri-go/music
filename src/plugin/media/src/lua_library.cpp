@@ -2,6 +2,7 @@
 
 #include "plugin/media/lua_artwork.h"
 #include "plugin/media/lua_catalog_reader.h"
+#include "plugin/media/lua_lyrics.h"
 #include "plugin/media/lua_playlist_reader.h"
 #include "plugin/media/lua_stream_resolver.h"
 
@@ -37,6 +38,10 @@ LuaLibrary::LuaLibrary(std::string library_id, std::string display_name,
     register_capability<media_library::ArtworkProvider>(artwork_);
     register_capability<media_library::ArtworkBytes>(artwork_);
   }
+  if (capabilities_.supports(media_library::CapabilityId::LyricsRead)) {
+    lyrics_ = std::make_shared<LuaLyrics>(library_id_, executor_, callbacks_);
+    register_capability<media_library::LyricsProvider>(lyrics_);
+  }
 }
 
 media_library::LibraryIdentity LuaLibrary::identity() const {
@@ -65,6 +70,7 @@ void LuaLibrary::release_callbacks() {
   callbacks_->resolve_playback = sol::main_protected_function();
   callbacks_->get_artwork = sol::main_protected_function();
   callbacks_->artwork_location = sol::main_protected_function();
+  callbacks_->get_lyrics = sol::main_protected_function();
 }
 
 } // namespace musicd::plugin

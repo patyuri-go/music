@@ -940,6 +940,353 @@ bool read_playlist(const sol::object &value, const std::string &library_id,
   return true;
 }
 
+namespace {
+
+bool parse_lyrics_mode(const std::string &name, LyricsMode &mode) {
+  if (name == "word_synced") {
+    mode = LyricsMode::WordSynced;
+  } else if (name == "line_synced") {
+    mode = LyricsMode::LineSynced;
+  } else if (name == "unsynced") {
+    mode = LyricsMode::Unsynced;
+  } else if (name == "has_translation") {
+    mode = LyricsMode::HasTranslation;
+  } else if (name == "has_romanization") {
+    mode = LyricsMode::HasRomanization;
+  } else if (name == "has_background") {
+    mode = LyricsMode::HasBackground;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+bool read_lyrics_children(const sol::object &value, const char *path,
+                          std::vector<LyricItem> &out, std::string &error);
+
+bool read_lyrics_item(const sol::object &value, const char *path,
+                      LyricItem &out, std::string &error) {
+  if (value.get_type() != sol::type::table) {
+    return fail(error, std::string(path) + " 必须是表");
+  }
+  const sol::table table = value.as<sol::table>();
+  std::string kind_name;
+  if (!read_required_string(table.get<sol::object>("kind"),
+                            "lyrics item.kind", kind_name, error)) {
+    return false;
+  }
+  if (kind_name == "text") {
+    out.kind = LyricItemKind::Text;
+  } else if (kind_name == "word") {
+    out.kind = LyricItemKind::Word;
+  } else if (kind_name == "ruby") {
+    out.kind = LyricItemKind::Ruby;
+  } else if (kind_name == "background") {
+    out.kind = LyricItemKind::Background;
+  } else if (kind_name == "translation") {
+    out.kind = LyricItemKind::Translation;
+  } else if (kind_name == "romanization") {
+    out.kind = LyricItemKind::Romanization;
+  } else {
+    return fail(error, "未知的歌词项 kind: " + kind_name);
+  }
+  if (!read_optional_int64(table.get<sol::object>("start_ms"),
+                           "lyrics item.start_ms", out.start_ms, error)) {
+    return false;
+  }
+  if (!read_optional_int64(table.get<sol::object>("end_ms"),
+                           "lyrics item.end_ms", out.end_ms, error)) {
+    return false;
+  }
+  if (!read_optional_string(table.get<sol::object>("lang"),
+                            "lyrics item.lang", out.lang, error)) {
+    return false;
+  }
+
+  switch (out.kind) {
+  case LyricItemKind::Text:
+    if (!read_required_string(table.get<sol::object>("text"),
+                              "lyrics item.text", out.text, error)) {
+      return false;
+    }
+    break;
+  case LyricItemKind::Word:
+    if (!read_required_string(table.get<sol::object>("text"),
+                              "lyrics item.text", out.text, error)) {
+      return false;
+    }
+    if (!out.start_ms.has_value()) {
+      return fail(error, "lyrics word.start_ms 是必填字段");
+    }
+    break;
+  case LyricItemKind::Ruby: {
+    const sol::object ruby_value = table.get<sol::object>("ruby");
+    if (is_nil(ruby_value)) {
+      return fail(error, "lyrics ruby.ruby 是必填字段");
+    }
+    if (ruby_value.get_type() != sol::type::table) {
+      return fail(error, "lyrics ruby.ruby 必须是表");
+    }
+    const sol::table ruby = ruby_value.as<sol::table>();
+    if (!read_required_string(ruby.get<sol::object>("base"),
+                              "lyrics ruby.base", out.ruby.base, error)) {
+      return false;
+    }
+    const sol::object texts_value = ruby.get<sol::object>("texts");
+    if (is_nil(texts_value)) {
+      return fail(error, "lyrics ruby.texts 是必填字段");
+    }
+    if (texts_value.get_type() != sol::type::table) {
+      return fail(error, "lyrics ruby.texts 必须是数组");
+    }
+    if (!read_array(
+            texts_value, "lyrics ruby.texts",
+            [&out](const sol::object &entry, std::string &item_error) {
+              if (entry.get_type() != sol::type::table) {
+                return fail(item_error,
+                            "lyrics ruby.texts 的元素必须是表");
+              }
+              const sol::table text_table = entry.as<sol::table>();
+              LyricWord word;
+              if (!read_required_string(
+                      text_table.get<sol::object>("text"),
+                      "lyrics ruby.texts[].text", word.text, item_error)) {
+                return false;
+              }
+              std::optional<std::int64_t> start;
+              if (!read_optional_int64(
+                      text_table.get<sol::object>("start_ms"),
+                      "lyrics ruby.texts[].start_ms", start, item_error)) {
+                return false;
+              }
+              if (!start.has_value()) {
+                return fail(item_error,
+                            "lyrics ruby.texts[].start_ms 是必填字段");
+              }
+              word.start_ms = *start;
+              if (!read_optional_int64(
+                      text_table.get<sol::object>("end_ms"),
+                      "lyrics ruby.texts[].end_ms", word.end_ms, item_error)) {
+                return false;
+              }
+              out.ruby.texts.push_back(std::move(word));
+              return true;
+            },
+            error)) {
+      return false;
+    }
+    break;
+  }
+  case LyricItemKind::Background: {
+    const sol::object children = table.get<sol::object>("children");
+    if (is_nil(children)) {
+      return fail(error, "lyrics background.children 是必填字段");
+    }
+    if (!read_lyrics_children(children, "lyrics background.children",
+                              out.children, error)) {
+      return false;
+    }
+    break;
+  }
+  case LyricItemKind::Translation:
+  case LyricItemKind::Romanization:
+    if (!read_string(table.get<sol::object>("text"), "lyrics item.text",
+                     out.text, error)) {
+      return false;
+    }
+    if (!read_lyrics_children(table.get<sol::object>("children"),
+                              "lyrics item.children", out.children, error)) {
+      return false;
+    }
+    break;
+  }
+  return true;
+}
+
+bool read_lyrics_children(const sol::object &value, const char *path,
+                          std::vector<LyricItem> &out, std::string &error) {
+  if (is_nil(value)) {
+    return true;
+  }
+  if (value.get_type() != sol::type::table) {
+    return fail(error, std::string(path) + " 必须是数组");
+  }
+  return read_array(
+      value, path,
+      [&out, path](const sol::object &entry, std::string &item_error) {
+        if (entry.get_type() != sol::type::table) {
+          return fail(item_error, std::string(path) + " 的元素必须是表");
+        }
+        LyricItem item;
+        if (!read_lyrics_item(entry, path, item, item_error)) {
+          return false;
+        }
+        out.push_back(std::move(item));
+        return true;
+      },
+      error);
+}
+
+int lyrics_mode_bit(LyricsMode mode) {
+  switch (mode) {
+  case LyricsMode::WordSynced:
+    return 0;
+  case LyricsMode::LineSynced:
+    return 1;
+  case LyricsMode::Unsynced:
+    return 2;
+  case LyricsMode::HasTranslation:
+    return 3;
+  case LyricsMode::HasRomanization:
+    return 4;
+  case LyricsMode::HasBackground:
+    return 5;
+  }
+  return -1;
+}
+
+} // namespace
+
+bool read_lyrics(const sol::object &value, Lyrics &out, std::string &error) {
+  if (value.get_type() != sol::type::table) {
+    return fail(error, "lyrics 必须是表");
+  }
+  const sol::table table = value.as<sol::table>();
+  Lyrics lyrics;
+
+  if (!read_optional_string(table.get<sol::object>("language"),
+                            "lyrics.language", lyrics.language, error)) {
+    return false;
+  }
+  if (lyrics.language.has_value() && lyrics.language->empty()) {
+    lyrics.language.reset();
+  }
+
+  const sol::object modes_value = table.get<sol::object>("modes");
+  if (is_nil(modes_value)) {
+    return fail(error, "lyrics.modes 是必填字段");
+  }
+  std::vector<std::string> mode_names;
+  if (!read_string_array(modes_value, "lyrics.modes", mode_names, error)) {
+    return false;
+  }
+  int seen_modes = 0;
+  bool has_timing_mode = false;
+  lyrics.modes.clear();
+  for (const std::string &name : mode_names) {
+    LyricsMode mode;
+    if (!parse_lyrics_mode(name, mode)) {
+      return fail(error, "未知的歌词模式: " + name);
+    }
+    const int bit = lyrics_mode_bit(mode);
+    if (bit >= 0 && (seen_modes & (1 << bit)) != 0) {
+      return fail(error, "重复的歌词模式: " + name);
+    }
+    if (bit >= 0) {
+      seen_modes |= 1 << bit;
+    }
+    const bool timing = mode == LyricsMode::WordSynced ||
+                        mode == LyricsMode::LineSynced ||
+                        mode == LyricsMode::Unsynced;
+    if (timing) {
+      if (has_timing_mode) {
+        return fail(error, "lyrics.modes 必须且只能包含一个时间模式");
+      }
+      has_timing_mode = true;
+    }
+    lyrics.modes.push_back(mode);
+  }
+  if (!has_timing_mode) {
+    return fail(error, "lyrics.modes 必须且只能包含一个时间模式");
+  }
+
+  const sol::object lines_value = table.get<sol::object>("lines");
+  if (is_nil(lines_value)) {
+    return fail(error, "lyrics.lines 是必填字段");
+  }
+  if (lines_value.get_type() != sol::type::table) {
+    return fail(error, "lyrics.lines 必须是数组");
+  }
+  if (!read_array(
+          lines_value, "lyrics.lines",
+          [&lyrics](const sol::object &entry, std::string &item_error) {
+            if (entry.get_type() != sol::type::table) {
+              return fail(item_error, "lyrics.lines 的元素必须是表");
+            }
+            const sol::table line_table = entry.as<sol::table>();
+            LyricLine line;
+            if (!read_optional_int64(
+                    line_table.get<sol::object>("start_ms"),
+                    "lyrics.lines[].start_ms", line.start_ms, item_error)) {
+              return false;
+            }
+            if (!read_optional_int64(line_table.get<sol::object>("end_ms"),
+                                     "lyrics.lines[].end_ms", line.end_ms,
+                                     item_error)) {
+              return false;
+            }
+            const sol::object items_value =
+                line_table.get<sol::object>("items");
+            if (is_nil(items_value)) {
+              return fail(item_error, "lyrics.lines[].items 是必填字段");
+            }
+            if (items_value.get_type() != sol::type::table) {
+              return fail(item_error, "lyrics.lines[].items 必须是数组");
+            }
+            if (!read_array(
+                    items_value, "lyrics.lines[].items",
+                    [&line](const sol::object &item_entry,
+                            std::string &item_item_error) {
+                      if (item_entry.get_type() != sol::type::table) {
+                        return fail(
+                            item_item_error,
+                            "lyrics.lines[].items 的元素必须是表");
+                      }
+                      LyricItem item;
+                      if (!read_lyrics_item(item_entry,
+                                            "lyrics.lines[].items[]", item,
+                                            item_item_error)) {
+                        return false;
+                      }
+                      line.items.push_back(std::move(item));
+                      return true;
+                    },
+                    item_error)) {
+              return false;
+            }
+            lyrics.lines.push_back(std::move(line));
+            return true;
+          },
+          error)) {
+    return false;
+  }
+  if (lyrics.lines.empty()) {
+    return fail(error, "lyrics.lines 不能为空");
+  }
+
+  const sol::object plain_value = table.get<sol::object>("plain_text");
+  if (!is_nil(plain_value)) {
+    std::optional<std::string> plain_text;
+    if (!read_optional_string(plain_value, "lyrics.plain_text", plain_text,
+                              error)) {
+      return false;
+    }
+    lyrics.plain_text = std::move(plain_text);
+  } else {
+    std::string plain_text;
+    for (std::size_t i = 0; i < lyrics.lines.size(); ++i) {
+      if (i > 0) {
+        plain_text.push_back('\n');
+      }
+      plain_text += line_text(lyrics.lines[i]);
+    }
+    lyrics.plain_text = std::move(plain_text);
+  }
+
+  out = std::move(lyrics);
+  return true;
+}
+
 template bool read_page<Track>(const sol::object &, const char *,
                                const ItemReader<Track> &, Page<Track> &,
                                std::string &);
