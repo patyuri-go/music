@@ -1,6 +1,11 @@
 #include "plugin/media/media_library_module.h"
 
 #include "core/config.h"
+#include "core/lua_enums.h"
+#include "media/domain.h"
+#include "media/library.h"
+#include "media/source_ref.h"
+#include "media/stream_resolve.h"
 
 #include <sol/sol.hpp>
 #include <sol/utility/is_integer.hpp>
@@ -15,14 +20,6 @@
 namespace musicd::plugin {
 namespace {
 
-constexpr const char *kCatalogRead = "catalog_read";
-constexpr const char *kPlaylistRead = "playlist_read";
-constexpr const char *kStreamResolve = "stream_resolve";
-constexpr const char *kArtworkRead = "artwork_read";
-constexpr const char *kLyricsRead = "lyrics_read";
-constexpr const char *kInfoRead = "info_read";
-constexpr const char *kSearch = "search";
-
 constexpr const char *kCatalogFunctions[] = {
     "get_tracks", "get_album", "get_artist", "list_album_tracks",
     "list_artist_albums"};
@@ -36,6 +33,32 @@ constexpr const char *kLyricsFunctions[] = {"get_lyrics"};
 constexpr const char *kInfoFunctions[] = {"get_album_info",
                                          "get_artist_info"};
 constexpr const char *kSearchFunctions[] = {"search"};
+
+#define MUSICD_LUA_ENUM_ITEM(name, wire) {wire, wire},
+constexpr musicd::LuaEnumItem kEntityTypeItems[] = {
+    MEDIA_LIBRARY_ENTITY_TYPE_TABLE(MUSICD_LUA_ENUM_ITEM)};
+constexpr musicd::LuaEnumItem kLyricsModeItems[] = {
+    MEDIA_LIBRARY_LYRICS_MODE_TABLE(MUSICD_LUA_ENUM_ITEM)};
+constexpr musicd::LuaEnumItem kLyricItemKindItems[] = {
+    MEDIA_LIBRARY_LYRIC_ITEM_KIND_TABLE(MUSICD_LUA_ENUM_ITEM)};
+constexpr musicd::LuaEnumItem kStreamIntentItems[] = {
+    MEDIA_LIBRARY_STREAM_INTENT_TABLE(MUSICD_LUA_ENUM_ITEM)};
+constexpr musicd::LuaEnumItem kCapabilityIdItems[] = {
+    MEDIA_LIBRARY_CAPABILITY_ID_TABLE(MUSICD_LUA_ENUM_ITEM)};
+#undef MUSICD_LUA_ENUM_ITEM
+
+constexpr musicd::LuaEnumTable kMediaEnums[] = {
+    {"entity_type", kEntityTypeItems,
+     sizeof(kEntityTypeItems) / sizeof(kEntityTypeItems[0])},
+    {"lyrics_mode", kLyricsModeItems,
+     sizeof(kLyricsModeItems) / sizeof(kLyricsModeItems[0])},
+    {"lyric_item_kind", kLyricItemKindItems,
+     sizeof(kLyricItemKindItems) / sizeof(kLyricItemKindItems[0])},
+    {"stream_intent", kStreamIntentItems,
+     sizeof(kStreamIntentItems) / sizeof(kStreamIntentItems[0])},
+    {"capability_id", kCapabilityIdItems,
+     sizeof(kCapabilityIdItems) / sizeof(kCapabilityIdItems[0])},
+};
 
 // host.register_library 的失败返回值：nil, message。
 sol::variadic_results register_error(lua_State *L, const std::string &message) {
@@ -79,6 +102,14 @@ Status MediaLibraryModule::install(const PluginModuleContext &ctx) {
     return Status::failure(media_library::Error::make(
         media_library::ErrorCode::Internal, "host table is not a table"));
   }
+
+  // media 的 5 个枚举表与 core 注入的 2 个表合并；host.enums 本身仍是
+  // 只读代理，重复注入同名枚举时覆盖旧表。
+  lua_State *L = ctx.lua.lua_state();
+  sol::stack::push(L, host);
+  musicd::inject_lua_enums(L, -1, kMediaEnums,
+                           sizeof(kMediaEnums) / sizeof(kMediaEnums[0]));
+  lua_pop(L, 1);
 
   // 按值捕获保留 ID 集合：Lua 回调的生命周期可能跨越模块成员变化。
   host["register_library"] =
@@ -144,21 +175,34 @@ Status MediaLibraryModule::install(const PluginModuleContext &ctx) {
           return register_error(L, "capabilities 的元素必须是字符串");
         }
         const std::string capability = item.as<std::string>();
-        if (capability == kCatalogRead) {
+        const std::optional<media_library::CapabilityId> parsed =
+            media_library::parse_capability(capability);
+        if (!parsed) {
+          return register_error(L, "未知能力 '" + capability + "'");
+        }
+        switch (*parsed) {
+        case media_library::CapabilityId::CatalogRead:
           has_catalog_read = true;
-        } else if (capability == kPlaylistRead) {
+          break;
+        case media_library::CapabilityId::PlaylistRead:
           has_playlist_read = true;
-        } else if (capability == kStreamResolve) {
+          break;
+        case media_library::CapabilityId::StreamResolve:
           has_stream_resolve = true;
-        } else if (capability == kArtworkRead) {
+          break;
+        case media_library::CapabilityId::ArtworkRead:
           has_artwork_read = true;
-        } else if (capability == kLyricsRead) {
+          break;
+        case media_library::CapabilityId::LyricsRead:
           has_lyrics_read = true;
-        } else if (capability == kInfoRead) {
+          break;
+        case media_library::CapabilityId::InfoRead:
           has_info_read = true;
-        } else if (capability == kSearch) {
+          break;
+        case media_library::CapabilityId::Search:
           has_search = true;
-        } else {
+          break;
+        default:
           return register_error(L, "未知能力 '" + capability + "'");
         }
       }

@@ -107,10 +107,14 @@ musicd_component(core core
   ./src/core/src/config_store.cpp
   ./src/core/src/config_file.cpp
   ./src/core/src/json_util.cpp
+  ./src/core/src/lua_enums.cpp
   ./src/core/src/mime.cpp
   ./src/core/src/task_pool.cpp
 )
-target_link_libraries(core PUBLIC JsonCpp::JsonCpp Threads::Threads)
+target_link_libraries(core
+  PUBLIC JsonCpp::JsonCpp Threads::Threads
+  PRIVATE unofficial::lua::lua
+)
 
 musicd_component(io io
   ./src/io/src/file_stream.cpp

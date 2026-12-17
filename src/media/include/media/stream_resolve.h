@@ -7,10 +7,17 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace media_library {
+
+// 跨 Lua 边界的枚举唯一数据源：X(枚举成员, 线上字符串)。
+#define MEDIA_LIBRARY_STREAM_INTENT_TABLE(X)                                 \
+  X(MetadataOnly, "metadata_only")                                           \
+  X(OpenStream, "open_stream")
 
 // 媒体库解析音频流的意图。
 //
@@ -18,7 +25,33 @@ namespace media_library {
 // 允许未知（-1）。
 // OpenStream：返回已经 prepare() 成功的流；库必须自己探测可用性，
 // 失败时返回可回退的错误。
-enum class StreamIntent { MetadataOnly, OpenStream };
+enum class StreamIntent {
+#define MEDIA_LIBRARY_STREAM_INTENT_ENUM_ENTRY(name, wire) name,
+  MEDIA_LIBRARY_STREAM_INTENT_TABLE(MEDIA_LIBRARY_STREAM_INTENT_ENUM_ENTRY)
+#undef MEDIA_LIBRARY_STREAM_INTENT_ENUM_ENTRY
+};
+
+inline std::string_view stream_intent_name(StreamIntent intent) noexcept {
+  switch (intent) {
+#define MEDIA_LIBRARY_STREAM_INTENT_NAME_CASE(name, wire)                    \
+  case StreamIntent::name:                                                   \
+    return wire;
+    MEDIA_LIBRARY_STREAM_INTENT_TABLE(MEDIA_LIBRARY_STREAM_INTENT_NAME_CASE)
+#undef MEDIA_LIBRARY_STREAM_INTENT_NAME_CASE
+  }
+  return "metadata_only";
+}
+
+inline std::optional<StreamIntent>
+parse_stream_intent(std::string_view text) noexcept {
+#define MEDIA_LIBRARY_STREAM_INTENT_PARSE_CASE(name, wire)                   \
+  if (text == wire) {                                                        \
+    return StreamIntent::name;                                               \
+  }
+  MEDIA_LIBRARY_STREAM_INTENT_TABLE(MEDIA_LIBRARY_STREAM_INTENT_PARSE_CASE)
+#undef MEDIA_LIBRARY_STREAM_INTENT_PARSE_CASE
+  return std::nullopt;
+}
 
 // 流对外的元数据。只保留 HTTP 层/门面真正需要的字段；
 // 长度、可 seek、etag 等共性字段继承自 StreamInfo。

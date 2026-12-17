@@ -7,7 +7,19 @@
 
 namespace media_library {
 
-enum class EntityType { Track, Album, Artist, AlbumArtist, Playlist };
+// 跨 Lua 边界的枚举唯一数据源：X(枚举成员, 线上字符串)。
+#define MEDIA_LIBRARY_ENTITY_TYPE_TABLE(X)                                   \
+  X(Track, "track")                                                          \
+  X(Album, "album")                                                          \
+  X(Artist, "artist")                                                        \
+  X(AlbumArtist, "album_artist")                                             \
+  X(Playlist, "playlist")
+
+enum class EntityType {
+#define MEDIA_LIBRARY_ENTITY_TYPE_ENUM_ENTRY(name, wire) name,
+  MEDIA_LIBRARY_ENTITY_TYPE_TABLE(MEDIA_LIBRARY_ENTITY_TYPE_ENUM_ENTRY)
+#undef MEDIA_LIBRARY_ENTITY_TYPE_ENUM_ENTRY
+};
 
 struct SourceRef {
   std::string library_id;

@@ -105,7 +105,7 @@ function setup(host, settings)
     id = "lua-integration",
     display_name = "Lua Integration",
     priorities = { metadata = 3 },
-    capabilities = { "catalog_read" },
+    capabilities = { host.enums.capability_id.catalog_read },
     get_tracks = get_tracks,
     get_album = get_album,
     get_artist = get_artist,
@@ -148,7 +148,7 @@ local function get_tracks(refs, ctx)
     url = "https://example.test/tracks",
   }:await()
   if err ~= nil then
-    return nil, { code = "provider_unavailable", message = "http failed" }
+    return nil, { code = host_api.enums.error_code.provider_unavailable, message = "http failed" }
   end
   local out = {}
   for i, ref in ipairs(refs) do
@@ -163,7 +163,7 @@ function setup(host, settings)
   host_api = host
   local ok, err = host.register_library({
     id = "lua-await",
-    capabilities = { "catalog_read" },
+    capabilities = { host_api.enums.capability_id.catalog_read },
     get_tracks = get_tracks,
     get_album = no_result,
     get_artist = no_result,

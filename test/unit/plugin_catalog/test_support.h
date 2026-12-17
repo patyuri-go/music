@@ -161,7 +161,7 @@ local function http_pair(tag)
 end
 
 local function provider_error(message)
-  return nil, { code = "provider_unavailable", message = message }
+  return nil, { code = host_api.enums.error_code.provider_unavailable, message = message }
 end
 
 local function get_tracks(refs, ctx)
@@ -181,10 +181,10 @@ local function get_tracks(refs, ctx)
         playable = true,
         genres = { "test-genre" },
         artists = {
-          { ref = make_ref("artist", "a-" .. r.entity_id), name = "Artist " .. r.entity_id },
+          { ref = make_ref(host_api.enums.entity_type.artist, "a-" .. r.entity_id), name = "Artist " .. r.entity_id },
         },
         album = {
-          ref = make_ref("album", "album-1"),
+          ref = make_ref(host_api.enums.entity_type.album, "album-1"),
           title = "Album 1",
         },
       },
@@ -195,7 +195,7 @@ end
 
 local function get_album(ref, ctx)
   check_ctx(ctx)
-  local value, err = http_pair("album")
+  local value, err = http_pair(host_api.enums.entity_type.album)
   if value == nil then
     return provider_error(err)
   end
@@ -205,14 +205,14 @@ local function get_album(ref, ctx)
     year = 2024,
     genres = { "test-album" },
     artists = {
-      { ref = make_ref("album_artist", "aa-" .. ref.entity_id), name = "Album Artist" },
+      { ref = make_ref(host_api.enums.entity_type.album_artist, "aa-" .. ref.entity_id), name = "Album Artist" },
     },
   }
 end
 
 local function get_artist(ref, ctx)
   check_ctx(ctx)
-  local value, err = http_pair("artist")
+  local value, err = http_pair(host_api.enums.entity_type.artist)
   if value == nil then
     return provider_error(err)
   end
@@ -233,7 +233,7 @@ local function list_album_tracks(ref, page, ctx)
   return {
     items = {
       {
-        ref = make_ref("track", "track-from-" .. ref.entity_id),
+        ref = make_ref(host_api.enums.entity_type.track, "track-from-" .. ref.entity_id),
         title = "album-tracks:" .. tag .. ":" .. value,
         playable = true,
       },
@@ -253,7 +253,7 @@ local function list_artist_albums(ref, page, ctx)
   return {
     items = {
       {
-        ref = make_ref("album", "album-from-" .. ref.entity_id),
+        ref = make_ref(host_api.enums.entity_type.album, "album-from-" .. ref.entity_id),
         title = "artist-albums:" .. tag .. ":" .. value,
       },
     },
@@ -268,7 +268,7 @@ function setup(host, settings)
     id = "lua-catalog",
     display_name = "Lua Catalog",
     priorities = { metadata = 5 },
-    capabilities = { "catalog_read" },
+    capabilities = { host_api.enums.capability_id.catalog_read },
     get_tracks = get_tracks,
     get_album = get_album,
     get_artist = get_artist,

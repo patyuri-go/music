@@ -290,7 +290,7 @@ constexpr const char *kExpectInvalidHelper = R"LUA(
 local function expect_invalid(p, err)
   assert(p == nil, "请求句柄应为 nil")
   assert(type(err) == "table", "错误应为表")
-  assert(err.code == "invalid_request", "错误码应为 invalid_request，实际 " .. tostring(err.code))
+  assert(err.code == host.enums.error_code.invalid_request, "错误码应为 invalid_request，实际 " .. tostring(err.code))
   assert(err.retryable == false, "参数错误不应可重试")
   assert(type(err.message) == "string" and err.message ~= "", "缺少错误信息")
 end
@@ -542,7 +542,7 @@ TEST(PluginHttpModuleTest, RejectsSixthRedirect) {
       url = "https://example.test/loop",
     }:await()
     assert(resp == nil)
-    assert(err.code == "provider_unavailable")
+    assert(err.code == host.enums.error_code.provider_unavailable)
     assert(err.retryable == false)
   )LUA");
 
@@ -569,7 +569,7 @@ TEST(PluginHttpModuleTest, RejectsNonHttpRedirectScheme) {
       url = "https://example.test/",
     }:await()
     assert(resp == nil)
-    assert(err.code == "provider_unavailable")
+    assert(err.code == host.enums.error_code.provider_unavailable)
     assert(err.retryable == false)
   )LUA");
 
@@ -614,7 +614,7 @@ TEST(PluginHttpModuleTest, NetworkFailureIsRetryableProviderUnavailable) {
       url = "https://example.test/fail",
     }:await()
     assert(resp == nil)
-    assert(err.code == "provider_unavailable")
+    assert(err.code == host.enums.error_code.provider_unavailable)
     assert(err.retryable == true)
   )LUA");
 
@@ -659,12 +659,12 @@ TEST(PluginHttpModuleTest, MapsTransportErrorsToPluginErrors) {
       assert(err.retryable == retryable,
              path .. " retryable 应为 " .. tostring(retryable))
     end
-    expect("/timeout", "timeout", true)
-    expect("/cancelled", "cancelled", false)
-    expect("/dns", "provider_unavailable", true)
-    expect("/connect", "provider_unavailable", true)
-    expect("/tls", "provider_unavailable", true)
-    expect("/other", "provider_unavailable", true)
+    expect("/timeout", host.enums.error_code.timeout, true)
+    expect("/cancelled", host.enums.error_code.cancelled, false)
+    expect("/dns", host.enums.error_code.provider_unavailable, true)
+    expect("/connect", host.enums.error_code.provider_unavailable, true)
+    expect("/tls", host.enums.error_code.provider_unavailable, true)
+    expect("/other", host.enums.error_code.provider_unavailable, true)
   )LUA");
 
   PluginHost host(options_for(tree, {module}));
@@ -690,7 +690,7 @@ TEST(PluginHttpModuleTest, TimesOutAndReportsTimeout) {
       timeout_ms = 30,
     }:await()
     assert(resp == nil)
-    assert(err.code == "timeout")
+    assert(err.code == host.enums.error_code.timeout)
     assert(err.retryable == true)
   )LUA");
 
@@ -720,7 +720,7 @@ TEST(PluginHttpModuleTest, CancelReturnsCancelledError) {
     p:cancel()
     local resp, err = p:await()
     assert(resp == nil)
-    assert(err.code == "cancelled")
+    assert(err.code == host.enums.error_code.cancelled)
     assert(err.retryable == false)
   )LUA");
 
@@ -809,13 +809,14 @@ TEST(PluginHttpModuleTest, SetupReturnCancelsUnawaitedRequests) {
   auto inspect = std::make_shared<InspectModule>();
   tree.add_source("demo", "demo", R"LUA(
 function setup(host, settings)
+  saved_host = host
   saved = host.http.request{ url = "https://example.test/background" }
   assert(saved ~= nil)
 end
 
 function close()
   local resp, err = saved:await()
-  if resp == nil and err ~= nil and err.code == "cancelled" then
+  if resp == nil and err ~= nil and err.code == saved_host.enums.error_code.cancelled then
     close_status = "ok"
   else
     close_status = "unexpected"
@@ -850,7 +851,7 @@ TEST(PluginHttpModuleTest, PendingRequestLimitReturnsRateLimited) {
     end
     local p4, err4 = host.http.request{ url = "https://example.test/p4" }
     assert(p4 == nil)
-    assert(err4.code == "rate_limited")
+    assert(err4.code == host.enums.error_code.rate_limited)
     assert(err4.retryable == true)
   )LUA");
 
@@ -934,7 +935,7 @@ function close()
     return
   end
   local resp, await_err = p:await()
-  if resp == nil and await_err ~= nil and await_err.code == "cancelled" then
+  if resp == nil and await_err ~= nil and await_err.code == saved_host.enums.error_code.cancelled then
     close_status = "ok"
   else
     close_status = "unexpected"

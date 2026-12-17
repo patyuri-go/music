@@ -16,16 +16,6 @@ using namespace lua_domain_convert;
 
 constexpr const char *kCapability = "artwork_read";
 
-const char *intent_name(StreamIntent intent) {
-  switch (intent) {
-  case StreamIntent::MetadataOnly:
-    return "metadata_only";
-  case StreamIntent::OpenStream:
-    return "open_stream";
-  }
-  return "metadata_only";
-}
-
 bool valid_entity_type(EntityType type) {
   switch (type) {
   case EntityType::Track:
@@ -172,7 +162,7 @@ LuaArtwork::artwork_location(const ArtworkRef &ref, StreamIntent intent,
         }
         sol::stack::push(lua, callbacks_->artwork_location);
         sol::stack::push(lua, make_artwork_table(lua, ref));
-        sol::stack::push(lua, std::string(intent_name(intent)));
+        sol::stack::push(lua, std::string(stream_intent_name(intent)));
         sol::stack::push(lua, make_ctx_table(lua, ctx));
         return 3;
       },

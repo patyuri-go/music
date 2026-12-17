@@ -9,6 +9,7 @@
 #include "plugin/plugin_host.h"
 
 #include "core/json_util.h"
+#include "core/lua_enums.h"
 #include "plugin/byte_io.h"
 #include "plugin/json_convert.h"
 
@@ -361,6 +362,11 @@ sol::table create_host_table(sol::state_view view, const std::string &plugin_id,
   };
   host["json"] = json;
   inject_byte_io(view, std::move(executor), host);
+
+  // core 枚举由宿主直接注入；media 枚举由 MediaLibraryModule::install 合并。
+  sol::stack::push(view, host);
+  musicd::inject_core_lua_enums(view.lua_state(), -1);
+  lua_pop(view.lua_state(), 1);
 
   return host;
 }

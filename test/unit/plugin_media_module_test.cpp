@@ -118,7 +118,7 @@ std::string register_catalog_body(const std::string &id = "lua-demo",
     display_name = "Lua Demo",
     priorities = { metadata = )" +
          std::to_string(priority) + R"( },
-    capabilities = { "catalog_read" },
+    capabilities = { host.enums.capability_id.catalog_read },
     get_tracks = get_tracks,
     get_album = get_album,
     get_artist = get_artist,
@@ -303,7 +303,7 @@ TEST(PluginMediaModuleTest, IgnoresLegacyPriorityAndAcceptsEmptyPriorities) {
     id = "lua-legacy",
     priority = 999,
     priorities = {},
-    capabilities = { "catalog_read" },
+    capabilities = { host.enums.capability_id.catalog_read },
     get_tracks = get_tracks,
     get_album = get_album,
     get_artist = get_artist,
@@ -348,7 +348,7 @@ TEST(PluginMediaModuleTest, RejectsInvalidPriorities) {
   local ok, err = host.register_library({
     id = "lua-priority",
     priorities = )" + item.priority + R"(,
-    capabilities = { "catalog_read" },
+    capabilities = { host.enums.capability_id.catalog_read },
     get_tracks = get_tracks,
     get_album = get_album,
     get_artist = get_artist,
@@ -403,7 +403,7 @@ TEST(PluginMediaModuleTest, AddFailureRollsBackLibrariesAndPriorities) {
     local ok, err = host.register_library({
       id = id,
       priorities = { metadata = 1 },
-      capabilities = { "catalog_read" },
+      capabilities = { host.enums.capability_id.catalog_read },
       get_tracks = get_tracks,
       get_album = get_album,
       get_artist = get_artist,
@@ -443,7 +443,7 @@ TEST(PluginMediaModuleTest, CommitFailureDoesNotWritePriorities) {
   local ok, err = host.register_library({
     id = "fresh-lib",
     priorities = { metadata = 7 },
-    capabilities = { "catalog_read" },
+    capabilities = { host.enums.capability_id.catalog_read },
     get_tracks = get_tracks,
     get_album = get_album,
     get_artist = get_artist,
@@ -454,7 +454,7 @@ TEST(PluginMediaModuleTest, CommitFailureDoesNotWritePriorities) {
   ok, err = host.register_library({
     id = "taken-lib",
     priorities = { metadata = 9 },
-    capabilities = { "catalog_read" },
+    capabilities = { host.enums.capability_id.catalog_read },
     get_tracks = get_tracks,
     get_album = get_album,
     get_artist = get_artist,
@@ -524,12 +524,12 @@ TEST(PluginMediaModuleTest, CatalogReaderCallsAllFiveCallbacksAndConverts) {
           duration_ms = 1234,
           track_no = 2,
           playable = false,
-          artists = { { ref = ref("artist", "a1"), name = "Artist" } },
-          album = { ref = ref("album", "al1"), title = "Album" },
+          artists = { { ref = ref(host.enums.entity_type.artist, "a1"), name = "Artist" } },
+          album = { ref = ref(host.enums.entity_type.album, "al1"), title = "Album" },
           artwork = { owner = r, width = 300, height = 300 },
         } }
       else
-        out[i] = { error = { code = "not_found", message = "missing", retryable = true } }
+        out[i] = { error = { code = host.enums.error_code.not_found, message = "missing", retryable = true } }
       end
     end
     return out
@@ -539,7 +539,7 @@ TEST(PluginMediaModuleTest, CatalogReaderCallsAllFiveCallbacksAndConverts) {
     return {
       ref = r,
       title = "Album",
-      artists = { { ref = ref("album_artist", "aa1"), name = "AA" } },
+      artists = { { ref = ref(host.enums.entity_type.album_artist, "aa1"), name = "AA" } },
       date = "2020-01-02",
       year = 2020,
       genres = { "pop", "rock" },
@@ -554,8 +554,8 @@ TEST(PluginMediaModuleTest, CatalogReaderCallsAllFiveCallbacksAndConverts) {
     end
     return {
       items = {
-        { ref = ref("track", "t1"), title = "T1" },
-        { ref = ref("track", "t2"), title = "T2", playable = false },
+        { ref = ref(host.enums.entity_type.track, "t1"), title = "T1" },
+        { ref = ref(host.enums.entity_type.track, "t2"), title = "T2", playable = false },
       },
       next_cursor = "cursor-2",
       has_more = true,
@@ -565,12 +565,12 @@ TEST(PluginMediaModuleTest, CatalogReaderCallsAllFiveCallbacksAndConverts) {
     if page.limit ~= 50 or page.offset ~= 0 or page.cursor ~= nil then
       error("bad default page")
     end
-    return { items = { { ref = ref("album", "al1"), title = "A1" } } }
+    return { items = { { ref = ref(host.enums.entity_type.album, "al1"), title = "A1" } } }
   end
   local ok, err = host.register_library({
     id = lib,
     display_name = "Lua Demo",
-    capabilities = { "catalog_read" },
+    capabilities = { host.enums.capability_id.catalog_read },
     get_tracks = get_tracks,
     get_album = get_album,
     get_artist = get_artist,
@@ -679,13 +679,13 @@ TEST(PluginMediaModuleTest, CatalogReaderMapsScriptAndRuntimeErrors) {
   TempTree tree;
   tree.add_plugin("demo", "demo", catalog_plugin(R"(
   local function get_tracks(refs, ctx)
-    return nil, { code = "not_found", message = "gone", retryable = true }
+    return nil, { code = host.enums.error_code.not_found, message = "gone", retryable = true }
   end
   local function get_album(ref, ctx)
     return nil, { code = "weird_code", message = "huh" }
   end
   local function get_artist(ref, ctx)
-    return { ref = { library_id = "lua-demo", entity_type = "artist", entity_id = "other" }, name = "A" }
+    return { ref = { library_id = "lua-demo", entity_type = host.enums.entity_type.artist, entity_id = "other" }, name = "A" }
   end
   local function list_album_tracks(ref, page, ctx)
     return "not a table"
@@ -695,7 +695,7 @@ TEST(PluginMediaModuleTest, CatalogReaderMapsScriptAndRuntimeErrors) {
   end
   local ok, err = host.register_library({
     id = "lua-demo",
-    capabilities = { "catalog_read" },
+    capabilities = { host.enums.capability_id.catalog_read },
     get_tracks = get_tracks,
     get_album = get_album,
     get_artist = get_artist,
@@ -772,7 +772,7 @@ TEST(PluginMediaModuleTest, CatalogReaderRejectsMissingRequiredFields) {
   local function list_empty(ref, page, ctx) return { items = {} } end
   local ok, err = host.register_library({
     id = "lua-demo",
-    capabilities = { "catalog_read" },
+    capabilities = { host.enums.capability_id.catalog_read },
     get_tracks = get_tracks,
     get_album = get_album,
     get_artist = get_artist,
@@ -823,7 +823,7 @@ TEST(PluginMediaModuleTest, CatalogReaderReturnsStopErrorBeforeCallingLua) {
   local function forbidden(...) error("callback should not run") end
   local ok, err = host.register_library({
     id = "lua-demo",
-    capabilities = { "catalog_read" },
+    capabilities = { host.enums.capability_id.catalog_read },
     get_tracks = forbidden,
     get_album = forbidden,
     get_artist = forbidden,
@@ -878,7 +878,7 @@ TEST(PluginMediaModuleTest, CatalogReaderRejectsForeignRefsWithoutLuaCall) {
   local function forbidden(...) error("callback should not run") end
   local ok, err = host.register_library({
     id = "lua-demo",
-    capabilities = { "catalog_read" },
+    capabilities = { host.enums.capability_id.catalog_read },
     get_tracks = forbidden,
     get_album = forbidden,
     get_artist = forbidden,
@@ -935,7 +935,7 @@ TEST(PluginMediaModuleTest, RegistersMultipleLibrariesFromOnePlugin) {
   tree.add_plugin("demo", "demo", catalog_plugin(R"(
   local ok, err = host.register_library({
     id = "lua-one",
-    capabilities = { "catalog_read" },
+    capabilities = { host.enums.capability_id.catalog_read },
     get_tracks = get_tracks,
     get_album = get_album,
     get_artist = get_artist,
@@ -947,7 +947,7 @@ TEST(PluginMediaModuleTest, RegistersMultipleLibrariesFromOnePlugin) {
     id = "lua-two",
     display_name = "Lua Two",
     priorities = { metadata = 3 },
-    capabilities = { "catalog_read" },
+    capabilities = { host.enums.capability_id.catalog_read },
     get_tracks = get_tracks,
     get_album = get_album,
     get_artist = get_artist,
@@ -1007,7 +1007,7 @@ TEST(PluginMediaModuleTest, MissingCatalogFunctionFailsPlugin) {
   tree.add_plugin("02-bad", "bad", catalog_plugin(R"(
   local ok, err = host.register_library({
     id = "bad-lib",
-    capabilities = { "catalog_read" },
+    capabilities = { host.enums.capability_id.catalog_read },
     get_tracks = get_tracks,
     get_album = get_album,
     get_artist = get_artist,
@@ -1175,6 +1175,8 @@ end
 TEST(PluginMediaModuleTest, PlaylistOnlyLibraryListsAndGetsPlaylists) {
   TempTree tree;
   tree.add_plugin("demo", "demo", R"(
+-- 回调定义在 setup 之前，用上值保存 host.enums。
+local enums
 local lib = "lua-demo"
 local function ref(kind, id)
   return { library_id = lib, entity_type = kind, entity_id = id }
@@ -1187,11 +1189,11 @@ local function list_playlists(page, ctx)
   if ctx.cancelled() then error("unexpected cancel") end
   return {
     items = {
-      { ref = ref("playlist", "p1"), name = "Favorites" },
-      { ref = ref("playlist", "p2"), name = "Road", description = "Drive",
+      { ref = ref(enums.entity_type.playlist, "p1"), name = "Favorites" },
+      { ref = ref(enums.entity_type.playlist, "p2"), name = "Road", description = "Drive",
         tracks = {
-          { ref = ref("track", "t1"), title = "One", duration_ms = 1500 },
-          { ref = ref("track", "t2"), title = "Two", playable = false },
+          { ref = ref(enums.entity_type.track, "t1"), title = "One", duration_ms = 1500 },
+          { ref = ref(enums.entity_type.track, "t2"), title = "Two", playable = false },
         } },
     },
     next_cursor = "c2",
@@ -1200,23 +1202,24 @@ local function list_playlists(page, ctx)
 end
 local function get_playlist(r, ctx)
   if r.entity_id == "p3" then
-    return nil, { code = "not_found", message = "missing", retryable = true }
+    return nil, { code = enums.error_code.not_found, message = "missing", retryable = true }
   end
   if r.entity_id ~= "p1" then
-    return { ref = ref("playlist", "other"), name = "Wrong" }
+    return { ref = ref(enums.entity_type.playlist, "other"), name = "Wrong" }
   end
   return {
     ref = r,
     name = "Favorites",
     description = "Mine",
-    tracks = { { ref = ref("track", "t9"), title = "Nine" } },
+    tracks = { { ref = ref(enums.entity_type.track, "t9"), title = "Nine" } },
   }
 end
 function setup(host, settings)
+  enums = host.enums
   local ok, err = host.register_library({
     id = lib,
     display_name = "Playlist Demo",
-    capabilities = { "playlist_read" },
+    capabilities = { enums.capability_id.playlist_read },
     list_playlists = list_playlists,
     get_playlist = get_playlist,
   })
@@ -1324,7 +1327,7 @@ TEST(PluginMediaModuleTest, PlaylistCapabilityRequiresBothFunctionsAndCoexistsWi
 function setup(host, settings)
   local ok, err = host.register_library({
     id = "missing-lib",
-    capabilities = { "playlist_read" },
+    capabilities = { host.enums.capability_id.playlist_read },
     list_playlists = function(page, ctx) return { items = {} } end,
   })
   if not ok then return false, tostring(err) end
@@ -1346,7 +1349,7 @@ end
 function setup(host, settings)
   local ok, err = host.register_library({
     id = "both-lib",
-    capabilities = { "catalog_read", "playlist_read" },
+    capabilities = { host.enums.capability_id.catalog_read, host.enums.capability_id.playlist_read },
     get_tracks = get_tracks,
     get_album = get_album,
     get_artist = get_artist,
@@ -1430,7 +1433,7 @@ std::string stream_plugin(const std::string &callback_body) {
          "\n  end\n"
          "  local ok, err = host.register_library({\n"
          "    id = \"lua-stream\",\n"
-         "    capabilities = { \"stream_resolve\" },\n"
+         "    capabilities = { host.enums.capability_id.stream_resolve },\n"
          "    resolve_playback = resolve_playback,\n"
          "  })\n"
          "  if not ok then return false, tostring(err) end\n"
@@ -1448,7 +1451,7 @@ std::string artwork_plugin(const std::string &provider_body,
          "\n  end\n"
          "  local ok, err = host.register_library({\n"
          "    id = \"lua-artwork\",\n"
-         "    capabilities = { \"artwork_read\" },\n"
+         "    capabilities = { host.enums.capability_id.artwork_read },\n"
          "    get_artwork = get_artwork,\n"
          "    artwork_location = artwork_location,\n"
          "  })\n"
@@ -1463,7 +1466,7 @@ std::string lyrics_plugin(const std::string &callback_body) {
          "\n  end\n"
          "  local ok, err = host.register_library({\n"
          "    id = \"lua-lyrics\",\n"
-         "    capabilities = { \"lyrics_read\" },\n"
+         "    capabilities = { host.enums.capability_id.lyrics_read },\n"
          "    get_lyrics = get_lyrics,\n"
          "  })\n"
          "  if not ok then return false, tostring(err) end\n"
@@ -1481,7 +1484,7 @@ std::string info_plugin(const std::string &album_body,
          "\n  end\n"
          "  local ok, err = host.register_library({\n"
          "    id = \"lua-info\",\n"
-         "    capabilities = { \"info_read\" },\n"
+         "    capabilities = { host.enums.capability_id.info_read },\n"
          "    get_album_info = get_album_info,\n"
          "    get_artist_info = get_artist_info,\n"
          "  })\n"
@@ -1496,7 +1499,7 @@ std::string search_plugin(const std::string &callback_body) {
          "\n  end\n"
          "  local ok, err = host.register_library({\n"
          "    id = \"lua-search\",\n"
-         "    capabilities = { \"search\" },\n"
+         "    capabilities = { host.enums.capability_id.search },\n"
          "    search = search,\n"
          "  })\n"
          "  if not ok then return false, tostring(err) end\n"
@@ -1638,14 +1641,14 @@ TEST(PluginMediaModuleTest, StreamResolveRegistersIndependentlyAndMapsMetadata) 
   TempTree tree;
   tree.add_plugin("01-stream", "stream",
                   stream_plugin(R"(
-    if intent ~= "metadata_only" then
-      return nil, { code = "invalid_request", message = "bad intent " .. tostring(intent) }
+    if intent ~= host.enums.stream_intent.metadata_only then
+      return nil, { code = host.enums.error_code.invalid_request, message = "bad intent " .. tostring(intent) }
     end
-    if ref.library_id ~= "lua-stream" or ref.entity_type ~= "track" or ref.entity_id ~= "t1" then
-      return nil, { code = "invalid_request", message = "bad ref" }
+    if ref.library_id ~= "lua-stream" or ref.entity_type ~= host.enums.entity_type.track or ref.entity_id ~= "t1" then
+      return nil, { code = host.enums.error_code.invalid_request, message = "bad ref" }
     end
     if ctx.locale ~= "zh-CN" or ctx.cancelled() then
-      return nil, { code = "invalid_request", message = "bad ctx" }
+      return nil, { code = host.enums.error_code.invalid_request, message = "bad ctx" }
     end
     return {
       metadata = {
@@ -1654,7 +1657,7 @@ TEST(PluginMediaModuleTest, StreamResolveRegistersIndependentlyAndMapsMetadata) 
         etag = "tag-1",
         bitrate_kbps = 999,
         quality = "lossless",
-        restrictions = { { code = "auth_required", message = "login" } },
+        restrictions = { { code = host.enums.restriction_code.auth_required, message = "login" } },
       },
     }
   )"));
@@ -1718,7 +1721,7 @@ TEST(PluginMediaModuleTest, StreamResolveRequiresResolvePlaybackCallback) {
 function setup(host, settings)
   local ok, err = host.register_library({
     id = "missing-resolver",
-    capabilities = { "stream_resolve" },
+    capabilities = { host.enums.capability_id.stream_resolve },
   })
   if not ok then return false, tostring(err) end
 end
@@ -1753,9 +1756,9 @@ TEST(PluginMediaModuleTest, StreamResolveMetadataOnlyDefaultsAndValidation) {
       return { metadata = {}, reader = host.bytes.reader("x") }
     end
     if ref.entity_id == "script-error" then
-      return nil, { code = "provider_unavailable", message = "upstream says no", retryable = true }
+      return nil, { code = host.enums.error_code.provider_unavailable, message = "upstream says no", retryable = true }
     end
-    return nil, { code = "invalid_request", message = "unknown case" }
+    return nil, { code = host.enums.error_code.invalid_request, message = "unknown case" }
   )"));
   auto registry = media_library::make_library_registry();
   PluginHost host(host_options(tree, registry));
@@ -1873,8 +1876,8 @@ TEST(PluginMediaModuleTest, StreamResolveStoppedAndForeignRefSkipLua) {
 TEST(PluginMediaModuleTest, StreamResolveOpenStreamTransfersReaderAndFallsBack) {
   TempTree tree;
   tree.add_plugin("demo", "demo", stream_plugin(R"(
-    if intent ~= "open_stream" then
-      return nil, { code = "invalid_request", message = "unexpected intent " .. tostring(intent) }
+    if intent ~= host.enums.stream_intent.open_stream then
+      return nil, { code = host.enums.error_code.invalid_request, message = "unexpected intent " .. tostring(intent) }
     end
     local reader = host.bytes.reader("hello")
     return {
@@ -1882,7 +1885,7 @@ TEST(PluginMediaModuleTest, StreamResolveOpenStreamTransfersReaderAndFallsBack) 
         mime_type = "audio/test",
         bitrate_kbps = 128,
         quality = "lossless",
-        restrictions = { { code = "auth_required", message = "login" } },
+        restrictions = { { code = host.enums.restriction_code.auth_required, message = "login" } },
       },
       reader = reader,
     }
@@ -1940,7 +1943,7 @@ TEST(PluginMediaModuleTest, StreamResolveOpenStreamTransfersReaderAndFallsBack) 
 TEST(PluginMediaModuleTest, StreamResolveOpenStreamReaderValidation) {
   TempTree tree;
   tree.add_plugin("demo", "demo", stream_plugin(R"(
-    if intent ~= "open_stream" then
+    if intent ~= host.enums.stream_intent.open_stream then
       return { metadata = {} }
     end
     if ref.entity_id == "plain" then
@@ -1966,7 +1969,7 @@ TEST(PluginMediaModuleTest, StreamResolveOpenStreamReaderValidation) {
       reader:close()
       return { metadata = {}, reader = reader }
     end
-    return nil, { code = "invalid_request", message = "unknown case" }
+    return nil, { code = host.enums.error_code.invalid_request, message = "unknown case" }
   )"));
   auto registry = media_library::make_library_registry();
   PluginHost host(stream_host_options(tree, registry));
@@ -2057,7 +2060,7 @@ TEST(PluginMediaModuleTest,
 function setup(host, settings)
   local ok, err = host.register_library({
     id = "missing-provider",
-    capabilities = { "artwork_read" },
+    capabilities = { host.enums.capability_id.artwork_read },
     artwork_location = function(ref, intent, ctx) return { metadata = {} } end,
   })
   if not ok then return false, tostring(err) end
@@ -2067,7 +2070,7 @@ end
 function setup(host, settings)
   local ok, err = host.register_library({
     id = "missing-bytes",
-    capabilities = { "artwork_read" },
+    capabilities = { host.enums.capability_id.artwork_read },
     get_artwork = function(owner, ctx) return { owner = owner } end,
   })
   if not ok then return false, tostring(err) end
@@ -2104,7 +2107,7 @@ TEST(PluginMediaModuleTest, ArtworkProviderReturnsRefAndValidatesOwner) {
   tree.add_plugin("demo", "demo", artwork_plugin(R"(
     if owner.entity_id == "track-1" then
       return {
-        owner = { library_id = "lua-artwork", entity_type = "album", entity_id = "album-1" },
+        owner = { library_id = "lua-artwork", entity_type = host.enums.entity_type.album, entity_id = "album-1" },
         kind = "",
         width = 300,
         height = 200,
@@ -2114,13 +2117,13 @@ TEST(PluginMediaModuleTest, ArtworkProviderReturnsRefAndValidatesOwner) {
       return { owner = owner }
     end
     if owner.entity_id == "missing" then
-      return nil, { code = "not_found", message = "no cover" }
+      return nil, { code = host.enums.error_code.not_found, message = "no cover" }
     end
     if owner.entity_id == "bare-nil" then
       return nil
     end
     if owner.entity_id == "bad-owner" then
-      return { owner = { library_id = "other", entity_type = "album", entity_id = "x" } }
+      return { owner = { library_id = "other", entity_type = host.enums.entity_type.album, entity_id = "x" } }
     end
     if owner.entity_id == "non-table" then
       return "bad"
@@ -2223,12 +2226,12 @@ TEST(PluginMediaModuleTest, ArtworkLocationMetadataOnlyDefaultsAndContract) {
   tree.add_plugin("demo", "demo", artwork_plugin(R"(
     return { owner = owner }
   )", R"(
-    if intent ~= "metadata_only" then
-      return nil, { code = "invalid_request", message = "unexpected intent " .. tostring(intent) }
+    if intent ~= host.enums.stream_intent.metadata_only then
+      return nil, { code = host.enums.error_code.invalid_request, message = "unexpected intent " .. tostring(intent) }
     end
     if ref.owner.entity_id == "fields" then
       if ref.kind ~= "primary" or ref.width ~= 300 or ref.height ~= 200 then
-        return nil, { code = "invalid_request", message = "bad artwork table" }
+        return nil, { code = host.enums.error_code.invalid_request, message = "bad artwork table" }
       end
       return {
         metadata = {
@@ -2238,7 +2241,7 @@ TEST(PluginMediaModuleTest, ArtworkLocationMetadataOnlyDefaultsAndContract) {
           etag = "etag-1",
           bitrate_kbps = 64,
           quality = "lossless",
-          restrictions = { { code = "auth_required", message = "login" } },
+          restrictions = { { code = host.enums.restriction_code.auth_required, message = "login" } },
         },
       }
     end
@@ -2255,9 +2258,9 @@ TEST(PluginMediaModuleTest, ArtworkLocationMetadataOnlyDefaultsAndContract) {
       return { metadata = { size_bytes = -2 } }
     end
     if ref.owner.entity_id == "script-error" then
-      return nil, { code = "provider_unavailable", message = "upstream unavailable", retryable = true }
+      return nil, { code = host.enums.error_code.provider_unavailable, message = "upstream unavailable", retryable = true }
     end
-    return nil, { code = "invalid_request", message = "unknown case" }
+    return nil, { code = host.enums.error_code.invalid_request, message = "unknown case" }
   )"));
   auto registry = media_library::make_library_registry();
   PluginHost host(host_options(tree, registry));
@@ -2370,8 +2373,8 @@ TEST(PluginMediaModuleTest, ArtworkLocationOpenStreamTransfersReaderAndValidates
   tree.add_plugin("demo", "demo", artwork_plugin(R"(
     return { owner = owner }
   )", R"(
-    if intent ~= "open_stream" then
-      return nil, { code = "invalid_request", message = "unexpected intent" }
+    if intent ~= host.enums.stream_intent.open_stream then
+      return nil, { code = host.enums.error_code.invalid_request, message = "unexpected intent" }
     end
     local id = ref.owner.entity_id
     if id == "reader" then
@@ -2407,9 +2410,9 @@ TEST(PluginMediaModuleTest, ArtworkLocationOpenStreamTransfersReaderAndValidates
       return { metadata = {}, reader = reader }
     end
     if id == "script-error" then
-      return nil, { code = "provider_unavailable", message = "upstream unavailable", retryable = true }
+      return nil, { code = host.enums.error_code.provider_unavailable, message = "upstream unavailable", retryable = true }
     end
-    return nil, { code = "invalid_request", message = "unknown case" }
+    return nil, { code = host.enums.error_code.invalid_request, message = "unknown case" }
   )"));
   auto registry = media_library::make_library_registry();
   PluginHost host(stream_host_options(tree, registry));
@@ -2573,15 +2576,15 @@ TEST(PluginMediaModuleTest, LyricsReadRequiresCallbackAndRegistersCapabilities) 
   TempTree tree;
   tree.add_plugin("lyrics", "lyrics", lyrics_plugin(R"(
     return {
-      modes = { "unsynced" },
-      lines = { { items = { { kind = "text", text = "hi" } } } },
+      modes = { host.enums.lyrics_mode.unsynced },
+      lines = { { items = { { kind = host.enums.lyric_item_kind.text, text = "hi" } } } },
     }
   )"));
   tree.add_plugin("missing", "missing", R"(
     function setup(host, settings)
       local ok, err = host.register_library({
         id = "missing-lyrics",
-        capabilities = { "lyrics_read" },
+        capabilities = { host.enums.capability_id.lyrics_read },
       })
       if not ok then return false, tostring(err) end
     end
@@ -2610,46 +2613,46 @@ TEST(PluginMediaModuleTest, LyricsProviderParsesAllFieldsAndDerivesPlainText) {
   TempTree tree;
   tree.add_plugin("demo", "demo", lyrics_plugin(R"(
     return {
-      track = { library_id = "wrong", entity_type = "track", entity_id = "wrong" },
+      track = { library_id = "wrong", entity_type = host.enums.entity_type.track, entity_id = "wrong" },
       language = "zh-CN",
       unknown_top = 123,
-      modes = { "line_synced", "has_translation", "has_romanization", "has_background" },
+      modes = { host.enums.lyrics_mode.line_synced, host.enums.lyrics_mode.has_translation, host.enums.lyrics_mode.has_romanization, host.enums.lyrics_mode.has_background },
       lines = {
         {
           start_ms = 1000,
           end_ms = 5000,
           items = {
-            { kind = "text", text = "Hello " },
-            { kind = "word", text = "world", start_ms = 1000, end_ms = 1500 },
+            { kind = host.enums.lyric_item_kind.text, text = "Hello " },
+            { kind = host.enums.lyric_item_kind.word, text = "world", start_ms = 1000, end_ms = 1500 },
             {
-              kind = "ruby",
+              kind = host.enums.lyric_item_kind.ruby,
               ruby = {
                 base = "漢",
                 texts = { { text = "かん", start_ms = 1600, end_ms = 1800 } },
               },
             },
             {
-              kind = "background",
+              kind = host.enums.lyric_item_kind.background,
               start_ms = 2000,
               end_ms = 3000,
               children = {
-                { kind = "word", text = "bg", start_ms = 2000, end_ms = 2500 },
+                { kind = host.enums.lyric_item_kind.word, text = "bg", start_ms = 2000, end_ms = 2500 },
               },
             },
             {
-              kind = "translation",
+              kind = host.enums.lyric_item_kind.translation,
               text = "你好",
               lang = "zh-CN",
               children = {
-                { kind = "word", text = "ni", start_ms = 1000, end_ms = 1200 },
+                { kind = host.enums.lyric_item_kind.word, text = "ni", start_ms = 1000, end_ms = 1200 },
               },
             },
-            { kind = "romanization", text = "ni hao" },
+            { kind = host.enums.lyric_item_kind.romanization, text = "ni hao" },
           },
         },
         {
           start_ms = 5000,
-          items = { { kind = "text", text = "Second" } },
+          items = { { kind = host.enums.lyric_item_kind.text, text = "Second" } },
         },
       },
     }
@@ -2724,24 +2727,24 @@ TEST(PluginMediaModuleTest, LyricsProviderParsesAllFieldsAndDerivesPlainText) {
 TEST(PluginMediaModuleTest, LyricsProviderValidatesModes) {
   TempTree tree;
   tree.add_plugin("demo", "demo", lyrics_plugin(R"(
-    local lines = { { items = { { kind = "text", text = "x" } } } }
+    local lines = { { items = { { kind = host.enums.lyric_item_kind.text, text = "x" } } } }
     local id = ref.entity_id
     if id == "missing" then
       return { lines = lines }
     end
     if id == "unknown" then
-      return { modes = { "line_synced", "bogus" }, lines = lines }
+      return { modes = { host.enums.lyrics_mode.line_synced, "bogus" }, lines = lines }
     end
     if id == "duplicate" then
-      return { modes = { "line_synced", "line_synced" }, lines = lines }
+      return { modes = { host.enums.lyrics_mode.line_synced, host.enums.lyrics_mode.line_synced }, lines = lines }
     end
     if id == "two-timing" then
-      return { modes = { "word_synced", "line_synced" }, lines = lines }
+      return { modes = { host.enums.lyrics_mode.word_synced, host.enums.lyrics_mode.line_synced }, lines = lines }
     end
     if id == "no-timing" then
-      return { modes = { "has_translation" }, lines = lines }
+      return { modes = { host.enums.lyrics_mode.has_translation }, lines = lines }
     end
-    return { modes = { "unsynced", "has_background" }, lines = lines }
+    return { modes = { host.enums.lyrics_mode.unsynced, host.enums.lyrics_mode.has_background }, lines = lines }
   )"));
   auto registry = media_library::make_library_registry();
   PluginHost host(host_options(tree, registry));
@@ -2777,47 +2780,47 @@ TEST(PluginMediaModuleTest, LyricsProviderValidatesItemsAndStructure) {
   TempTree tree;
   tree.add_plugin("demo", "demo", lyrics_plugin(R"(
     local id = ref.entity_id
-    if id == "missing-lines" then return { modes = { "unsynced" } } end
-    if id == "empty-lines" then return { modes = { "unsynced" }, lines = {} } end
-    if id == "bad-line" then return { modes = { "unsynced" }, lines = { 42 } } end
-    if id == "missing-items" then return { modes = { "unsynced" }, lines = { {} } } end
+    if id == "missing-lines" then return { modes = { host.enums.lyrics_mode.unsynced } } end
+    if id == "empty-lines" then return { modes = { host.enums.lyrics_mode.unsynced }, lines = {} } end
+    if id == "bad-line" then return { modes = { host.enums.lyrics_mode.unsynced }, lines = { 42 } } end
+    if id == "missing-items" then return { modes = { host.enums.lyrics_mode.unsynced }, lines = { {} } } end
     if id == "bad-kind" then
-      return { modes = { "unsynced" }, lines = { { items = { { kind = "bogus" } } } } }
+      return { modes = { host.enums.lyrics_mode.unsynced }, lines = { { items = { { kind = "bogus" } } } } }
     end
     if id == "word-no-start" then
-      return { modes = { "word_synced" }, lines = { { items = { { kind = "word", text = "x" } } } } }
+      return { modes = { host.enums.lyrics_mode.word_synced }, lines = { { items = { { kind = host.enums.lyric_item_kind.word, text = "x" } } } } }
     end
     if id == "text-no-text" then
-      return { modes = { "unsynced" }, lines = { { items = { { kind = "text" } } } } }
+      return { modes = { host.enums.lyrics_mode.unsynced }, lines = { { items = { { kind = host.enums.lyric_item_kind.text } } } } }
     end
     if id == "ruby-no-base" then
-      return { modes = { "unsynced" }, lines = { { items = { { kind = "ruby", ruby = { texts = {} } } } } } }
+      return { modes = { host.enums.lyrics_mode.unsynced }, lines = { { items = { { kind = host.enums.lyric_item_kind.ruby, ruby = { texts = {} } } } } } }
     end
     if id == "ruby-no-start" then
-      return { modes = { "unsynced" }, lines = { { items = { { kind = "ruby", ruby = { base = "a", texts = { { text = "a" } } } } } } } }
+      return { modes = { host.enums.lyrics_mode.unsynced }, lines = { { items = { { kind = host.enums.lyric_item_kind.ruby, ruby = { base = "a", texts = { { text = "a" } } } } } } } }
     end
     if id == "bg-no-children" then
-      return { modes = { "unsynced" }, lines = { { items = { { kind = "background" } } } } }
+      return { modes = { host.enums.lyrics_mode.unsynced }, lines = { { items = { { kind = host.enums.lyric_item_kind.background } } } } }
     end
     if id == "bad-lang" then
-      return { modes = { "unsynced" }, lines = { { items = { { kind = "text", text = "x", lang = 1 } } } } }
+      return { modes = { host.enums.lyrics_mode.unsynced }, lines = { { items = { { kind = host.enums.lyric_item_kind.text, text = "x", lang = 1 } } } } }
     end
     if id == "bad-plain" then
-      return { modes = { "unsynced" }, plain_text = 1, lines = { { items = { { kind = "text", text = "x" } } } } }
+      return { modes = { host.enums.lyrics_mode.unsynced }, plain_text = 1, lines = { { items = { { kind = host.enums.lyric_item_kind.text, text = "x" } } } } }
     end
     if id == "bad-language" then
-      return { modes = { "unsynced" }, language = 1, lines = { { items = { { kind = "text", text = "x" } } } } }
+      return { modes = { host.enums.lyrics_mode.unsynced }, language = 1, lines = { { items = { { kind = host.enums.lyric_item_kind.text, text = "x" } } } } }
     end
     if id == "translation-default" then
       return {
-        modes = { "unsynced" },
+        modes = { host.enums.lyrics_mode.unsynced },
         lines = {
           {
             items = {
-              { kind = "translation" },
+              { kind = host.enums.lyric_item_kind.translation },
               {
-                kind = "romanization",
-                children = { { kind = "word", text = "w", start_ms = 0 } },
+                kind = host.enums.lyric_item_kind.romanization,
+                children = { { kind = host.enums.lyric_item_kind.word, text = "w", start_ms = 0 } },
               },
             },
           },
@@ -2825,14 +2828,14 @@ TEST(PluginMediaModuleTest, LyricsProviderValidatesItemsAndStructure) {
       }
     end
     return {
-      modes = { "unsynced" },
+      modes = { host.enums.lyrics_mode.unsynced },
       language = "",
       plain_text = "",
       unknown = true,
       lines = {
         {
           items = {
-            { kind = "text", text = "", children = "ignored" },
+            { kind = host.enums.lyric_item_kind.text, text = "", children = "ignored" },
           },
         },
       },
@@ -2900,8 +2903,8 @@ TEST(PluginMediaModuleTest, LyricsProviderValidatesRefBeforeCallingLua) {
   TempTree tree;
   tree.add_plugin("demo", "demo", lyrics_plugin(R"(
     return {
-      modes = { "unsynced" },
-      lines = { { items = { { kind = "text", text = "ok" } } } },
+      modes = { host.enums.lyrics_mode.unsynced },
+      lines = { { items = { { kind = host.enums.lyric_item_kind.text, text = "ok" } } } },
     }
   )"));
   auto registry = media_library::make_library_registry();
@@ -2936,16 +2939,16 @@ TEST(PluginMediaModuleTest, LyricsProviderPreservesScriptErrorsAndHandlesCancel)
   tree.add_plugin("demo", "demo", lyrics_plugin(R"(
     local id = ref.entity_id
     if id == "not-found" then
-      return nil, { code = "not_found", message = "no lyrics", retryable = true }
+      return nil, { code = host.enums.error_code.not_found, message = "no lyrics", retryable = true }
     end
     if id == "unavailable" then
-      return nil, { code = "provider_unavailable", message = "upstream down", retryable = true }
+      return nil, { code = host.enums.error_code.provider_unavailable, message = "upstream down", retryable = true }
     end
     if id == "bare-nil" then return nil end
     if id == "bad-return" then return 42 end
     return {
-      modes = { "unsynced" },
-      lines = { { items = { { kind = "text", text = "ok" } } } },
+      modes = { host.enums.lyrics_mode.unsynced },
+      lines = { { items = { { kind = host.enums.lyric_item_kind.text, text = "ok" } } } },
     }
   )"));
   auto registry = media_library::make_library_registry();
@@ -3004,8 +3007,8 @@ TEST(PluginMediaModuleTest, LyricsReleaseCallbacksClearsLyricsCallback) {
   TempTree tree;
   tree.add_plugin("demo", "demo", lyrics_plugin(R"(
     return {
-      modes = { "unsynced" },
-      lines = { { items = { { kind = "text", text = "ok" } } } },
+      modes = { host.enums.lyrics_mode.unsynced },
+      lines = { { items = { { kind = host.enums.lyric_item_kind.text, text = "ok" } } } },
     }
   )"));
   auto registry = media_library::make_library_registry();
@@ -3044,7 +3047,7 @@ TEST(PluginMediaModuleTest, InfoReadRequiresBothCallbacksAndRegistersCapability)
     function setup(host, settings)
       local ok, err = host.register_library({
         id = "missing-album",
-        capabilities = { "info_read" },
+        capabilities = { host.enums.capability_id.info_read },
         get_artist_info = function(ref, ctx) return { description = "x" } end,
       })
       if not ok then return false, tostring(err) end
@@ -3054,7 +3057,7 @@ TEST(PluginMediaModuleTest, InfoReadRequiresBothCallbacksAndRegistersCapability)
     function setup(host, settings)
       local ok, err = host.register_library({
         id = "missing-artist",
-        capabilities = { "info_read" },
+        capabilities = { host.enums.capability_id.info_read },
         get_album_info = function(ref, ctx) return { description = "x" } end,
       })
       if not ok then return false, tostring(err) end
@@ -3092,19 +3095,19 @@ TEST(PluginMediaModuleTest, InfoProviderParsesDescriptionsAndPreservesRequestRef
       return {
         description = "",
         extra = "ignored",
-        ref = { library_id = "wrong", entity_type = "album", entity_id = "wrong" },
+        ref = { library_id = "wrong", entity_type = host.enums.entity_type.album, entity_id = "wrong" },
       }
     end
     return {
       description = "  line1\nline2\n",
-      ref = { library_id = "wrong", entity_type = "album", entity_id = "wrong" },
+      ref = { library_id = "wrong", entity_type = host.enums.entity_type.album, entity_id = "wrong" },
     }
   )", R"(
     local id = ref.entity_id
     if id == "empty-desc" then return { description = "", unknown = true } end
     return {
       description = "artist bio",
-      ref = { library_id = "wrong", entity_type = "artist", entity_id = "wrong" },
+      ref = { library_id = "wrong", entity_type = host.enums.entity_type.artist, entity_id = "wrong" },
     }
   )"));
   auto registry = media_library::make_library_registry();
@@ -3262,14 +3265,14 @@ TEST(PluginMediaModuleTest, InfoProviderPreservesScriptErrorsAndHandlesStop) {
   tree.add_plugin("demo", "demo", info_plugin(R"(
     local id = ref.entity_id
     if id == "not-found" then
-      return nil, { code = "not_found", message = "no album info", retryable = true }
+      return nil, { code = host.enums.error_code.not_found, message = "no album info", retryable = true }
     end
     if id == "throw" then error("boom") end
     return { description = "ok" }
   )", R"(
     local id = ref.entity_id
     if id == "unavailable" then
-      return nil, { code = "provider_unavailable", message = "upstream down", retryable = true }
+      return nil, { code = host.enums.error_code.provider_unavailable, message = "upstream down", retryable = true }
     end
     if id == "throw" then error("boom") end
     return { description = "ok" }
@@ -3387,7 +3390,7 @@ TEST(PluginMediaModuleTest, SearchRequiresCallbackAndRegistersCapability) {
 function setup(host, settings)
   local ok, err = host.register_library({
     id = "missing-search",
-    capabilities = { "search" },
+    capabilities = { host.enums.capability_id.search },
   })
   if not ok then return false, tostring(err) end
 end
@@ -3418,9 +3421,9 @@ TEST(PluginMediaModuleTest, SearchBuildsQueryTableAndParsesHits) {
     if query.text == "" then
       assert(query.library_id == "lua-search")
       assert(#query.types == 3)
-      assert(query.types[1] == "track")
-      assert(query.types[2] == "album")
-      assert(query.types[3] == "artist")
+      assert(query.types[1] == host.enums.entity_type.track)
+      assert(query.types[2] == host.enums.entity_type.album)
+      assert(query.types[3] == host.enums.entity_type.artist)
       assert(#query.artists == 0)
       assert(#query.album_artists == 0)
       assert(query.limit == 50)
@@ -3433,8 +3436,8 @@ TEST(PluginMediaModuleTest, SearchBuildsQueryTableAndParsesHits) {
     assert(query.text == "full")
     assert(query.library_id == "lua-search")
     assert(#query.types == 2)
-    assert(query.types[1] == "track")
-    assert(query.types[2] == "album_artist")
+    assert(query.types[1] == host.enums.entity_type.track)
+    assert(query.types[2] == host.enums.entity_type.album_artist)
     assert(#query.artists == 2)
     assert(query.artists[1] == "A")
     assert(query.artists[2] == "B")
@@ -3460,19 +3463,19 @@ TEST(PluginMediaModuleTest, SearchBuildsQueryTableAndParsesHits) {
       extra = "ignored",
       items = {
         {
-          kind = "track",
-          ref = ref("track", "t1"),
+          kind = host.enums.entity_type.track,
+          ref = ref(host.enums.entity_type.track, "t1"),
           title = "Song",
           subtitle = "Sub",
           artists = {
-            { ref = ref("artist", "a1"), name = "Artist A" },
+            { ref = ref(host.enums.entity_type.artist, "a1"), name = "Artist A" },
           },
           album_artists = {
-            { ref = ref("album_artist", "aa1"), name = "Album Artist" },
+            { ref = ref(host.enums.entity_type.album_artist, "aa1"), name = "Album Artist" },
           },
-          album = { ref = ref("album", "al1"), title = "Album" },
+          album = { ref = ref(host.enums.entity_type.album, "al1"), title = "Album" },
           artwork = {
-            owner = ref("track", "t1"),
+            owner = ref(host.enums.entity_type.track, "t1"),
             kind = "primary",
             width = 100,
             height = 200,
@@ -3481,13 +3484,13 @@ TEST(PluginMediaModuleTest, SearchBuildsQueryTableAndParsesHits) {
           playable = false,
           unknown = "ignored",
         },
-        { kind = "album", ref = ref("album", "al2"), title = "Album Only" },
+        { kind = host.enums.entity_type.album, ref = ref(host.enums.entity_type.album, "al2"), title = "Album Only" },
         {
-          kind = "album_artist",
-          ref = ref("album_artist", "aa2"),
+          kind = host.enums.entity_type.album_artist,
+          ref = ref(host.enums.entity_type.album_artist, "aa2"),
           title = "AA Only",
         },
-        { kind = "playlist", ref = ref("playlist", "p1"), title = "PL" },
+        { kind = host.enums.entity_type.playlist, ref = ref(host.enums.entity_type.playlist, "p1"), title = "PL" },
       },
     }
   )"));
@@ -3605,25 +3608,25 @@ TEST(PluginMediaModuleTest, SearchRejectsMalformedResultsAndHits) {
       return { items = {}, next_cursor = 1 }
     end
     if query.text == "bad-kind" then
-      return { items = { hit("bogus", "track", "t1", "x") } }
+      return { items = { hit("bogus", host.enums.entity_type.track, "t1", "x") } }
     end
     if query.text == "kind-mismatch" then
-      return { items = { hit("album", "track", "t1", "x") } }
+      return { items = { hit(host.enums.entity_type.album, host.enums.entity_type.track, "t1", "x") } }
     end
     if query.text == "missing-title" then
-      return { items = { { kind = "track", ref = ref("track", "t1") } } }
+      return { items = { { kind = host.enums.entity_type.track, ref = ref(host.enums.entity_type.track, "t1") } } }
     end
     if query.text == "empty-title" then
-      return { items = { hit("track", "track", "t1", "") } }
+      return { items = { hit(host.enums.entity_type.track, host.enums.entity_type.track, "t1", "") } }
     end
     if query.text == "foreign-ref" then
       return {
         items = {
           {
-            kind = "track",
+            kind = host.enums.entity_type.track,
             ref = {
               library_id = "other",
-              entity_type = "track",
+              entity_type = host.enums.entity_type.track,
               entity_id = "t1",
             },
             title = "x",
@@ -3632,18 +3635,18 @@ TEST(PluginMediaModuleTest, SearchRejectsMalformedResultsAndHits) {
       }
     end
     if query.text == "empty-id" then
-      return { items = { hit("track", "track", "", "x") } }
+      return { items = { hit(host.enums.entity_type.track, host.enums.entity_type.track, "", "x") } }
     end
     if query.text == "bad-ref-type" then
-      return { items = { hit("track", "bogus", "t1", "x") } }
+      return { items = { hit(host.enums.entity_type.track, "bogus", "t1", "x") } }
     end
     if query.text == "bad-subtitle" then
-      local h = hit("track", "track", "t1", "x")
+      local h = hit(host.enums.entity_type.track, host.enums.entity_type.track, "t1", "x")
       h.subtitle = 1
       return { items = { h } }
     end
     if query.text == "bad-playable" then
-      local h = hit("track", "track", "t1", "x")
+      local h = hit(host.enums.entity_type.track, host.enums.entity_type.track, "t1", "x")
       h.playable = "yes"
       return { items = { h } }
     end
@@ -3651,13 +3654,13 @@ TEST(PluginMediaModuleTest, SearchRejectsMalformedResultsAndHits) {
       return {
         items = {
           {
-            kind = "track",
-            ref = ref("track", "t1"),
+            kind = host.enums.entity_type.track,
+            ref = ref(host.enums.entity_type.track, "t1"),
             title = "x",
             artwork = {
               owner = {
                 library_id = "other",
-                entity_type = "track",
+                entity_type = host.enums.entity_type.track,
                 entity_id = "t2",
               },
             },
@@ -3669,11 +3672,11 @@ TEST(PluginMediaModuleTest, SearchRejectsMalformedResultsAndHits) {
       return {
         items = {
           {
-            kind = "track",
-            ref = ref("track", "t1"),
+            kind = host.enums.entity_type.track,
+            ref = ref(host.enums.entity_type.track, "t1"),
             title = "x",
             artists = {
-              { ref = ref("track", "a1"), name = "A" },
+              { ref = ref(host.enums.entity_type.track, "a1"), name = "A" },
             },
           },
         },
@@ -3683,10 +3686,10 @@ TEST(PluginMediaModuleTest, SearchRejectsMalformedResultsAndHits) {
       return {
         items = {
           {
-            kind = "track",
-            ref = ref("track", "t1"),
+            kind = host.enums.entity_type.track,
+            ref = ref(host.enums.entity_type.track, "t1"),
             title = "x",
-            album = { ref = ref("track", "al1"), title = "Al" },
+            album = { ref = ref(host.enums.entity_type.track, "al1"), title = "Al" },
           },
         },
       }
@@ -3730,14 +3733,14 @@ TEST(PluginMediaModuleTest, SearchPreservesScriptErrorsAndHandlesStop) {
   tree.add_plugin("01-search", "search", search_plugin(R"(
     if query.text == "not-found" then
       return nil, {
-        code = "not_found",
+        code = host.enums.error_code.not_found,
         message = "no match",
         retryable = true,
       }
     end
     if query.text == "unavailable" then
       return nil, {
-        code = "provider_unavailable",
+        code = host.enums.error_code.provider_unavailable,
         message = "upstream down",
         retryable = true,
       }

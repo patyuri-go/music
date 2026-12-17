@@ -639,17 +639,17 @@ assert(d == "" and e4 == nil)
 
 -- 非法参数和边界。
 local bad, berr = r:read(0)
-assert(bad == nil and berr.code == "invalid_request" and berr.retryable == false)
+assert(bad == nil and berr.code == host.enums.error_code.invalid_request and berr.retryable == false)
 local bad2, berr2 = r:read(1048577)
-assert(bad2 == nil and berr2.code == "invalid_request")
+assert(bad2 == nil and berr2.code == host.enums.error_code.invalid_request)
 local bad3, berr3 = r:seek(-1)
-assert(bad3 == nil and berr3.code == "invalid_request")
+assert(bad3 == nil and berr3.code == host.enums.error_code.invalid_request)
 
 -- close 幂等，关闭后 info 仍返回快照。
 assert(r:close() == true)
 assert(r:close() == true)
 local closed, cerr = r:read(1)
-assert(closed == nil and cerr.code == "cancelled")
+assert(closed == nil and cerr.code == host.enums.error_code.cancelled)
 local i2 = r:info()
 assert(i2.size_bytes == 6 and i2.seekable == true)
 
@@ -659,7 +659,7 @@ assert(empty:read(4):await() == "")
 local empty2 = host.bytes.reader(nil)
 assert(empty2:read(1):await() == "")
 local invalid, ierr = host.bytes.reader(123)
-assert(invalid == nil and ierr.code == "invalid_request")
+assert(invalid == nil and ierr.code == host.enums.error_code.invalid_request)
 
 -- 二进制内容不截断。
 local bin = host.bytes.reader("\0a\255b")
@@ -696,10 +696,10 @@ assert(w:finish():await() == true)
 assert(w:data() == "hello world!")
 
 local n3, e3 = w:write("x")
-assert(n3 == nil and e3.code == "internal" and e3.retryable == false)
+assert(n3 == nil and e3.code == host.enums.error_code.internal and e3.retryable == false)
 assert(e3.message == "byte io: closed")
 local bad, berr = w:write(42)
-assert(bad == nil and berr.code == "invalid_request")
+assert(bad == nil and berr.code == host.enums.error_code.invalid_request)
 )");
 
   PluginHost host(options_for(tree));
@@ -736,15 +736,15 @@ assert(host.capture_reader ~= nil)
 host.capture_reader(r)
 -- 转移后 Lua 句柄失效。
 local value, err = r:read(1)
-assert(value == nil and err.code == "invalid_request")
+assert(value == nil and err.code == host.enums.error_code.invalid_request)
 local info, ierr = r:info()
-assert(info == nil and ierr.code == "invalid_request")
+assert(info == nil and ierr.code == host.enums.error_code.invalid_request)
 
 local w = host.bytes.writer()
 assert(w:write("xy"):await() == 2)
 host.capture_writer(w)
 local wn, werr = w:write("z")
-assert(wn == nil and werr.code == "invalid_request")
+assert(wn == nil and werr.code == host.enums.error_code.invalid_request)
 )");
 
   auto capture = std::make_shared<CaptureModule>();
@@ -909,15 +909,15 @@ TEST(PluginByteIoHttpTest, OpenStreamValidatesArguments) {
   tree.add_plugin("demo", "demo-id", R"(
 local url = "http://127.0.0.1:1/test"
 local a, err = host.http.open_stream{url = url, method = "POST"}
-assert(a == nil and err.code == "invalid_request")
+assert(a == nil and err.code == host.enums.error_code.invalid_request)
 local b, err2 = host.http.open_stream{url = url, body = "x"}
-assert(b == nil and err2.code == "invalid_request")
+assert(b == nil and err2.code == host.enums.error_code.invalid_request)
 local c, err3 = host.http.open_stream{url = url, timeout_ms = 0}
-assert(c == nil and err3.code == "invalid_request")
+assert(c == nil and err3.code == host.enums.error_code.invalid_request)
 local d, err4 = host.http.open_stream{url = url, headers = {["Bad Header"] = "x"}}
-assert(d == nil and err4.code == "invalid_request")
+assert(d == nil and err4.code == host.enums.error_code.invalid_request)
 local e, err5 = host.http.open_stream{url = "ftp://127.0.0.1/x"}
-assert(e == nil and err5.code == "invalid_request")
+assert(e == nil and err5.code == host.enums.error_code.invalid_request)
 )");
 
   PluginHost host(options_for(tree, {make_http_module()}));
@@ -955,7 +955,7 @@ assert(info.etag == res.metadata.etag)
 assert(r:prepare() == true)
 
 local seek_ok, seek_err = r:seek(0)
-assert(seek_ok == nil and seek_err.code == "unsupported")
+assert(seek_ok == nil and seek_err.code == host.enums.error_code.unsupported)
 
 local a, ae = r:read(2):await()
 assert(a == "he" and ae == nil)
@@ -968,11 +968,11 @@ assert(c2 == "")
 
 -- open_stream 结果一次性取走。
 local again, again_err = pending:await()
-assert(again == nil and again_err.code == "invalid_request")
+assert(again == nil and again_err.code == host.enums.error_code.invalid_request)
 
 assert(r:close() == true)
 local closed, closed_err = r:read(1)
-assert(closed == nil and closed_err.code == "cancelled")
+assert(closed == nil and closed_err.code == host.enums.error_code.cancelled)
 local snapshot = r:info()
 assert(snapshot.size_bytes == 5)
 )";
@@ -1060,12 +1060,12 @@ TEST(PluginByteIoHttpTest, OpenStreamTimeoutCancelAndCloseInterruptRead) {
       "local BASE = \"" + base + "\"\n" + R"(
 local slow = host.http.open_stream{url = BASE .. "/slow", timeout_ms = 60}
 local sr, serr = slow:await()
-assert(sr == nil and serr ~= nil and serr.code == "timeout")
+assert(sr == nil and serr ~= nil and serr.code == host.enums.error_code.timeout)
 
 local pending = host.http.open_stream{url = BASE .. "/slow", timeout_ms = 5000}
 pending:cancel()
 local cr, cerr = pending:await()
-assert(cr == nil and cerr ~= nil and cerr.code == "cancelled")
+assert(cr == nil and cerr ~= nil and cerr.code == host.enums.error_code.cancelled)
 
 local held = host.http.open_stream{url = BASE .. "/hold"}:await()
 assert(held ~= nil and held.status == 200)
@@ -1073,7 +1073,7 @@ local op = held.reader:read(4)
 assert(op ~= nil)
 assert(held.reader:close() == true)
 local data, derr = op:await()
-assert(data == nil and derr ~= nil and derr.code == "cancelled")
+assert(data == nil and derr ~= nil and derr.code == host.enums.error_code.cancelled)
 )";
   tree.add_plugin("demo", "demo-id", script);
 
@@ -1241,7 +1241,7 @@ TEST(PluginByteIoAuditTest, TakeReaderRejectsFailedReader) {
 local r = host.audit.failing_reader()
 local op = r:read(4)
 local data, err = op:await()
-assert(data == nil and err ~= nil and err.code == "provider_unavailable")
+assert(data == nil and err ~= nil and err.code == host.enums.error_code.provider_unavailable)
 host.capture_reader(r)
 )LUA");
 
@@ -1395,9 +1395,9 @@ TEST(PluginByteIoAuditHttpTest, FailedOpenStreamAwaitIsOneShot) {
       "local BASE = \"" + base + "\"\n" + R"(
 local p = host.http.open_stream{url = BASE .. "/slow", timeout_ms = 60}
 local a, err1 = p:await()
-assert(a == nil and err1 ~= nil and err1.code == "timeout")
+assert(a == nil and err1 ~= nil and err1.code == host.enums.error_code.timeout)
 local b, err2 = p:await()
-assert(b == nil and err2 ~= nil and err2.code == "invalid_request",
+assert(b == nil and err2 ~= nil and err2.code == host.enums.error_code.invalid_request,
        "失败后再次 await 应返回 invalid_request，实际: " .. tostring(err2 and err2.code))
 )";
   tree.add_plugin("demo", "demo-id", script);
@@ -1419,10 +1419,10 @@ assert(r:close() == true)
 local i, ie = r:info()
 local p, pe = r:prepare()
 local s, se = r:seek(0)
-assert(i == nil and ie ~= nil and ie.code == "cancelled",
+assert(i == nil and ie ~= nil and ie.code == host.enums.error_code.cancelled,
        "closed plain reader info 应返回 cancelled，实际: " .. tostring(ie and ie.code))
-assert(p == nil and pe ~= nil and pe.code == "cancelled")
-assert(s == nil and se ~= nil and se.code == "cancelled")
+assert(p == nil and pe ~= nil and pe.code == host.enums.error_code.cancelled)
+assert(s == nil and se ~= nil and se.code == host.enums.error_code.cancelled)
 )LUA");
 
   PluginHost host(options_for(tree, {std::make_shared<AuditModule>()}));

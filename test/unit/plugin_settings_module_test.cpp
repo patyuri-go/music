@@ -241,7 +241,7 @@ TEST(PluginSettingsModuleTest, InvalidWritesKeepMemoryAndDisk) {
   tree.add_plugin("demo", "demo-id", R"(
     local ok1, err1 = host.settings.write({fn = function() end})
     if ok1 ~= nil then return false, "function value should fail" end
-    if type(err1) ~= "table" or err1.code ~= "invalid_request" or
+    if type(err1) ~= "table" or err1.code ~= host.enums.error_code.invalid_request or
        err1.retryable ~= false or type(err1.message) ~= "string" or err1.message == "" then
       return false, "bad error for function value"
     end
@@ -249,19 +249,19 @@ TEST(PluginSettingsModuleTest, InvalidWritesKeepMemoryAndDisk) {
     local loop = {}
     loop.self = loop
     local ok2, err2 = host.settings.write(loop)
-    if ok2 ~= nil or type(err2) ~= "table" or err2.code ~= "invalid_request" then
+    if ok2 ~= nil or type(err2) ~= "table" or err2.code ~= host.enums.error_code.invalid_request then
       return false, "cycle should fail with invalid_request"
     end
 
     local ok3, err3 = host.settings.write()
-    if ok3 ~= nil or type(err3) ~= "table" or err3.code ~= "invalid_request" or
+    if ok3 ~= nil or type(err3) ~= "table" or err3.code ~= host.enums.error_code.invalid_request or
        err3.retryable ~= false then
       return false, "missing argument should fail with invalid_request"
     end
 
     local big = string.rep("a", 1048576)
     local ok4, err4 = host.settings.write(big)
-    if ok4 ~= nil or type(err4) ~= "table" or err4.code ~= "invalid_request" then
+    if ok4 ~= nil or type(err4) ~= "table" or err4.code ~= host.enums.error_code.invalid_request then
       return false, "oversize value should fail with invalid_request"
     end
 
@@ -282,7 +282,7 @@ TEST(PluginSettingsModuleTest, IoFailureReturnsInternalAndKeepsMemory) {
   tree.add_plugin("demo", "demo-id", R"(
     local ok, err = host.settings.write({a = 1})
     if ok ~= nil then return false, "write should fail when temp path is a directory" end
-    if type(err) ~= "table" or err.code ~= "internal" or err.retryable ~= false or
+    if type(err) ~= "table" or err.code ~= host.enums.error_code.internal or err.retryable ~= false or
        type(err.message) ~= "string" or err.message == "" then
       return false, "bad error for io failure"
     end

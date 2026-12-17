@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace media_library {
@@ -133,18 +134,46 @@ struct PlaylistSummary {
   std::int64_t total_duration_ms = 0;
 };
 
+// 跨 Lua 边界的枚举唯一数据源：X(枚举成员, 线上字符串)。
+#define MEDIA_LIBRARY_LYRICS_MODE_TABLE(X)                                   \
+  X(WordSynced, "word_synced")                                               \
+  X(LineSynced, "line_synced")                                               \
+  X(Unsynced, "unsynced")                                                    \
+  X(HasTranslation, "has_translation")                                       \
+  X(HasRomanization, "has_romanization")                                     \
+  X(HasBackground, "has_background")
+
 // 歌词的时间模式与内容特征。
 //
 // `Lyrics::modes` 固定包含且只包含一个时间模式（WordSynced / LineSynced /
 // Unsynced），其余标志按内容追加。不要假设顺序，统一用 has_mode() 查询。
 enum class LyricsMode {
-  WordSynced,
-  LineSynced,
-  Unsynced,
-  HasTranslation,  // 有译文轨
-  HasRomanization, // 有标音轨（罗马音 / Ruby 注音）
-  HasBackground,   // 有背景人声
+#define MEDIA_LIBRARY_LYRICS_MODE_ENUM_ENTRY(name, wire) name,
+  MEDIA_LIBRARY_LYRICS_MODE_TABLE(MEDIA_LIBRARY_LYRICS_MODE_ENUM_ENTRY)
+#undef MEDIA_LIBRARY_LYRICS_MODE_ENUM_ENTRY
 };
+
+inline std::string_view lyrics_mode_name(LyricsMode mode) noexcept {
+  switch (mode) {
+#define MEDIA_LIBRARY_LYRICS_MODE_NAME_CASE(name, wire)                      \
+  case LyricsMode::name:                                                     \
+    return wire;
+    MEDIA_LIBRARY_LYRICS_MODE_TABLE(MEDIA_LIBRARY_LYRICS_MODE_NAME_CASE)
+#undef MEDIA_LIBRARY_LYRICS_MODE_NAME_CASE
+  }
+  return "";
+}
+
+inline std::optional<LyricsMode>
+parse_lyrics_mode(std::string_view text) noexcept {
+#define MEDIA_LIBRARY_LYRICS_MODE_PARSE_CASE(name, wire)                     \
+  if (text == wire) {                                                        \
+    return LyricsMode::name;                                                 \
+  }
+  MEDIA_LIBRARY_LYRICS_MODE_TABLE(MEDIA_LIBRARY_LYRICS_MODE_PARSE_CASE)
+#undef MEDIA_LIBRARY_LYRICS_MODE_PARSE_CASE
+  return std::nullopt;
+}
 
 struct LyricWord {
   std::int64_t start_ms = 0;
@@ -158,16 +187,44 @@ struct LyricRuby {
   std::vector<LyricWord> texts;
 };
 
+// 跨 Lua 边界的枚举唯一数据源：X(枚举成员, 线上字符串)。
+#define MEDIA_LIBRARY_LYRIC_ITEM_KIND_TABLE(X)                               \
+  X(Text, "text")                                                            \
+  X(Word, "word")                                                            \
+  X(Ruby, "ruby")                                                            \
+  X(Background, "background")                                                \
+  X(Translation, "translation")                                              \
+  X(Romanization, "romanization")
+
 // 一行歌词里的有序内容单元，对应 AMLL TTML 的不同 span。
 // 顺序本身是语义（主唱、背景人声、译文可以交错），不要重排。
 enum class LyricItemKind {
-  Text,         // 行级纯文本
-  Word,         // 逐字音节（start_ms 必填）
-  Ruby,         // 注音
-  Background,   // 背景人声，children 里可再带时间轴
-  Translation,  // 译文
-  Romanization, // 标音（罗马音）
+#define MEDIA_LIBRARY_LYRIC_ITEM_KIND_ENUM_ENTRY(name, wire) name,
+  MEDIA_LIBRARY_LYRIC_ITEM_KIND_TABLE(MEDIA_LIBRARY_LYRIC_ITEM_KIND_ENUM_ENTRY)
+#undef MEDIA_LIBRARY_LYRIC_ITEM_KIND_ENUM_ENTRY
 };
+
+inline std::string_view lyric_item_kind_name(LyricItemKind kind) noexcept {
+  switch (kind) {
+#define MEDIA_LIBRARY_LYRIC_ITEM_KIND_NAME_CASE(name, wire)                  \
+  case LyricItemKind::name:                                                  \
+    return wire;
+    MEDIA_LIBRARY_LYRIC_ITEM_KIND_TABLE(MEDIA_LIBRARY_LYRIC_ITEM_KIND_NAME_CASE)
+#undef MEDIA_LIBRARY_LYRIC_ITEM_KIND_NAME_CASE
+  }
+  return "";
+}
+
+inline std::optional<LyricItemKind>
+parse_lyric_item_kind(std::string_view text) noexcept {
+#define MEDIA_LIBRARY_LYRIC_ITEM_KIND_PARSE_CASE(name, wire)                 \
+  if (text == wire) {                                                        \
+    return LyricItemKind::name;                                              \
+  }
+  MEDIA_LIBRARY_LYRIC_ITEM_KIND_TABLE(MEDIA_LIBRARY_LYRIC_ITEM_KIND_PARSE_CASE)
+#undef MEDIA_LIBRARY_LYRIC_ITEM_KIND_PARSE_CASE
+  return std::nullopt;
+}
 
 struct LyricItem {
   LyricItemKind kind = LyricItemKind::Text;

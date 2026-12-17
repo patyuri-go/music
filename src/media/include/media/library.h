@@ -54,54 +54,49 @@ struct LibraryIdentity {
   std::string platform;
 };
 
+// 跨 Lua 边界的枚举唯一数据源：X(枚举成员, 线上字符串)。
+#define MEDIA_LIBRARY_CAPABILITY_ID_TABLE(X)                                 \
+  X(CatalogRead, "catalog_read")                                             \
+  X(CatalogList, "catalog_list")                                             \
+  X(Search, "search")                                                        \
+  X(StreamResolve, "stream_resolve")                                         \
+  X(LyricsRead, "lyrics_read")                                               \
+  X(ArtworkRead, "artwork_read")                                             \
+  X(InfoRead, "info_read")                                                   \
+  X(PlaylistRead, "playlist_read")                                           \
+  X(PlaylistWrite, "playlist_write")                                         \
+  X(FavoriteRead, "favorite_read")                                           \
+  X(FavoriteWrite, "favorite_write")                                         \
+  X(LibraryWrite, "library_write")                                           \
+  X(Auth, "auth")
+
 enum class CapabilityId {
-  CatalogRead,
-  // 全库列举。远端库永远不允许全量扫描，因此只有本地库声明这一项。
-  CatalogList,
-  Search,
-  StreamResolve,
-  LyricsRead,
-  ArtworkRead,
-  InfoRead,
-  PlaylistRead,
-  PlaylistWrite,
-  FavoriteRead,
-  FavoriteWrite,
-  LibraryWrite,
-  Auth
+#define MEDIA_LIBRARY_CAPABILITY_ID_ENUM_ENTRY(name, wire) name,
+  MEDIA_LIBRARY_CAPABILITY_ID_TABLE(MEDIA_LIBRARY_CAPABILITY_ID_ENUM_ENTRY)
+#undef MEDIA_LIBRARY_CAPABILITY_ID_ENUM_ENTRY
 };
 
 // 能力名。只在日志、指标与错误边界使用；内部判断一律用枚举。
 constexpr std::string_view capability_name(CapabilityId id) noexcept {
   switch (id) {
-  case CapabilityId::CatalogRead:
-    return "catalog_read";
-  case CapabilityId::CatalogList:
-    return "catalog_list";
-  case CapabilityId::Search:
-    return "search";
-  case CapabilityId::StreamResolve:
-    return "stream_resolve";
-  case CapabilityId::LyricsRead:
-    return "lyrics_read";
-  case CapabilityId::ArtworkRead:
-    return "artwork_read";
-  case CapabilityId::InfoRead:
-    return "info_read";
-  case CapabilityId::PlaylistRead:
-    return "playlist_read";
-  case CapabilityId::PlaylistWrite:
-    return "playlist_write";
-  case CapabilityId::FavoriteRead:
-    return "favorite_read";
-  case CapabilityId::FavoriteWrite:
-    return "favorite_write";
-  case CapabilityId::LibraryWrite:
-    return "library_write";
-  case CapabilityId::Auth:
-    return "auth";
+#define MEDIA_LIBRARY_CAPABILITY_ID_NAME_CASE(name, wire)                    \
+  case CapabilityId::name:                                                   \
+    return wire;
+    MEDIA_LIBRARY_CAPABILITY_ID_TABLE(MEDIA_LIBRARY_CAPABILITY_ID_NAME_CASE)
+#undef MEDIA_LIBRARY_CAPABILITY_ID_NAME_CASE
   }
   return "unknown";
+}
+
+inline std::optional<CapabilityId>
+parse_capability(std::string_view text) noexcept {
+#define MEDIA_LIBRARY_CAPABILITY_ID_PARSE_CASE(name, wire)                   \
+  if (text == wire) {                                                        \
+    return CapabilityId::name;                                               \
+  }
+  MEDIA_LIBRARY_CAPABILITY_ID_TABLE(MEDIA_LIBRARY_CAPABILITY_ID_PARSE_CASE)
+#undef MEDIA_LIBRARY_CAPABILITY_ID_PARSE_CASE
+  return std::nullopt;
 }
 
 struct CapabilityState {

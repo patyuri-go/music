@@ -16,16 +16,6 @@ using namespace lua_domain_convert;
 
 constexpr const char *kCapability = "stream_resolve";
 
-const char *intent_name(StreamIntent intent) {
-  switch (intent) {
-  case StreamIntent::MetadataOnly:
-    return "metadata_only";
-  case StreamIntent::OpenStream:
-    return "open_stream";
-  }
-  return "metadata_only";
-}
-
 StreamMetadata build_metadata(const StreamMetadataFields &fields,
                               const TrackRef &ref,
                               const io::StreamInfo *reader_info) {
@@ -89,7 +79,7 @@ LuaStreamResolver::resolve_playback(const TrackRef &ref, StreamIntent intent,
         }
         sol::stack::push(lua, callbacks_->resolve_playback);
         sol::stack::push(lua, make_ref_table(lua, ref));
-        sol::stack::push(lua, std::string(intent_name(intent)));
+        sol::stack::push(lua, std::string(stream_intent_name(intent)));
         sol::stack::push(lua, make_ctx_table(lua, ctx));
         return 3;
       },

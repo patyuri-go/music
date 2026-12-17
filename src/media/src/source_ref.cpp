@@ -66,36 +66,22 @@ std::optional<std::string> decode(const std::string &text) {
 
 std::string_view entity_type_name(EntityType type) noexcept {
   switch (type) {
-  case EntityType::Track:
-    return "track";
-  case EntityType::Album:
-    return "album";
-  case EntityType::Artist:
-    return "artist";
-  case EntityType::AlbumArtist:
-    return "album_artist";
-  case EntityType::Playlist:
-    return "playlist";
+#define MEDIA_LIBRARY_ENTITY_TYPE_NAME_CASE(name, wire)                      \
+  case EntityType::name:                                                     \
+    return wire;
+    MEDIA_LIBRARY_ENTITY_TYPE_TABLE(MEDIA_LIBRARY_ENTITY_TYPE_NAME_CASE)
+#undef MEDIA_LIBRARY_ENTITY_TYPE_NAME_CASE
   }
   return "";
 }
 
 std::optional<EntityType> parse_entity_type(std::string_view text) noexcept {
-  if (text == "track") {
-    return EntityType::Track;
+#define MEDIA_LIBRARY_ENTITY_TYPE_PARSE_CASE(name, wire)                     \
+  if (text == wire) {                                                        \
+    return EntityType::name;                                                 \
   }
-  if (text == "album") {
-    return EntityType::Album;
-  }
-  if (text == "artist") {
-    return EntityType::Artist;
-  }
-  if (text == "album_artist") {
-    return EntityType::AlbumArtist;
-  }
-  if (text == "playlist") {
-    return EntityType::Playlist;
-  }
+  MEDIA_LIBRARY_ENTITY_TYPE_TABLE(MEDIA_LIBRARY_ENTITY_TYPE_PARSE_CASE)
+#undef MEDIA_LIBRARY_ENTITY_TYPE_PARSE_CASE
   return std::nullopt;
 }
 

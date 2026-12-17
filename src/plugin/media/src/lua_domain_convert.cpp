@@ -316,34 +316,6 @@ bool read_album_artist_links(const sol::object &value,
       error);
 }
 
-RestrictionCode parse_restriction_code(const std::string &text) {
-  if (text == "auth_required") {
-    return RestrictionCode::AuthRequired;
-  }
-  if (text == "permission_denied") {
-    return RestrictionCode::PermissionDenied;
-  }
-  if (text == "region_blocked") {
-    return RestrictionCode::RegionBlocked;
-  }
-  if (text == "vip_required") {
-    return RestrictionCode::VipRequired;
-  }
-  if (text == "copyright_unavailable") {
-    return RestrictionCode::CopyrightUnavailable;
-  }
-  if (text == "account_restricted") {
-    return RestrictionCode::AccountRestricted;
-  }
-  if (text == "age_restricted") {
-    return RestrictionCode::AgeRestricted;
-  }
-  if (text == "quality_unavailable") {
-    return RestrictionCode::QualityUnavailable;
-  }
-  return RestrictionCode::Unknown;
-}
-
 bool read_restrictions(const sol::object &value,
                        std::vector<Restriction> &out, std::string &error) {
   out.clear();
@@ -700,43 +672,6 @@ bool read_page(const sol::object &value, const char *name,
   return true;
 }
 
-ErrorCode parse_error_code(const std::string &text) {
-  if (text == "invalid_request") {
-    return ErrorCode::InvalidRequest;
-  }
-  if (text == "not_found") {
-    return ErrorCode::NotFound;
-  }
-  if (text == "auth_required") {
-    return ErrorCode::AuthRequired;
-  }
-  if (text == "permission_denied") {
-    return ErrorCode::PermissionDenied;
-  }
-  if (text == "unsupported") {
-    return ErrorCode::Unsupported;
-  }
-  if (text == "provider_unavailable") {
-    return ErrorCode::ProviderUnavailable;
-  }
-  if (text == "timeout") {
-    return ErrorCode::Timeout;
-  }
-  if (text == "rate_limited") {
-    return ErrorCode::RateLimited;
-  }
-  if (text == "playback_expired") {
-    return ErrorCode::PlaybackExpired;
-  }
-  if (text == "conflict") {
-    return ErrorCode::Conflict;
-  }
-  if (text == "cancelled") {
-    return ErrorCode::Cancelled;
-  }
-  return ErrorCode::Internal;
-}
-
 bool read_script_error(const sol::object &value, Error &out,
                        std::string &error) {
   if (value.get_type() != sol::type::table) {
@@ -986,25 +921,6 @@ bool read_playlist(const sol::object &value, const std::string &library_id,
 
 namespace {
 
-bool parse_lyrics_mode(const std::string &name, LyricsMode &mode) {
-  if (name == "word_synced") {
-    mode = LyricsMode::WordSynced;
-  } else if (name == "line_synced") {
-    mode = LyricsMode::LineSynced;
-  } else if (name == "unsynced") {
-    mode = LyricsMode::Unsynced;
-  } else if (name == "has_translation") {
-    mode = LyricsMode::HasTranslation;
-  } else if (name == "has_romanization") {
-    mode = LyricsMode::HasRomanization;
-  } else if (name == "has_background") {
-    mode = LyricsMode::HasBackground;
-  } else {
-    return false;
-  }
-  return true;
-}
-
 bool read_lyrics_children(const sol::object &value, const char *path,
                           std::vector<LyricItem> &out, std::string &error);
 
@@ -1019,21 +935,11 @@ bool read_lyrics_item(const sol::object &value, const char *path,
                             "lyrics item.kind", kind_name, error)) {
     return false;
   }
-  if (kind_name == "text") {
-    out.kind = LyricItemKind::Text;
-  } else if (kind_name == "word") {
-    out.kind = LyricItemKind::Word;
-  } else if (kind_name == "ruby") {
-    out.kind = LyricItemKind::Ruby;
-  } else if (kind_name == "background") {
-    out.kind = LyricItemKind::Background;
-  } else if (kind_name == "translation") {
-    out.kind = LyricItemKind::Translation;
-  } else if (kind_name == "romanization") {
-    out.kind = LyricItemKind::Romanization;
-  } else {
+  const std::optional<LyricItemKind> kind = parse_lyric_item_kind(kind_name);
+  if (!kind) {
     return fail(error, "未知的歌词项 kind: " + kind_name);
   }
+  out.kind = *kind;
   if (!read_optional_int64(table.get<sol::object>("start_ms"),
                            "lyrics item.start_ms", out.start_ms, error)) {
     return false;
@@ -1218,27 +1124,27 @@ bool read_lyrics(const sol::object &value, Lyrics &out, std::string &error) {
   bool has_timing_mode = false;
   lyrics.modes.clear();
   for (const std::string &name : mode_names) {
-    LyricsMode mode;
-    if (!parse_lyrics_mode(name, mode)) {
+    const std::optional<LyricsMode> mode = parse_lyrics_mode(name);
+    if (!mode) {
       return fail(error, "未知的歌词模式: " + name);
     }
-    const int bit = lyrics_mode_bit(mode);
+    const int bit = lyrics_mode_bit(*mode);
     if (bit >= 0 && (seen_modes & (1 << bit)) != 0) {
       return fail(error, "重复的歌词模式: " + name);
     }
     if (bit >= 0) {
       seen_modes |= 1 << bit;
     }
-    const bool timing = mode == LyricsMode::WordSynced ||
-                        mode == LyricsMode::LineSynced ||
-                        mode == LyricsMode::Unsynced;
+    const bool timing = *mode == LyricsMode::WordSynced ||
+                        *mode == LyricsMode::LineSynced ||
+                        *mode == LyricsMode::Unsynced;
     if (timing) {
       if (has_timing_mode) {
         return fail(error, "lyrics.modes 必须且只能包含一个时间模式");
       }
       has_timing_mode = true;
     }
-    lyrics.modes.push_back(mode);
+    lyrics.modes.push_back(*mode);
   }
   if (!has_timing_mode) {
     return fail(error, "lyrics.modes 必须且只能包含一个时间模式");

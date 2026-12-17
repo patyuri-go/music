@@ -53,6 +53,7 @@ add_executable(unit_tests
   ./plugin_http_module_test.cpp
   ./plugin_settings_module_test.cpp
   ./plugin_startup_integration_test.cpp
+  ./lua_enums_test.cpp
 )
 
 target_include_directories(unit_tests PRIVATE
