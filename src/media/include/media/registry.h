@@ -55,7 +55,6 @@ struct LibraryRegistration {
   std::string library_id;
   std::string display_name;
   PlatformKind platform = PlatformKind::Local;
-  int priority = 0;
   bool enabled = true;
   LibraryLimits limits;
   // 注册时的初始健康状态。未登录/已知不可用时不必先 add 成 Ok 再被修正，
@@ -125,6 +124,10 @@ public:
   capabilities(std::string_view library_id) const = 0;
 
   virtual std::vector<LibraryRegistration> list() const = 0;
+
+  // 统一兜底顺序：健康状态 > local 平台 > 注册顺序 > library_id。
+  // 只返回 library_id；供路由层在没有任何数字优先级时排序。
+  virtual std::vector<std::string> fallback_order() const = 0;
 
   // 只做筛选与排序，不发平台请求。
   virtual std::vector<LibraryRegistration>

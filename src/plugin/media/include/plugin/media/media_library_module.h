@@ -1,14 +1,18 @@
 #ifndef PLUGIN_MEDIA_MEDIA_LIBRARY_MODULE_H
 #define PLUGIN_MEDIA_MEDIA_LIBRARY_MODULE_H
 
+#include "media/library_priority.h"
 #include "media/registry.h"
 #include "plugin/media/lua_library.h"
 #include "plugin/plugin_host.h"
 
+#include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace musicd::plugin {
@@ -17,8 +21,12 @@ namespace musicd::plugin {
 // 暂存的库注册到 LibraryRegistry。核心 PluginHost 不知道“媒体库”这件事。
 class MediaLibraryModule final : public PluginHostModule {
 public:
+  // priorities / reserved_library_ids 可为空：前者表示不写运行期数字表，
+  // 后者表示没有需要保留的配置库 ID。配置库 ID 在注册时直接拒绝。
   explicit MediaLibraryModule(
-      std::shared_ptr<media_library::LibraryRegistry> registry);
+      std::shared_ptr<media_library::LibraryRegistry> registry,
+      std::shared_ptr<media_library::LibraryPriorityTable> priorities = nullptr,
+      std::vector<std::string> reserved_library_ids = {});
   ~MediaLibraryModule() override = default;
 
   Status install(const PluginModuleContext &ctx) override;
@@ -30,7 +38,7 @@ private:
   struct PendingLibrary {
     std::string library_id;
     std::string display_name;
-    int priority = 0;
+    std::map<std::string, std::int32_t> priorities;
     std::shared_ptr<LuaLibrary> instance;
   };
 
@@ -42,7 +50,11 @@ private:
     bool committed = false;
   };
 
+  void forget_priorities(const PendingLibrary &library) noexcept;
+
   std::shared_ptr<media_library::LibraryRegistry> registry_;
+  std::shared_ptr<media_library::LibraryPriorityTable> priorities_;
+  std::unordered_set<std::string> reserved_library_ids_;
   std::mutex mutex_;
   std::unordered_map<std::string, std::unique_ptr<PluginState>> states_;
 };

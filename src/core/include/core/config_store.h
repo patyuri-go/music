@@ -94,21 +94,21 @@ public:
 // 库优先级（library_priority）的节级视图。
 //
 // 契约：
-//   - library_priority() 返回当前列表的副本；
+//   - library_priority() 返回当前映射的副本；
 //   - apply() 整份替换并先做全量校验，任一项非法返回 InvalidRequest 且
 //     当前配置保持不变；
-//   - 校验规则：aspect 非空且不重复；library_ids 中的 id 必须存在于
-//     当前 libraries 配置（允许引用 disabled 的库）；未知 aspect 允许；
-//   - apply() 只更新配置存储，不调用 AspectPriority::set_order；
+//   - 校验规则：aspect 必须是已知值（metadata / lyrics / stream / artwork /
+//     search）；数字必须在 [0, 1000000]；库 id 必须存在于当前 libraries
+//     配置（允许引用 disabled 的库）；空映射合法；
+//   - apply() 只更新配置存储，不改变运行期优先级表（由观察回调同步）；
 //   - 所有方法线程安全。
 class ILibraryPriorityConfig {
 public:
   virtual ~ILibraryPriorityConfig() = default;
 
-  virtual std::vector<LibraryPriorityConfig> library_priority() const = 0;
+  virtual LibraryPriorityMap library_priority() const = 0;
 
-  virtual musicd::Status
-  apply(const std::vector<LibraryPriorityConfig> &next) = 0;
+  virtual musicd::Status apply(const LibraryPriorityMap &next) = 0;
 };
 
 // 网易云库配置的节级视图。目标始终是当前唯一启用的 netease 库；没有启用
@@ -147,13 +147,19 @@ struct ConfigStore {
   std::shared_ptr<INeteaseConfig> netease;
 };
 
+// 配置变更观察回调：只在实际生效的 apply（含节级 apply / 网易云 update）
+// 成功后调用，失败不调用；初始构造不调用。回调在存储锁之外执行，可以安全
+// 地调用 snapshot()。
+using ConfigObserver = std::function<void(const Config &)>;
+
 // 创建内存配置存储。initial.libraries 必须非空，且 libraries /
 // library_priority / playlist_cache 三节必须通过校验；否则抛
 // std::invalid_argument。persister 可为空，此时 netease->save() 返回
-// Unsupported。
+// Unsupported；observer 可为空，表示不观察配置变化。
 ConfigStore
 make_config_store(Config initial,
-                  std::shared_ptr<IConfigPersister> persister = nullptr);
+                  std::shared_ptr<IConfigPersister> persister = nullptr,
+                  ConfigObserver observer = {});
 
 } // namespace config
 

@@ -142,9 +142,6 @@ std::string serialize_library(const LibraryConfig &library, int indent) {
   fields.emplace_back("type", json_util::quote(library.type));
   fields.emplace_back("display_name", json_util::quote(library.display_name));
   fields.emplace_back("enabled", json_bool(library.enabled));
-  if (library.priority != 0) {
-    fields.emplace_back("priority", json_int(library.priority));
-  }
 
   if (library.type == "local") {
     const auto &options = std::get<LocalLibraryConfig>(library.options);
@@ -324,19 +321,17 @@ std::string serialize_config(const Config &config, const Json::Value &original) 
       1, playlist_fields, &playlist_original,
       {"playlist_ttl", "track_ttl", "workers", "queue_capacity"});
 
-  std::vector<std::string> priorities;
-  priorities.reserve(config.library_priority.size());
-  for (const LibraryPriorityConfig &priority : config.library_priority) {
-    std::vector<Field> item;
-    item.emplace_back("aspect", json_util::quote(priority.aspect));
-    std::vector<std::string> ids;
-    ids.reserve(priority.library_ids.size());
-    for (const std::string &id : priority.library_ids) {
-      ids.push_back(json_util::quote(id));
+  std::vector<Field> priority_aspects;
+  priority_aspects.reserve(config.library_priority.size());
+  for (const auto &aspect : config.library_priority) {
+    std::vector<Field> entries;
+    entries.reserve(aspect.second.size());
+    for (const auto &entry : aspect.second) {
+      entries.emplace_back(entry.first, json_int(entry.second));
     }
-    item.emplace_back("priority", array(3, ids));
-    priorities.push_back(object(2, item));
+    priority_aspects.emplace_back(aspect.first, object(2, entries));
   }
+  const std::string library_priority = object(1, priority_aspects);
 
   std::vector<Field> top;
   top.emplace_back("db", db);
@@ -354,7 +349,7 @@ std::string serialize_config(const Config &config, const Json::Value &original) 
   top.emplace_back("http_api_pool", http_api_pool);
   top.emplace_back("libraries", array(1, libraries));
   top.emplace_back("playlist_cache", playlist_cache);
-  top.emplace_back("library_priority", array(1, priorities));
+  top.emplace_back("library_priority", library_priority);
 
   return object_with_unknown(
              0, top, &original,

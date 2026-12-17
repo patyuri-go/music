@@ -6,6 +6,7 @@
 #include "core/config.h"
 #include "routing/entity_link.h"
 #include "media/library.h"
+#include "media/library_priority.h"
 #include "routing/media_router.h"
 #include "routing/playlist_directory.h"
 #include "media/registry.h"
@@ -33,22 +34,13 @@ struct LibrarySpec {
   std::string display_name;
   PlatformKind platform = PlatformKind::Local;
   std::string options_json;
-  // 同方面的内建顺序（本地优先，其次这里）；AspectPriority 的显式顺序优先。
-  int priority = 0;
 };
 
 // 按配置创建库实例。失败必须让启动失败，不能静默少一个库。
 using LibraryFactory =
     std::function<Result<std::shared_ptr<Library>>(const LibrarySpec &)>;
 
-// 单个方面的媒体库顺序。aspect：metadata / lyrics / stream / artwork / search。
-// metadata/lyrics/stream/artwork 走实体链接解析；search 走多库聚合分层。
-struct PriorityOrder {
-  std::string aspect;
-  std::vector<std::string> library_ids;
-};
-
-// 一个待注册的库：顺序即注册顺序（AspectPriority 的内建顺序仍由 platform/priority 决定）。
+// 一个待注册的库：顺序即注册顺序（数字优先级由 LibraryPriorityTable 单独提供）。
 struct LibrarySetup {
   LibrarySpec spec;
   // 外部已经构造好的库（如 Lua 插件自注册）。非空时跳过工厂，直接注册。
@@ -61,11 +53,12 @@ struct LibrarySetup {
   std::optional<ErrorCode> initial_health_reason;
 };
 
-// 整个运行期的装配参数：配置里的库清单 + 方面优先级 + 共享缓存。
+// 整个运行期的装配参数：配置里的库清单 + 共享缓存。
 struct MediaRuntimeOptions {
   std::vector<LibrarySetup> libraries;
-  std::vector<PriorityOrder> orders;
   CacheLibraryOptions cache;
+  // 运行期数字优先级表。为空时 MediaRuntime 创建一张空表，所有库都走兜底顺序。
+  std::shared_ptr<LibraryPriorityTable> priorities;
   // 本地库的字节来源。为空时本地库只提供元数据，真正取字节返回
   // ProviderUnavailable。
   std::shared_ptr<storage::IStorageReader> storage;
@@ -74,15 +67,13 @@ struct MediaRuntimeOptions {
   std::shared_ptr<config::INeteaseConfig> netease_config;
 };
 
-// 把配置层的媒体库清单与方面优先级转换为运行期装配参数。
+// 把配置层的媒体库清单转换为运行期装配参数。
 //
 // 只做纯转换，不创建库、不改注册表。libraries 必须已通过配置层校验：
 // 恰好一个 local、display_name 非空、启用 netease 只能是 netease-main。
 // 失败返回 InvalidRequest，调用方不得继续启动。
 Result<MediaRuntimeOptions> build_media_runtime_options(
-    const config::LibrariesConfig &libraries,
-    const std::vector<config::LibraryPriorityConfig> &priority,
-    const CacheLibraryOptions &cache);
+    const config::LibrariesConfig &libraries, const CacheLibraryOptions &cache);
 
 // 组合根的生命周期：构造即建注册表、按配置调用工厂、创建缓存并组装路由；
 // 析构按注册逆序关闭所有库后关闭缓存。进程内只允许一个实例（Jellyfin 门面
@@ -111,6 +102,7 @@ std::shared_ptr<MediaRouter> media_router_ptr() noexcept;
 // 播放列表总管：与 MediaRouter 并列的另一条入口（歌单走它，不走路由器）。
 std::shared_ptr<IPlaylistDirectory> playlist_directory_ptr() noexcept;
 std::shared_ptr<LibraryRegistry> library_registry_ptr() noexcept;
+std::shared_ptr<LibraryPriorityTable> library_priority_table_ptr() noexcept;
 std::shared_ptr<EntityLinkResolver> entity_links_ptr() noexcept;
 std::shared_ptr<ArtworkService> artwork_service_ptr() noexcept;
 

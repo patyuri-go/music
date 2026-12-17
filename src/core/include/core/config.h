@@ -5,12 +5,23 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
 namespace config {
 namespace fs = std::filesystem;
+
+// 数字优先级的合法上限；0 合法，越小越优先。
+constexpr std::int32_t kMaxLibraryPriority = 1000000;
+
+// 配置与插件允许的 aspect 集合；未知 aspect 一律拒绝。
+inline bool known_library_aspect(std::string_view aspect) noexcept {
+  return aspect == "metadata" || aspect == "lyrics" || aspect == "stream" ||
+         aspect == "artwork" || aspect == "search";
+}
 
 struct ImageCacheConfig {
   bool enabled{true};
@@ -86,12 +97,11 @@ struct SubsonicConfig {
   std::string cors_allow_origin{"*"};
 };
 
-// 单个方面的媒体库优先顺序。aspect：metadata / lyrics / stream / artwork / search。
-// search 控制多库聚合列表（搜索结果等）的分层顺序。
-struct LibraryPriorityConfig {
-  std::string aspect;
-  std::vector<std::string> library_ids;
-};
+// 每个方面一套数字优先级：aspect -> library_id -> int32。
+// aspect 仅允许 metadata / lyrics / stream / artwork / search。
+// 数字越小越优先，允许相同；未出现表示“无数字”，不表示 0。
+using LibraryPriorityMap =
+    std::map<std::string, std::map<std::string, std::int32_t>>;
 
 // 单个媒体库的配置。type 决定 options 的活动成员：
 // "local" -> LocalLibraryConfig，"netease" -> NeteaseConfig。
@@ -102,8 +112,6 @@ struct LibraryConfig {
   // 必填非空；用于界面与日志展示。
   std::string display_name;
   bool enabled{true};
-  // 0 表示使用平台默认值：local 100、netease 50。
-  int priority{0};
   std::variant<LocalLibraryConfig, NeteaseConfig> options;
 };
 
@@ -206,8 +214,8 @@ struct Config {
   // 媒体库配置的唯一权威来源。
   LibrariesConfig libraries;
   PlaylistCacheConfig playlist_cache;
-  // 每个方面一条顺序；数组顺序无意义。未配置的方面走内建顺序。
-  std::vector<LibraryPriorityConfig> library_priority;
+  // 每个方面的数字优先级；未配置的方面走统一兜底顺序。
+  LibraryPriorityMap library_priority;
 };
 
 const Config &get();

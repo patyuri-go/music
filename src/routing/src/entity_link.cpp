@@ -2,13 +2,11 @@
 
 #include "db/db.h"
 #include "db/schema.h"
+#include "routing/library_order.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <exception>
-#include <map>
-#include <mutex>
-#include <shared_mutex>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -18,49 +16,6 @@ namespace media_library {
 // Aspect 的纯映射在 aspect.cpp；这里只留 EntityLink 的 DB 实现。
 
 namespace {
-
-class AspectPriorityImpl final : public AspectPriority {
-public:
-  std::vector<std::string> order(Aspect aspect) const override {
-    std::shared_lock lock(mutex_);
-    const auto it = orders_.find(aspect);
-    if (it == orders_.end()) {
-      return {};
-    }
-    return it->second;
-  }
-
-  Status set_order(Aspect aspect,
-                   std::vector<std::string> library_ids) override {
-    for (const std::string &id : library_ids) {
-      if (id.empty()) {
-        return Status::failure(Error::make(
-            ErrorCode::InvalidRequest, "priority list contains empty library_id"));
-      }
-    }
-    {
-      std::unique_lock lock(mutex_);
-      if (library_ids.empty()) {
-        orders_.erase(aspect);
-      } else {
-        orders_[aspect] = std::move(library_ids);
-      }
-      ++revision_;
-    }
-    return Status::success();
-  }
-
-  // 供 resolver 与路由层判断配置是否变化。
-  std::uint64_t revision() const {
-    std::shared_lock lock(mutex_);
-    return revision_;
-  }
-
-private:
-  mutable std::shared_mutex mutex_;
-  std::map<Aspect, std::vector<std::string>> orders_;
-  std::uint64_t revision_ = 0;
-};
 
 struct LocatedLink {
   std::int64_t link_id = 0;
@@ -262,9 +217,9 @@ bool link_has_library(db::Session &database, std::int64_t link_id,
 
 class EntityLinkResolverImpl final : public EntityLinkResolver {
 public:
-  EntityLinkResolverImpl(std::shared_ptr<AspectPriority> defaults,
-                         std::shared_ptr<BuiltinOrderSource> builtin)
-      : defaults_(std::move(defaults)), builtin_(std::move(builtin)) {}
+  explicit EntityLinkResolverImpl(
+      std::shared_ptr<LibraryOrderResolver> order)
+      : order_(std::move(order)) {}
 
   Result<EntityLinkView> find_link(const SourceRef &ref,
                                    const CallContext &) const override {
@@ -680,18 +635,13 @@ public:
         preferred.push_back(text_at(row, 0));
       }
 
-      if (preferred.empty() && defaults_ != nullptr) {
-        preferred = defaults_->order(aspect);
-      }
-      if (preferred.empty() && builtin_ != nullptr) {
-        preferred = builtin_->order();
-      }
-
       const std::unordered_set<std::string> available_set(available.begin(),
                                                           available.end());
       std::unordered_set<std::string> seen;
       std::vector<std::string> ordered;
       ordered.reserve(available.size());
+
+      // 第一级：链接 override 始终最优先，严格保持显式列表顺序。
       for (const std::string &library_id : preferred) {
         if (available_set.count(library_id) == 0) {
           continue;
@@ -700,6 +650,21 @@ public:
           ordered.push_back(library_id);
         }
       }
+
+      // 第二级：数字优先级 + 统一兜底顺序。override 命中的成员已去重，
+      // 这里只补充其余成员。
+      if (order_ != nullptr) {
+        for (const std::string &library_id : order_->order(aspect)) {
+          if (available_set.count(library_id) == 0) {
+            continue;
+          }
+          if (seen.insert(library_id).second) {
+            ordered.push_back(library_id);
+          }
+        }
+      }
+
+      // 链接成员里未注册的库最后按原始成员顺序补齐。
       for (const std::string &library_id : available) {
         if (seen.insert(library_id).second) {
           ordered.push_back(library_id);
@@ -714,21 +679,14 @@ public:
   }
 
 private:
-  std::shared_ptr<AspectPriority> defaults_;
-  std::shared_ptr<BuiltinOrderSource> builtin_;
+  std::shared_ptr<LibraryOrderResolver> order_;
 };
 
 } // namespace
 
-std::shared_ptr<AspectPriority> make_memory_aspect_priority() {
-  return std::make_shared<AspectPriorityImpl>();
-}
-
 std::shared_ptr<EntityLinkResolver> make_entity_link_resolver(
-    std::shared_ptr<AspectPriority> defaults,
-    std::shared_ptr<BuiltinOrderSource> builtin) {
-  return std::make_shared<EntityLinkResolverImpl>(std::move(defaults),
-                                                  std::move(builtin));
+    std::shared_ptr<LibraryOrderResolver> order) {
+  return std::make_shared<EntityLinkResolverImpl>(std::move(order));
 }
 
 } // namespace media_library

@@ -267,7 +267,7 @@ function setup(host, settings)
   local ok, err = host.register_library({
     id = "lua-catalog",
     display_name = "Lua Catalog",
-    priority = 5,
+    priorities = { metadata = 5 },
     capabilities = { "catalog_read" },
     get_tracks = get_tracks,
     get_album = get_album,

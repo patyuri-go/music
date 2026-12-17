@@ -27,7 +27,7 @@ config::LibraryConfig make_local(std::string id = "local-main",
   config::LocalLibraryConfig options;
   options.id = id;
   return config::LibraryConfig{std::string("local"), std::move(id),
-                               std::move(display_name), true, 0,
+                               std::move(display_name), true,
                                std::move(options)};
 }
 
@@ -38,7 +38,7 @@ config::LibraryConfig make_netease(std::string id = "netease-main",
   options.id = id;
   options.enabled = enabled;
   return config::LibraryConfig{std::string("netease"), std::move(id),
-                               std::move(display_name), enabled, 0,
+                               std::move(display_name), enabled,
                                std::move(options)};
 }
 
@@ -51,7 +51,8 @@ config::Config base_config() {
 config::Config two_library_config() {
   config::Config config = base_config();
   config.libraries.push_back(make_netease());
-  config.library_priority = {{"metadata", {"local-main", "netease-main"}}};
+  config.library_priority = {
+      {"metadata", {{"local-main", 10}, {"netease-main", 20}}}};
   return config;
 }
 
@@ -125,37 +126,72 @@ TEST(ConfigStoreTest, LibrariesApplyPrunesPriority) {
   ASSERT_EQ(snapshot->libraries.size(), 1u);
   EXPECT_EQ(snapshot->libraries[0].id, "local-main");
   ASSERT_EQ(snapshot->library_priority.size(), 1u);
-  EXPECT_EQ(snapshot->library_priority[0].library_ids,
-            std::vector<std::string>({"local-main"}));
+  ASSERT_EQ(snapshot->library_priority.at("metadata").size(), 1u);
+  EXPECT_EQ(snapshot->library_priority.at("metadata").at("local-main"), 10);
 }
 
 TEST(ConfigStoreTest, PriorityRejectsUnknownLibrary) {
   auto store = config::make_config_store(two_library_config());
 
-  std::vector<config::LibraryPriorityConfig> next = {{"stream", {"missing"}}};
+  config::LibraryPriorityMap next = {{"stream", {{"missing", 5}}}};
   auto status = store.priority->apply(next);
 
   ASSERT_FALSE(status.ok());
   EXPECT_EQ(status.error().code, musicd::ErrorCode::InvalidRequest);
-  EXPECT_EQ(store.priority->library_priority().size(), 1u);
-  EXPECT_EQ(store.priority->library_priority()[0].library_ids,
-            std::vector<std::string>({"local-main", "netease-main"}));
+  ASSERT_EQ(store.priority->library_priority().size(), 1u);
+  ASSERT_EQ(store.priority->library_priority().at("metadata").size(), 2u);
+}
+
+TEST(ConfigStoreTest, PriorityRejectsUnknownAspectAndOutOfRange) {
+  auto store = config::make_config_store(two_library_config());
+
+  auto status = store.priority->apply({{"bogus", {{"local-main", 1}}}});
+  ASSERT_FALSE(status.ok());
+  EXPECT_EQ(status.error().code, musicd::ErrorCode::InvalidRequest);
+
+  status = store.priority->apply({{"metadata", {{"local-main", -1}}}});
+  ASSERT_FALSE(status.ok());
+  EXPECT_EQ(status.error().code, musicd::ErrorCode::InvalidRequest);
+
+  status = store.priority->apply(
+      {{"metadata", {{"local-main", config::kMaxLibraryPriority + 1}}}});
+  ASSERT_FALSE(status.ok());
+  EXPECT_EQ(status.error().code, musicd::ErrorCode::InvalidRequest);
 }
 
 TEST(ConfigStoreTest, PriorityApplyReplacesOnlyPriority) {
   auto store = config::make_config_store(two_library_config());
   auto before = store.reader->snapshot();
 
-  std::vector<config::LibraryPriorityConfig> next = {
-      {"stream", {"netease-main"}}};
+  config::LibraryPriorityMap next = {{"stream", {{"netease-main", 30}}}};
   ASSERT_TRUE(store.priority->apply(next).ok());
 
   auto after = store.reader->snapshot();
-  EXPECT_EQ(after->library_priority[0].aspect, "stream");
-  EXPECT_EQ(after->library_priority[0].library_ids,
-            std::vector<std::string>({"netease-main"}));
+  ASSERT_EQ(after->library_priority.size(), 1u);
+  ASSERT_EQ(after->library_priority.count("stream"), 1u);
+  EXPECT_EQ(after->library_priority.at("stream").at("netease-main"), 30);
   EXPECT_EQ(after->libraries.size(), 2u);
-  EXPECT_EQ(before->library_priority[0].aspect, "metadata");
+  ASSERT_EQ(before->library_priority.count("metadata"), 1u);
+}
+
+TEST(ConfigStoreTest, ObserverReceivesSuccessfulApplyOnly) {
+  std::vector<config::LibraryPriorityMap> observed;
+  auto store = config::make_config_store(
+      two_library_config(), nullptr,
+      [&observed](const config::Config &next) {
+        observed.push_back(next.library_priority);
+      });
+
+  ASSERT_TRUE(store.priority
+                  ->apply({{"search", {{"local-main", 7}}}})
+                  .ok());
+  ASSERT_EQ(observed.size(), 1u);
+  EXPECT_EQ(observed[0].at("search").at("local-main"), 7);
+
+  ASSERT_FALSE(store.priority
+                   ->apply({{"search", {{"ghost", 1}}}})
+                   .ok());
+  EXPECT_EQ(observed.size(), 1u);
 }
 
 TEST(ConfigStoreTest, WholeConfigApplyReplacesSectionsAndKeepsOldSnapshot) {
@@ -165,7 +201,7 @@ TEST(ConfigStoreTest, WholeConfigApplyReplacesSectionsAndKeepsOldSnapshot) {
   config::Config next = base_config();
   next.port = 1234;
   next.libraries[0].display_name = "本地音乐 2";
-  next.library_priority = {{"search", {"local-main"}}};
+  next.library_priority = {{"search", {{"local-main", 3}}}};
   next.playlist_cache.track_ttl = std::chrono::milliseconds{42};
 
   ASSERT_TRUE(store.writer->apply(std::move(next)).ok());
@@ -175,7 +211,8 @@ TEST(ConfigStoreTest, WholeConfigApplyReplacesSectionsAndKeepsOldSnapshot) {
   ASSERT_EQ(after->libraries.size(), 1u);
   EXPECT_EQ(after->libraries[0].display_name, "本地音乐 2");
   ASSERT_EQ(after->library_priority.size(), 1u);
-  EXPECT_EQ(after->library_priority[0].aspect, "search");
+  ASSERT_EQ(after->library_priority.count("search"), 1u);
+  EXPECT_EQ(after->library_priority.at("search").at("local-main"), 3);
   EXPECT_EQ(after->playlist_cache.track_ttl.count(), 42);
 
   EXPECT_EQ(before->libraries[0].display_name, "本地音乐");
@@ -187,7 +224,7 @@ TEST(ConfigStoreTest, InvalidWholeConfigIsRejectedAtomically) {
   auto before = store.reader->snapshot();
 
   config::Config next = base_config();
-  next.library_priority = {{"metadata", {"ghost"}}};
+  next.library_priority = {{"metadata", {{"ghost", 1}}}};
 
   auto status = store.writer->apply(std::move(next));
   ASSERT_FALSE(status.ok());

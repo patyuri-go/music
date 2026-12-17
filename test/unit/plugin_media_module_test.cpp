@@ -7,6 +7,7 @@
 
 #include "io/byte_io.h"
 #include "media/library.h"
+#include "media/library_priority.h"
 #include "media/registry.h"
 #include "plugin/byte_io.h"
 #include "plugin/media/lua_library.h"
@@ -39,6 +40,7 @@ using media_library::CatalogReader;
 using media_library::ErrorCode;
 using media_library::Library;
 using media_library::LibraryIdentity;
+using media_library::LibraryPriorityTable;
 using media_library::LibraryRegistration;
 using media_library::LibraryRegistry;
 using media_library::PlatformKind;
@@ -107,13 +109,15 @@ std::string catalog_plugin(const std::string &setup_body) {
 }
 
 // 注册一个合法的 catalog_read 库；id 可覆盖。
-std::string register_catalog_body(const std::string &id = "lua-demo") {
+std::string register_catalog_body(const std::string &id = "lua-demo",
+                                  int priority = 7) {
   return R"(
   local ok, err = host.register_library({
     id = ")" +
          id + R"(",
     display_name = "Lua Demo",
-    priority = 7,
+    priorities = { metadata = )" +
+         std::to_string(priority) + R"( },
     capabilities = { "catalog_read" },
     get_tracks = get_tracks,
     get_album = get_album,
@@ -140,6 +144,75 @@ private:
   std::string id_;
 };
 
+// 在真实注册表外面包一层，让指定库的 add() 失败，用来验证 commit 的回滚。
+class FailingRegistry final : public LibraryRegistry {
+public:
+  FailingRegistry(std::shared_ptr<LibraryRegistry> inner, std::string fail_id)
+      : inner_(std::move(inner)), fail_id_(std::move(fail_id)) {}
+
+  media_library::Status
+  add(std::shared_ptr<Library> library,
+      const LibraryRegistration &registration) override {
+    if (registration.library_id == fail_id_) {
+      return media_library::Status::failure(media_library::Error::make(
+          media_library::ErrorCode::Conflict, "forced add failure"));
+    }
+    return inner_->add(std::move(library), registration);
+  }
+  media_library::Status remove(std::string_view library_id) override {
+    return inner_->remove(library_id);
+  }
+  std::optional<LibraryRegistration>
+  find(std::string_view library_id) const override {
+    return inner_->find(library_id);
+  }
+  std::shared_ptr<Library> library(std::string_view library_id) const override {
+    return inner_->library(library_id);
+  }
+  std::optional<CapabilitySet>
+  capabilities(std::string_view library_id) const override {
+    return inner_->capabilities(library_id);
+  }
+  std::vector<LibraryRegistration> list() const override {
+    return inner_->list();
+  }
+  std::vector<std::string> fallback_order() const override {
+    return inner_->fallback_order();
+  }
+  std::vector<LibraryRegistration>
+  candidates(CapabilityId capability, bool require_available) const override {
+    return inner_->candidates(capability, require_available);
+  }
+  media_library::HealthSnapshot health(std::string_view library_id) const override {
+    return inner_->health(library_id);
+  }
+  media_library::Result<media_library::LibraryLease>
+  acquire(std::string_view library_id, CapabilityId capability,
+          std::int64_t now_ms,
+          const media_library::CallContext &ctx) override {
+    return inner_->acquire(library_id, capability, now_ms, ctx);
+  }
+  media_library::Status
+  refresh_capabilities(std::string_view library_id) override {
+    return inner_->refresh_capabilities(library_id);
+  }
+  void shutdown() noexcept override { inner_->shutdown(); }
+
+private:
+  // acquire() 直接转发给 inner_，外层不会被 LibraryLease 使用；这两个钩子
+  // 只用于满足接口。
+  media_library::Status admit(std::string_view, std::int64_t,
+                              const media_library::CallContext &) override {
+    return media_library::Status::success();
+  }
+  void release(std::string_view,
+               const std::optional<media_library::Error> &,
+               std::int64_t) override {}
+
+  std::shared_ptr<LibraryRegistry> inner_;
+  std::string fail_id_;
+};
+
 LibraryRegistration registration_for(const std::string &id,
                                      const std::string &display_name) {
   LibraryRegistration registration;
@@ -151,10 +224,13 @@ LibraryRegistration registration_for(const std::string &id,
 
 PluginHostOptions host_options(
     const TempTree &tree,
-    const std::shared_ptr<media_library::LibraryRegistry> &registry) {
+    const std::shared_ptr<media_library::LibraryRegistry> &registry,
+    std::shared_ptr<LibraryPriorityTable> priorities = nullptr,
+    std::vector<std::string> reserved_library_ids = {}) {
   PluginHostOptions options;
   options.plugins_dir = tree.path();
-  options.modules.push_back(std::make_shared<MediaLibraryModule>(registry));
+  options.modules.push_back(std::make_shared<MediaLibraryModule>(
+      registry, std::move(priorities), std::move(reserved_library_ids)));
   return options;
 }
 
@@ -174,8 +250,9 @@ TEST(PluginMediaModuleTest, RegistersCatalogLibraryAtCommit) {
   TempTree tree;
   tree.add_plugin("demo", "demo", catalog_plugin(register_catalog_body()));
   auto registry = media_library::make_library_registry();
+  auto priorities = std::make_shared<LibraryPriorityTable>();
 
-  PluginHost host(host_options(tree, registry));
+  PluginHost host(host_options(tree, registry, priorities));
   auto result = host.load_all();
 
   ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
@@ -185,8 +262,8 @@ TEST(PluginMediaModuleTest, RegistersCatalogLibraryAtCommit) {
   ASSERT_TRUE(registration.has_value());
   EXPECT_EQ(registration->display_name, "Lua Demo");
   EXPECT_EQ(registration->platform, PlatformKind::Lua);
-  EXPECT_EQ(registration->priority, 7);
   EXPECT_TRUE(registration->enabled);
+  EXPECT_EQ(priorities->value("metadata", "lua-demo"), 7);
 
   auto capabilities = registry->capabilities("lua-demo");
   ASSERT_TRUE(capabilities.has_value());
@@ -201,19 +278,231 @@ TEST(PluginMediaModuleTest, RegistersCatalogLibraryAtCommit) {
   host.close();
 }
 
-TEST(PluginMediaModuleTest, CloseRemovesRegisteredLibraries) {
+TEST(PluginMediaModuleTest, CloseRemovesRegisteredLibrariesAndPriorities) {
   TempTree tree;
   tree.add_plugin("demo", "demo", catalog_plugin(register_catalog_body()));
   auto registry = media_library::make_library_registry();
+  auto priorities = std::make_shared<LibraryPriorityTable>();
 
   {
-    PluginHost host(host_options(tree, registry));
+    PluginHost host(host_options(tree, registry, priorities));
     auto result = host.load_all();
     ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
     ASSERT_TRUE(registry->find("lua-demo").has_value());
+    EXPECT_EQ(priorities->value("metadata", "lua-demo"), 7);
   }
 
   EXPECT_TRUE(registry->list().empty());
+  EXPECT_FALSE(priorities->value("metadata", "lua-demo").has_value());
+}
+
+TEST(PluginMediaModuleTest, IgnoresLegacyPriorityAndAcceptsEmptyPriorities) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo", catalog_plugin(R"(
+  local ok, err = host.register_library({
+    id = "lua-legacy",
+    priority = 999,
+    priorities = {},
+    capabilities = { "catalog_read" },
+    get_tracks = get_tracks,
+    get_album = get_album,
+    get_artist = get_artist,
+    list_album_tracks = list_album_tracks,
+    list_artist_albums = list_artist_albums,
+  })
+  if not ok then return false, tostring(err) end
+)"));
+  auto registry = media_library::make_library_registry();
+  auto priorities = std::make_shared<LibraryPriorityTable>();
+
+  PluginHost host(host_options(tree, registry, priorities));
+  auto result = host.load_all();
+
+  ASSERT_TRUE(result.ok());
+  EXPECT_TRUE(result.value().errors.empty());
+  EXPECT_TRUE(registry->find("lua-legacy").has_value());
+  EXPECT_FALSE(priorities->value("metadata", "lua-legacy").has_value());
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, RejectsInvalidPriorities) {
+  struct Case {
+    std::string priority;
+    std::string expected;
+  };
+  const std::vector<Case> cases = {
+      {"{ bogus = 1 }", "未知 aspect"},
+      {"{ metadata = 1.5 }", "必须是整数"},
+      {"{ metadata = '1' }", "必须是整数"},
+      {"{ metadata = -1 }", "超出范围"},
+      {"{ metadata = 1000001 }", "超出范围"},
+      {"{ lyrics = 1 }", "需要声明对应能力"},
+  };
+
+  for (const Case &item : cases) {
+    SCOPED_TRACE(item.priority);
+    TempTree tree;
+    tree.add_plugin("01-good", "good",
+                    catalog_plugin(register_catalog_body("good-lib")));
+    tree.add_plugin("02-bad", "demo", catalog_plugin(R"(
+  local ok, err = host.register_library({
+    id = "lua-priority",
+    priorities = )" + item.priority + R"(,
+    capabilities = { "catalog_read" },
+    get_tracks = get_tracks,
+    get_album = get_album,
+    get_artist = get_artist,
+    list_album_tracks = list_album_tracks,
+    list_artist_albums = list_artist_albums,
+  })
+  if not ok then return false, tostring(err) end
+)"));
+    auto registry = media_library::make_library_registry();
+    auto priorities = std::make_shared<LibraryPriorityTable>();
+
+    PluginHost host(host_options(tree, registry, priorities));
+    auto result = host.load_all();
+
+    ASSERT_TRUE(result.ok());
+    ASSERT_EQ(result.value().errors.size(), 1u) << result.value().errors[0];
+    EXPECT_TRUE(has_error_containing(result.value(), item.expected))
+        << result.value().errors[0];
+    EXPECT_FALSE(registry->find("lua-priority").has_value());
+    EXPECT_FALSE(priorities->value("metadata", "lua-priority").has_value());
+    host.close();
+  }
+}
+
+TEST(PluginMediaModuleTest, RejectsReservedLibraryId) {
+  TempTree tree;
+  tree.add_plugin("01-good", "good",
+                  catalog_plugin(register_catalog_body("good-lib")));
+  tree.add_plugin("02-bad", "demo", catalog_plugin(R"(
+  local ok, err = host.register_library({ id = "taken" })
+  if not ok then return false, tostring(err) end
+)"));
+  auto registry = media_library::make_library_registry();
+
+  PluginHost host(
+      host_options(tree, registry, nullptr, std::vector<std::string>{"taken"}));
+  auto result = host.load_all();
+
+  ASSERT_TRUE(result.ok());
+  ASSERT_EQ(result.value().errors.size(), 1u);
+  EXPECT_TRUE(has_error_containing(result.value(), "与配置库冲突"));
+  EXPECT_FALSE(registry->find("taken").has_value());
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, AddFailureRollsBackLibrariesAndPriorities) {
+  TempTree tree;
+  tree.add_plugin("01-good", "good",
+                  catalog_plugin(register_catalog_body("good-lib")));
+  tree.add_plugin("02-bad", "demo", catalog_plugin(R"(
+  local function register(id)
+    local ok, err = host.register_library({
+      id = id,
+      priorities = { metadata = 1 },
+      capabilities = { "catalog_read" },
+      get_tracks = get_tracks,
+      get_album = get_album,
+      get_artist = get_artist,
+      list_album_tracks = list_album_tracks,
+      list_artist_albums = list_artist_albums,
+    })
+    if not ok then return false, tostring(err) end
+    return true
+  end
+  local ok, err = register("lua-a")
+  if not ok then return false, tostring(err) end
+  ok, err = register("lua-b")
+  if not ok then return false, tostring(err) end
+)"));
+
+  auto inner = media_library::make_library_registry();
+  auto registry = std::make_shared<FailingRegistry>(inner, "lua-b");
+  auto priorities = std::make_shared<LibraryPriorityTable>();
+
+  PluginHost host(host_options(tree, registry, priorities));
+  auto result = host.load_all();
+
+  ASSERT_TRUE(result.ok());
+  ASSERT_EQ(result.value().errors.size(), 1u);
+  EXPECT_TRUE(has_error_containing(result.value(), "注册库 'lua-b' 失败"))
+      << result.value().errors[0];
+  EXPECT_FALSE(inner->find("lua-a").has_value());
+  EXPECT_FALSE(priorities->value("metadata", "lua-a").has_value());
+  EXPECT_FALSE(priorities->value("metadata", "lua-b").has_value());
+}
+
+TEST(PluginMediaModuleTest, CommitFailureDoesNotWritePriorities) {
+  TempTree tree;
+  tree.add_plugin("01-good", "good",
+                  catalog_plugin(register_catalog_body("good-lib")));
+  tree.add_plugin("02-bad", "demo", catalog_plugin(R"(
+  local ok, err = host.register_library({
+    id = "fresh-lib",
+    priorities = { metadata = 7 },
+    capabilities = { "catalog_read" },
+    get_tracks = get_tracks,
+    get_album = get_album,
+    get_artist = get_artist,
+    list_album_tracks = list_album_tracks,
+    list_artist_albums = list_artist_albums,
+  })
+  if not ok then return false, tostring(err) end
+  ok, err = host.register_library({
+    id = "taken-lib",
+    priorities = { metadata = 9 },
+    capabilities = { "catalog_read" },
+    get_tracks = get_tracks,
+    get_album = get_album,
+    get_artist = get_artist,
+    list_album_tracks = list_album_tracks,
+    list_artist_albums = list_artist_albums,
+  })
+  if not ok then return false, tostring(err) end
+)"));
+  auto registry = media_library::make_library_registry();
+  auto priorities = std::make_shared<LibraryPriorityTable>();
+  ASSERT_TRUE(registry
+                  ->add(std::make_shared<FakeLibrary>("taken-lib"),
+                        registration_for("taken-lib", "Original"))
+                  .ok());
+
+  PluginHost host(host_options(tree, registry, priorities));
+  auto result = host.load_all();
+
+  ASSERT_TRUE(result.ok());
+  ASSERT_EQ(result.value().errors.size(), 1u);
+  EXPECT_TRUE(has_error_containing(result.value(), "库 id 已注册"))
+      << result.value().errors[0];
+  EXPECT_FALSE(registry->find("fresh-lib").has_value());
+  EXPECT_FALSE(priorities->value("metadata", "fresh-lib").has_value());
+  EXPECT_FALSE(priorities->value("metadata", "taken-lib").has_value());
+}
+
+TEST(PluginMediaModuleTest, DuplicateLibraryIdKeepsExistingPriorities) {
+  TempTree tree;
+  tree.add_plugin("01-good", "good",
+                  catalog_plugin(register_catalog_body("lua-shared", 7)));
+  tree.add_plugin("02-dup", "dup",
+                  catalog_plugin(register_catalog_body("lua-shared", 9)));
+  auto registry = media_library::make_library_registry();
+  auto priorities = std::make_shared<LibraryPriorityTable>();
+
+  PluginHost host(host_options(tree, registry, priorities));
+  auto result = host.load_all();
+
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  ASSERT_EQ(result.value().errors.size(), 1u);
+  EXPECT_TRUE(has_error_containing(result.value(), "库 id 已注册"))
+      << result.value().errors[0];
+  EXPECT_TRUE(registry->find("lua-shared").has_value());
+  EXPECT_EQ(priorities->value("metadata", "lua-shared"), 7);
+
+  host.close();
+  EXPECT_FALSE(priorities->value("metadata", "lua-shared").has_value());
 }
 
 TEST(PluginMediaModuleTest, CatalogReaderCallsAllFiveCallbacksAndConverts) {
@@ -657,7 +946,7 @@ TEST(PluginMediaModuleTest, RegistersMultipleLibrariesFromOnePlugin) {
   ok, err = host.register_library({
     id = "lua-two",
     display_name = "Lua Two",
-    priority = -3,
+    priorities = { metadata = 3 },
     capabilities = { "catalog_read" },
     get_tracks = get_tracks,
     get_album = get_album,
@@ -669,7 +958,8 @@ TEST(PluginMediaModuleTest, RegistersMultipleLibrariesFromOnePlugin) {
 )"));
 
   auto registry = media_library::make_library_registry();
-  PluginHost host(host_options(tree, registry));
+  auto priorities = std::make_shared<LibraryPriorityTable>();
+  PluginHost host(host_options(tree, registry, priorities));
   auto result = host.load_all();
 
   ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
@@ -677,7 +967,8 @@ TEST(PluginMediaModuleTest, RegistersMultipleLibrariesFromOnePlugin) {
   const auto two = registry->find("lua-two");
   ASSERT_TRUE(two.has_value());
   EXPECT_EQ(two->display_name, "Lua Two");
-  EXPECT_EQ(two->priority, -3);
+  EXPECT_EQ(priorities->value("metadata", "lua-two"), 3);
+  EXPECT_FALSE(priorities->value("metadata", "lua-one").has_value());
   // display_name 缺省为 id。
   EXPECT_EQ(registry->find("lua-one")->display_name, "lua-one");
 

@@ -77,7 +77,7 @@ config::LibraryConfig local_library() {
   options.id = "local-main";
   options.playlist_dir = "./playlists2";
   options.storage_host = "10.0.0.9";
-  return config::LibraryConfig{"local", "local-main", "本地音乐", true, 10,
+  return config::LibraryConfig{"local", "local-main", "本地音乐", true,
                                std::move(options)};
 }
 
@@ -87,7 +87,7 @@ config::LibraryConfig netease_library() {
   options.enabled = true;
   options.api_base = "http://127.0.0.1:3001";
   options.cookie = "MUSIC_U=abc; __csrf=xyz";
-  return config::LibraryConfig{"netease", "netease-main", "网易云", true, 20,
+  return config::LibraryConfig{"netease", "netease-main", "网易云", true,
                                std::move(options)};
 }
 
@@ -100,7 +100,8 @@ config::Config sample_config() {
   config.database.postgres.url = "postgresql://new-host:5432/music";
   config.database.postgres.user = "new-user";
   config.libraries = {local_library(), netease_library()};
-  config.library_priority = {{"metadata", {"local-main", "netease-main"}}};
+  config.library_priority = {
+      {"metadata", {{"local-main", 10}, {"netease-main", 20}}}};
   return config;
 }
 
@@ -158,7 +159,9 @@ TEST(ConfigFileTest, WritesStandardFormatAndPreservesUnknownFields) {
   EXPECT_EQ(root["libraries"][1]["id"].asString(), "netease-main");
   EXPECT_EQ(root["libraries"][1]["cookie"].asString(),
             "MUSIC_U=abc; __csrf=xyz");
-  EXPECT_TRUE(root["library_priority"].isArray());
+  EXPECT_TRUE(root["library_priority"].isObject());
+  EXPECT_EQ(root["library_priority"]["metadata"]["local-main"].asInt(), 10);
+  EXPECT_EQ(root["library_priority"]["metadata"]["netease-main"].asInt(), 20);
 }
 
 TEST(ConfigFileTest, PreservesExistingFileMode) {

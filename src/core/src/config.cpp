@@ -398,9 +398,7 @@ const Config &load(const std::string &file) {
       library.display_name = display_name;
       library.enabled =
           item.isMember("enabled") ? item["enabled"].asBool() : true;
-      library.priority = item.isMember("priority")
-                             ? static_cast<int>(item["priority"].asInt64())
-                             : 0;
+      // 旧字段 libraries[].priority 已废弃：忽略且不报错。
       if (library.enabled) {
         ++enabled_count;
         if (type == "netease") {
@@ -497,39 +495,50 @@ const Config &load(const std::string &file) {
       throw std::runtime_error("libraries 最多只能启用一个 netease 库");
     }
 
-    // 方面优先级：[{ "aspect": "metadata", "priority": ["local-main", ...] }]
+    // 方面优先级：{ "metadata": { "local-main": 10, ... }, ... }
+    // 数字越小越优先；旧数组格式不再兼容。
     if (json.isMember("library_priority")) {
       const auto &lp = json["library_priority"];
-      if (!lp.isArray()) {
-        throw std::runtime_error("library_priority 必须是数组");
+      if (!lp.isObject()) {
+        throw std::runtime_error(
+            "library_priority 必须是对象（aspect -> {library_id: number}）");
       }
       loaded.library_priority.clear();
-      for (const auto &item : lp) {
-        if (!item.isObject()) {
-          throw std::runtime_error(
-              "library_priority 的每一项必须是 {aspect, priority} 对象");
+      for (const std::string &aspect : lp.getMemberNames()) {
+        if (!known_library_aspect(aspect)) {
+          throw std::runtime_error("library_priority 含未知 aspect: " + aspect);
         }
-        LibraryPriorityConfig entry;
-        if (item.isMember("aspect")) {
-          entry.aspect = item["aspect"].asString();
+        const auto &entries = lp[aspect];
+        if (!entries.isObject()) {
+          throw std::runtime_error("library_priority." + aspect +
+                                   " 必须是对象");
         }
-        if (entry.aspect.empty()) {
-          throw std::runtime_error("library_priority 项缺少 aspect");
-        }
-        if (item.isMember("priority")) {
-          const auto &ids = item["priority"];
-          if (!ids.isArray()) {
-            throw std::runtime_error("library_priority.priority 必须是数组: " +
-                                     entry.aspect);
-          }
-          for (const auto &value : ids) {
-            if (value.isString() &&
-                !std::string(value.asString()).empty()) {
-              entry.library_ids.push_back(std::string(value.asString()));
+        auto &target = loaded.library_priority[aspect];
+        for (const std::string &library_id : entries.getMemberNames()) {
+          const auto &value = entries[library_id];
+          std::int64_t number = 0;
+          if (value.isInt64()) {
+            number = value.asInt64();
+          } else if (value.isUInt64()) {
+            const std::uint64_t raw = value.asUInt64();
+            if (raw > static_cast<std::uint64_t>(kMaxLibraryPriority)) {
+              throw std::runtime_error("library_priority." + aspect + "." +
+                                       library_id + " 超出范围 (0-" +
+                                       std::to_string(kMaxLibraryPriority) +
+                                       ")");
             }
+            number = static_cast<std::int64_t>(raw);
+          } else {
+            throw std::runtime_error("library_priority." + aspect + "." +
+                                     library_id + " 必须是整数");
           }
+          if (number < 0 || number > kMaxLibraryPriority) {
+            throw std::runtime_error(
+                "library_priority." + aspect + "." + library_id +
+                " 超出范围 (0-" + std::to_string(kMaxLibraryPriority) + ")");
+          }
+          target[library_id] = static_cast<std::int32_t>(number);
         }
-        loaded.library_priority.push_back(std::move(entry));
       }
     }
   }
@@ -758,27 +767,23 @@ const Config &load(const std::string &file) {
     }
   }
 
-  // 优先级：aspect 非空且不重复；library_ids 必须引用已配置的库，
-  // 允许引用 disabled 的库。未知 aspect 允许，空 library_ids 允许。
+  // 优先级：aspect 必须是已知值；library_ids 必须引用已配置的库，
+  // 允许引用 disabled 的库。
   {
     std::unordered_set<std::string> library_ids;
     for (const auto &library : loaded.libraries) {
       library_ids.insert(library.id);
     }
-    std::unordered_set<std::string> seen_aspects;
-    for (const LibraryPriorityConfig &entry : loaded.library_priority) {
-      if (entry.aspect.empty()) {
-        throw std::runtime_error("library_priority.aspect 不能为空");
+    for (const auto &entry : loaded.library_priority) {
+      if (!known_library_aspect(entry.first)) {
+        throw std::runtime_error("library_priority 含未知 aspect: " +
+                                 entry.first);
       }
-      if (!seen_aspects.insert(entry.aspect).second) {
-        throw std::runtime_error("library_priority.aspect 重复: " +
-                                 entry.aspect);
-      }
-      for (const std::string &id : entry.library_ids) {
-        if (library_ids.count(id) == 0) {
+      for (const auto &number : entry.second) {
+        if (library_ids.count(number.first) == 0) {
           throw std::runtime_error(
-              "library_priority(" + entry.aspect +
-              ") 引用了不存在的库: " + id);
+              "library_priority(" + entry.first +
+              ") 引用了不存在的库: " + number.first);
         }
       }
     }

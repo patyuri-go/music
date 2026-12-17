@@ -1,9 +1,13 @@
 #include "plugin/media/media_library_module.h"
 
+#include "core/config.h"
+
 #include <sol/sol.hpp>
 #include <sol/utility/is_integer.hpp>
 
+#include <cstdint>
 #include <iostream>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -44,8 +48,15 @@ sol::variadic_results register_error(lua_State *L, const std::string &message) {
 } // namespace
 
 MediaLibraryModule::MediaLibraryModule(
-    std::shared_ptr<media_library::LibraryRegistry> registry)
-    : registry_(std::move(registry)) {}
+    std::shared_ptr<media_library::LibraryRegistry> registry,
+    std::shared_ptr<media_library::LibraryPriorityTable> priorities,
+    std::vector<std::string> reserved_library_ids)
+    : registry_(std::move(registry)), priorities_(std::move(priorities)) {
+  reserved_library_ids_.reserve(reserved_library_ids.size());
+  for (std::string &id : reserved_library_ids) {
+    reserved_library_ids_.insert(std::move(id));
+  }
+}
 
 Status MediaLibraryModule::install(const PluginModuleContext &ctx) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -69,8 +80,10 @@ Status MediaLibraryModule::install(const PluginModuleContext &ctx) {
         media_library::ErrorCode::Internal, "host table is not a table"));
   }
 
+  // 按值捕获保留 ID 集合：Lua 回调的生命周期可能跨越模块成员变化。
   host["register_library"] =
-      [raw](sol::this_state ts, sol::variadic_args args)
+      [raw, reserved = reserved_library_ids_](
+          sol::this_state ts, sol::variadic_args args)
       -> sol::variadic_results {
     lua_State *L = ts.lua_state();
     if (raw == nullptr) {
@@ -93,6 +106,9 @@ Status MediaLibraryModule::install(const PluginModuleContext &ctx) {
     if (library_id.empty()) {
       return register_error(L, "register_library.id 不能为空");
     }
+    if (reserved.count(library_id) != 0) {
+      return register_error(L, "库 id 与配置库冲突: " + library_id);
+    }
     for (const auto &pending : raw->pending) {
       if (pending.library_id == library_id) {
         return register_error(L, "重复的库 id: " + library_id);
@@ -105,14 +121,6 @@ Status MediaLibraryModule::install(const PluginModuleContext &ctx) {
       display_name = display_obj.as<std::string>();
     } else if (display_obj.get_type() != sol::type::lua_nil) {
       return register_error(L, "register_library.display_name 必须是字符串");
-    }
-
-    int priority = 0;
-    const sol::object priority_obj = spec.get<sol::object>("priority");
-    if (sol::utility::is_integer(priority_obj)) {
-      priority = static_cast<int>(priority_obj.as<lua_Integer>());
-    } else if (priority_obj.get_type() != sol::type::lua_nil) {
-      return register_error(L, "register_library.priority 必须是整数");
     }
 
     bool has_catalog_read = false;
@@ -264,6 +272,57 @@ Status MediaLibraryModule::install(const PluginModuleContext &ctx) {
                 << library_id << "' 没有声明任何能力\n";
     }
 
+    // 可选数字优先级：{ aspect = number }。校验失败直接拒绝注册，
+    // 已暂存的回调由 callbacks 析构时释放。
+    std::map<std::string, std::int32_t> priorities;
+    const sol::object priorities_obj = spec.get<sol::object>("priorities");
+    if (priorities_obj.get_type() == sol::type::lua_nil) {
+      // 可省略。
+    } else if (priorities_obj.get_type() != sol::type::table) {
+      return register_error(L, "register_library.priorities 必须是表");
+    } else {
+      const sol::table entries = priorities_obj.as<sol::table>();
+      for (const auto &entry : entries) {
+        const sol::object key = entry.first;
+        if (key.get_type() != sol::type::string) {
+          return register_error(
+              L, "register_library.priorities 的 key 必须是 aspect 字符串");
+        }
+        const std::string aspect = key.as<std::string>();
+        if (!config::known_library_aspect(aspect)) {
+          return register_error(L, "priorities 含未知 aspect: " + aspect);
+        }
+        bool supported = false;
+        if (aspect == "metadata") {
+          supported = has_catalog_read;
+        } else if (aspect == "lyrics") {
+          supported = has_lyrics_read;
+        } else if (aspect == "stream") {
+          supported = has_stream_resolve;
+        } else if (aspect == "artwork") {
+          supported = has_artwork_read;
+        } else if (aspect == "search") {
+          supported = has_search;
+        }
+        if (!supported) {
+          return register_error(L, "priorities." + aspect +
+                                         " 需要声明对应能力");
+        }
+        const sol::object value = entry.second;
+        if (!sol::utility::is_integer(value)) {
+          return register_error(
+              L, "priorities." + aspect + " 必须是整数");
+        }
+        const lua_Integer number = value.as<lua_Integer>();
+        if (number < 0 || number > config::kMaxLibraryPriority) {
+          return register_error(
+              L, "priorities." + aspect + " 超出范围 (0-" +
+                     std::to_string(config::kMaxLibraryPriority) + ")");
+        }
+        priorities[aspect] = static_cast<std::int32_t>(number);
+      }
+    }
+
     media_library::CapabilitySet capabilities;
     if (has_catalog_read) {
       media_library::CapabilityState capability;
@@ -318,7 +377,8 @@ Status MediaLibraryModule::install(const PluginModuleContext &ctx) {
     auto instance = std::make_shared<LuaLibrary>(
         library_id, display_name, std::move(capabilities), raw->executor,
         std::move(callbacks));
-    raw->pending.push_back(PendingLibrary{library_id, display_name, priority,
+    raw->pending.push_back(PendingLibrary{library_id, display_name,
+                                          std::move(priorities),
                                           std::move(instance)});
     sol::variadic_results out;
     out.push_back(sol::make_object(L, true));
@@ -369,7 +429,6 @@ Status MediaLibraryModule::commit(const PluginModuleContext &ctx) {
     registration.library_id = library.library_id;
     registration.display_name = library.display_name;
     registration.platform = media_library::PlatformKind::Lua;
-    registration.priority = library.priority;
     registration.enabled = true;
 
     const Status status = registry_->add(library.instance, registration);
@@ -377,11 +436,23 @@ Status MediaLibraryModule::commit(const PluginModuleContext &ctx) {
       for (auto it = added.rbegin(); it != added.rend(); ++it) {
         registry_->remove(*it);
       }
+      if (priorities_ != nullptr) {
+        for (const std::string &library_id : added) {
+          priorities_->remove_plugin(library_id);
+        }
+      }
       return Status::failure(media_library::Error::make(
           status.error().code, "注册库 '" + library.library_id +
                                    "' 失败: " + status.error().message));
     }
     added.push_back(library.library_id);
+    // 注册成功后才写入运行期优先级表。
+    if (priorities_ != nullptr) {
+      for (const auto &priority : library.priorities) {
+        priorities_->set_plugin(priority.first, library.library_id,
+                                priority.second);
+      }
+    }
   }
   state->committed = true;
   return Status::success();
@@ -402,7 +473,12 @@ void MediaLibraryModule::discard(const PluginModuleContext &ctx) noexcept {
       registry_->remove(library.library_id);
     }
   }
-  for (auto &library : state->pending) {
+  if (state->committed) {
+    for (const auto &library : state->pending) {
+      forget_priorities(library);
+    }
+  }
+  for (const auto &library : state->pending) {
     if (library.instance) {
       library.instance->release_callbacks();
     }
@@ -413,8 +489,24 @@ void MediaLibraryModule::discard(const PluginModuleContext &ctx) noexcept {
 
 void MediaLibraryModule::close() noexcept {
   std::lock_guard<std::mutex> lock(mutex_);
+  for (const auto &entry : states_) {
+    if (!entry.second->committed) {
+      continue;
+    }
+    for (const auto &library : entry.second->pending) {
+      forget_priorities(library);
+    }
+  }
   states_.clear();
   registry_.reset();
+}
+
+void MediaLibraryModule::forget_priorities(
+    const PendingLibrary &library) noexcept {
+  if (priorities_ == nullptr) {
+    return;
+  }
+  priorities_->remove_plugin(library.library_id);
 }
 
 } // namespace musicd::plugin

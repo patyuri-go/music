@@ -15,7 +15,7 @@
 namespace media_library {
 
 // 链接级优先级只覆盖“取某一个实体的某个方面”的场景。
-// search 不进入链接 override，它由全局 AggregatePriority 负责。
+// search 不进入链接 override，它由共享的 LibraryOrderResolver 统一排序。
 enum class Aspect { Metadata, Lyrics, Stream, Artwork };
 
 std::string_view aspect_name(Aspect aspect) noexcept;
@@ -53,11 +53,7 @@ struct EntityLinkSummary {
   std::string updated_at;
 };
 
-class BuiltinOrderSource {
-public:
-  virtual ~BuiltinOrderSource() = default;
-  virtual std::vector<std::string> order() const = 0;
-};
+class LibraryOrderResolver;
 
 // 跨库 EntityLink 的存储接口。所有链接句柄都是 SourceRef：
 // 任意一个成员的 SourceRef 都可以定位它所属的链接。
@@ -110,25 +106,14 @@ public:
   virtual Status clear_overrides(const SourceRef &anchor, Aspect aspect,
                                  const CallContext &ctx) = 0;
 
-  // 先取链接 override，再取全局默认，最后取内建顺序。
+  // 先取链接 override，再取全局数字优先级 + 统一兜底顺序。
   // 链接不存在时返回空 vector。
   virtual std::vector<std::string> effective_order(const SourceRef &anchor,
                                                    Aspect aspect) const = 0;
 };
 
-class AspectPriority {
-public:
-  virtual ~AspectPriority() = default;
-  virtual std::vector<std::string> order(Aspect aspect) const = 0;
-  virtual Status set_order(Aspect aspect,
-                           std::vector<std::string> library_ids) = 0;
-};
-
-std::shared_ptr<AspectPriority> make_memory_aspect_priority();
-
 std::shared_ptr<EntityLinkResolver> make_entity_link_resolver(
-    std::shared_ptr<AspectPriority> defaults,
-    std::shared_ptr<BuiltinOrderSource> builtin);
+    std::shared_ptr<LibraryOrderResolver> order);
 
 } // namespace media_library
 

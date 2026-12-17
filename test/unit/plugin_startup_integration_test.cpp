@@ -5,6 +5,7 @@
 // MediaRuntime、Drogon 或真实 HTTP 传输。
 
 #include "media/library.h"
+#include "media/library_priority.h"
 #include "media/registry.h"
 #include "plugin/http/http_module.h"
 #include "plugin/media/media_library_module.h"
@@ -103,7 +104,7 @@ function setup(host, settings)
   local ok, err = host.register_library({
     id = "lua-integration",
     display_name = "Lua Integration",
-    priority = 3,
+    priorities = { metadata = 3 },
     capabilities = { "catalog_read" },
     get_tracks = get_tracks,
     get_album = get_album,
@@ -184,9 +185,11 @@ TEST(PluginStartupIntegrationTest, InjectsHttpAndRegistersMediaLibrary) {
   auto registry = media_library::make_library_registry();
   ASSERT_TRUE(registry != nullptr);
 
+  auto priorities = std::make_shared<media_library::LibraryPriorityTable>();
   PluginHostOptions options;
   options.plugins_dir = tree.path();
-  options.modules.push_back(std::make_shared<MediaLibraryModule>(registry));
+  options.modules.push_back(
+      std::make_shared<MediaLibraryModule>(registry, priorities));
   options.modules.push_back(std::make_shared<HttpModule>());
 
   PluginHost host(std::move(options));
@@ -201,8 +204,8 @@ TEST(PluginStartupIntegrationTest, InjectsHttpAndRegistersMediaLibrary) {
   ASSERT_TRUE(registration.has_value());
   EXPECT_EQ(registration->display_name, "Lua Integration");
   EXPECT_EQ(registration->platform, PlatformKind::Lua);
-  EXPECT_EQ(registration->priority, 3);
   EXPECT_TRUE(registration->enabled);
+  EXPECT_EQ(priorities->value("metadata", "lua-integration"), 3);
 
   const auto capabilities = registry->capabilities("lua-integration");
   ASSERT_TRUE(capabilities.has_value());

@@ -559,7 +559,6 @@ http_server::ResponsePtr libraries(const http_server::RequestPtr &) {
     entry["library_id"] = view.library_id;
     entry["display_name"] = view.display_name;
     entry["platform"] = std::string(platform_kind_name(view.platform));
-    entry["priority"] = view.priority;
     entry["enabled"] = view.enabled;
     entry["health"] = std::string(health_state_name(view.health));
     if (view.health_reason.has_value()) {

@@ -88,9 +88,9 @@ if [[ $SOURCE_CONFIG_MISSING -eq 1 ]]; then
     "revalidate_queue_capacity": 256,
     "gc_interval_seconds": 3600
   },
-  "library_priority": [
-    { "aspect": "stream", "priority": ["netease-main", "local-main"] }
-  ]
+  "library_priority": {
+    "stream": { "netease-main": 10, "local-main": 20 }
+  }
 }
 JSON
 fi

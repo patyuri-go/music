@@ -178,6 +178,7 @@ musicd_component(media media
   ./src/media/src/source_ref.cpp
   ./src/media/src/lyrics_ttml.cpp
   ./src/media/src/amll_ttml.cpp
+  ./src/media/src/library_priority.cpp
 )
 target_link_libraries(media
   PUBLIC musicd::core musicd::io
@@ -231,6 +232,7 @@ target_link_libraries(providers_netease
 musicd_component(routing routing
   ./src/routing/src/aspect.cpp
   ./src/routing/src/entity_link.cpp
+  ./src/routing/src/library_order.cpp
   ./src/routing/src/router.cpp
   ./src/routing/src/media_router.cpp
   ./src/routing/src/artwork.cpp

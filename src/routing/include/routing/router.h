@@ -3,6 +3,7 @@
 
 #include "media/domain.h"
 #include "routing/entity_link.h"
+#include "routing/library_order.h"
 #include "core/error.h"
 #include "media/library.h"
 #include "media/registry.h"
@@ -41,18 +42,8 @@ struct SourceStatus {
   std::int64_t elapsed_ms = 0;
 };
 
-// 5.3.9 聚合优先级：多个库的结果集怎么分层、怎么排、怎么消费。
-// 与 5.3.3 的方面优先级是两套独立配置，不要混用。
-class AggregatePriority {
-public:
-  virtual ~AggregatePriority() = default;
-
-  virtual std::vector<std::string> order() const = 0;
-  virtual Status set_order(std::vector<std::string> library_ids) = 0;
-  virtual std::uint64_t revision() const = 0;
-};
-
-std::shared_ptr<AggregatePriority> make_memory_aggregate_priority();
+// 5.3.9 聚合优先级：多源搜索结果的分层顺序由 LibraryOrderResolver 统一提供，
+// 不再单独维护 AggregatePriority。
 
 // 一次多源尝试的记录（5.3.3「记录来源与回退原因」）。
 struct AspectAttempt {
@@ -101,8 +92,7 @@ class Router final : public AspectRouter, public AggregateRouter {
 public:
   Router(std::shared_ptr<LibraryRegistry> registry,
          std::shared_ptr<EntityLinkResolver> links,
-         std::shared_ptr<AspectPriority> aspect_priority,
-         std::shared_ptr<AggregatePriority> aggregate_priority);
+         std::shared_ptr<LibraryOrderResolver> order);
   ~Router() override = default;
 
   // ---- 5.3.2 单源路由 ---------------------------------------------------
@@ -206,19 +196,13 @@ private:
 
   std::shared_ptr<LibraryRegistry> registry_;
   std::shared_ptr<EntityLinkResolver> links_;
-  std::shared_ptr<AspectPriority> aspect_priority_;
-  std::shared_ptr<AggregatePriority> aggregate_priority_;
+  std::shared_ptr<LibraryOrderResolver> order_;
 };
 
 std::shared_ptr<Router>
 make_router(std::shared_ptr<LibraryRegistry> registry,
             std::shared_ptr<EntityLinkResolver> links,
-            std::shared_ptr<AspectPriority> aspect_priority,
-            std::shared_ptr<AggregatePriority> aggregate_priority);
-
-// 内建兜底顺序（三级回落的第 3 级）：本地库优先，其余按注册项 priority。
-std::shared_ptr<BuiltinOrderSource>
-make_registry_builtin_order(std::shared_ptr<LibraryRegistry> registry);
+            std::shared_ptr<LibraryOrderResolver> order);
 
 } // namespace media_library
 

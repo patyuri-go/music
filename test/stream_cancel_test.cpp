@@ -185,6 +185,8 @@ int main(int argc, char **argv) {
   check(health.status == 200,
         "GET /api/v1/libraries -> 200（实际 " +
             std::to_string(health.status) + "）");
+  check(health.body.find("\"priority\"") == std::string::npos,
+        "/api/v1/libraries 不再输出 priority 字段");
 
   std::cout << "\n结果: PASS=" << g_pass << " FAIL=" << g_fail << "\n";
   return g_fail == 0 ? 0 : 1;

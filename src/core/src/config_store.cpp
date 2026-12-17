@@ -114,27 +114,30 @@ musicd::Status validate_libraries(const LibrariesConfig &libraries) {
 }
 
 musicd::Status
-validate_priority(const std::vector<LibraryPriorityConfig> &priorities,
+validate_priority(const LibraryPriorityMap &priorities,
                   const LibrariesConfig &libraries) {
   std::unordered_set<std::string> library_ids;
   for (const auto &library : libraries) {
     library_ids.insert(library.id);
   }
 
-  std::unordered_set<std::string> aspects;
-  for (std::size_t i = 0; i < priorities.size(); ++i) {
-    const auto &priority = priorities[i];
-    const std::string where = "library_priority[" + std::to_string(i) + "]";
-
-    if (priority.aspect.empty()) {
-      return invalid(where + ".aspect 不能为空");
+  for (const auto &aspect : priorities) {
+    if (!known_library_aspect(aspect.first)) {
+      return invalid("library_priority 含未知 aspect: " + aspect.first);
     }
-    if (!aspects.insert(priority.aspect).second) {
-      return invalid(where + ".aspect 重复: " + priority.aspect);
-    }
-    for (const auto &library_id : priority.library_ids) {
-      if (library_ids.count(library_id) == 0) {
-        return invalid(where + ".library_ids 引用了不存在的库: " + library_id);
+    for (const auto &entry : aspect.second) {
+      if (entry.first.empty()) {
+        return invalid("library_priority(" + aspect.first +
+                       ") 的 library_id 不能为空");
+      }
+      if (library_ids.count(entry.first) == 0) {
+        return invalid("library_priority(" + aspect.first +
+                       ") 引用了不存在的库: " + entry.first);
+      }
+      if (entry.second < 0 || entry.second > kMaxLibraryPriority) {
+        return invalid("library_priority(" + aspect.first + ")." +
+                       entry.first + " 超出范围 (0-" +
+                       std::to_string(kMaxLibraryPriority) + ")");
       }
     }
   }
@@ -203,21 +206,28 @@ const NeteaseConfig *enabled_netease(const Config &config) {
   return nullptr;
 }
 
-// 删掉优先级里指向已不存在库的 id，其余顺序保持不变。
-void prune_priority(std::vector<LibraryPriorityConfig> &priorities,
+// 删掉优先级里指向已不存在库的 id；裁剪后为空的 aspect 一并删除。
+void prune_priority(LibraryPriorityMap &priorities,
                     const LibrariesConfig &libraries) {
   std::unordered_set<std::string> library_ids;
   for (const auto &library : libraries) {
     library_ids.insert(library.id);
   }
 
-  for (auto &priority : priorities) {
-    auto &ids = priority.library_ids;
-    ids.erase(std::remove_if(ids.begin(), ids.end(),
-                             [&](const std::string &id) {
-                               return library_ids.count(id) == 0;
-                             }),
-              ids.end());
+  for (auto aspect = priorities.begin(); aspect != priorities.end();) {
+    auto &entries = aspect->second;
+    for (auto it = entries.begin(); it != entries.end();) {
+      if (library_ids.count(it->first) == 0) {
+        it = entries.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    if (entries.empty()) {
+      aspect = priorities.erase(aspect);
+    } else {
+      ++aspect;
+    }
   }
 }
 
@@ -230,7 +240,8 @@ class InMemoryConfigStore final : public IConfigReader,
                                   public INeteaseConfig {
 public:
   InMemoryConfigStore(Config initial,
-                      std::shared_ptr<IConfigPersister> persister);
+                      std::shared_ptr<IConfigPersister> persister,
+                      ConfigObserver observer);
 
   std::shared_ptr<const Config> snapshot() const override;
   musicd::Status apply(Config next) override;
@@ -241,8 +252,8 @@ public:
   LibrariesConfig libraries() const override;
   musicd::Status apply(const LibrariesConfig &next) override;
 
-  std::vector<LibraryPriorityConfig> library_priority() const override;
-  musicd::Status apply(const std::vector<LibraryPriorityConfig> &next) override;
+  LibraryPriorityMap library_priority() const override;
+  musicd::Status apply(const LibraryPriorityMap &next) override;
 
   musicd::Result<NeteaseConfig> get() const override;
   musicd::Result<bool>
@@ -250,14 +261,18 @@ public:
   musicd::Status save() const override;
 
 private:
+  void notify(const std::shared_ptr<const Config> &snapshot) const;
+
   mutable std::mutex mutex_;
   std::shared_ptr<const Config> current_;
   std::shared_ptr<IConfigPersister> persister_;
+  ConfigObserver observer_;
 };
 
 InMemoryConfigStore::InMemoryConfigStore(
-    Config initial, std::shared_ptr<IConfigPersister> persister)
-    : persister_(std::move(persister)) {
+    Config initial, std::shared_ptr<IConfigPersister> persister,
+    ConfigObserver observer)
+    : persister_(std::move(persister)), observer_(std::move(observer)) {
   auto status = validate_libraries(initial.libraries);
   if (!status.ok()) {
     throw std::invalid_argument(status.error().message);
@@ -294,9 +309,14 @@ musicd::Status InMemoryConfigStore::apply(Config next) {
     return status;
   }
 
-  std::lock_guard<std::mutex> lock(mutex_);
-  sync_library_options(next);
-  current_ = std::make_shared<const Config>(std::move(next));
+  std::shared_ptr<const Config> snapshot;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    sync_library_options(next);
+    current_ = std::make_shared<const Config>(std::move(next));
+    snapshot = current_;
+  }
+  notify(snapshot);
   return musicd::Status::success();
 }
 
@@ -311,10 +331,15 @@ musicd::Status InMemoryConfigStore::apply(const PlaylistCacheConfig &next) {
     return status;
   }
 
-  std::lock_guard<std::mutex> lock(mutex_);
-  Config copy = *current_;
-  copy.playlist_cache = next;
-  current_ = std::make_shared<const Config>(std::move(copy));
+  std::shared_ptr<const Config> snapshot;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Config copy = *current_;
+    copy.playlist_cache = next;
+    current_ = std::make_shared<const Config>(std::move(copy));
+    snapshot = current_;
+  }
+  notify(snapshot);
   return musicd::Status::success();
 }
 
@@ -329,32 +354,48 @@ musicd::Status InMemoryConfigStore::apply(const LibrariesConfig &next) {
     return status;
   }
 
-  std::lock_guard<std::mutex> lock(mutex_);
-  Config copy = *current_;
-  copy.libraries = next;
-  prune_priority(copy.library_priority, copy.libraries);
-  sync_library_options(copy);
-  current_ = std::make_shared<const Config>(std::move(copy));
+  std::shared_ptr<const Config> snapshot;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Config copy = *current_;
+    copy.libraries = next;
+    prune_priority(copy.library_priority, copy.libraries);
+    sync_library_options(copy);
+    current_ = std::make_shared<const Config>(std::move(copy));
+    snapshot = current_;
+  }
+  notify(snapshot);
   return musicd::Status::success();
 }
 
-std::vector<LibraryPriorityConfig> InMemoryConfigStore::library_priority() const {
+LibraryPriorityMap InMemoryConfigStore::library_priority() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return current_->library_priority;
 }
 
 musicd::Status
-InMemoryConfigStore::apply(const std::vector<LibraryPriorityConfig> &next) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  auto status = validate_priority(next, current_->libraries);
-  if (!status.ok()) {
-    return status;
+InMemoryConfigStore::apply(const LibraryPriorityMap &next) {
+  std::shared_ptr<const Config> snapshot;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto status = validate_priority(next, current_->libraries);
+    if (!status.ok()) {
+      return status;
+    }
+    Config copy = *current_;
+    copy.library_priority = next;
+    current_ = std::make_shared<const Config>(std::move(copy));
+    snapshot = current_;
   }
-
-  Config copy = *current_;
-  copy.library_priority = next;
-  current_ = std::make_shared<const Config>(std::move(copy));
+  notify(snapshot);
   return musicd::Status::success();
+}
+
+void InMemoryConfigStore::notify(
+    const std::shared_ptr<const Config> &snapshot) const {
+  if (observer_ && snapshot != nullptr) {
+    observer_(*snapshot);
+  }
 }
 
 musicd::Result<NeteaseConfig> InMemoryConfigStore::get() const {
@@ -374,50 +415,55 @@ InMemoryConfigStore::update(std::function<void(NeteaseConfig &)> mutate) {
         musicd::ErrorCode::InvalidRequest, "网易云配置更新回调不能为空"));
   }
 
-  std::lock_guard<std::mutex> lock(mutex_);
-  Config next = *current_;
-  NeteaseConfig *config = enabled_netease(next);
-  if (config == nullptr) {
-    return musicd::Result<bool>::failure(musicd::Error::make(
-        musicd::ErrorCode::NotFound, "没有启用的网易云媒体库"));
-  }
+  std::shared_ptr<const Config> snapshot;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Config next = *current_;
+    NeteaseConfig *config = enabled_netease(next);
+    if (config == nullptr) {
+      return musicd::Result<bool>::failure(musicd::Error::make(
+          musicd::ErrorCode::NotFound, "没有启用的网易云媒体库"));
+    }
 
-  NeteaseConfig before = *config;
-  try {
-    mutate(*config);
-  } catch (const std::exception &error) {
-    return musicd::Result<bool>::failure(musicd::Error::make(
-        musicd::ErrorCode::Internal,
-        std::string("网易云配置更新失败: ") + error.what()));
-  } catch (...) {
-    return musicd::Result<bool>::failure(musicd::Error::make(
-        musicd::ErrorCode::Internal, "网易云配置更新失败"));
-  }
+    NeteaseConfig before = *config;
+    try {
+      mutate(*config);
+    } catch (const std::exception &error) {
+      return musicd::Result<bool>::failure(musicd::Error::make(
+          musicd::ErrorCode::Internal,
+          std::string("网易云配置更新失败: ") + error.what()));
+    } catch (...) {
+      return musicd::Result<bool>::failure(musicd::Error::make(
+          musicd::ErrorCode::Internal, "网易云配置更新失败"));
+    }
 
-  if (config->id != before.id || config->enabled != before.enabled) {
-    return musicd::Result<bool>::failure(musicd::Error::make(
-        musicd::ErrorCode::InvalidRequest,
-        "网易云配置更新不允许修改 id / enabled"));
-  }
-  if (same_netease(before, *config)) {
-    return musicd::Result<bool>::success(false);
-  }
+    if (config->id != before.id || config->enabled != before.enabled) {
+      return musicd::Result<bool>::failure(musicd::Error::make(
+          musicd::ErrorCode::InvalidRequest,
+          "网易云配置更新不允许修改 id / enabled"));
+    }
+    if (same_netease(before, *config)) {
+      return musicd::Result<bool>::success(false);
+    }
 
-  auto status = validate_libraries(next.libraries);
-  if (!status.ok()) {
-    return musicd::Result<bool>::failure(status.error());
-  }
-  status = validate_priority(next.library_priority, next.libraries);
-  if (!status.ok()) {
-    return musicd::Result<bool>::failure(status.error());
-  }
-  status = validate_playlist_cache(next.playlist_cache);
-  if (!status.ok()) {
-    return musicd::Result<bool>::failure(status.error());
-  }
+    auto status = validate_libraries(next.libraries);
+    if (!status.ok()) {
+      return musicd::Result<bool>::failure(status.error());
+    }
+    status = validate_priority(next.library_priority, next.libraries);
+    if (!status.ok()) {
+      return musicd::Result<bool>::failure(status.error());
+    }
+    status = validate_playlist_cache(next.playlist_cache);
+    if (!status.ok()) {
+      return musicd::Result<bool>::failure(status.error());
+    }
 
-  sync_library_options(next);
-  current_ = std::make_shared<const Config>(std::move(next));
+    sync_library_options(next);
+    current_ = std::make_shared<const Config>(std::move(next));
+    snapshot = current_;
+  }
+  notify(snapshot);
   return musicd::Result<bool>::success(true);
 }
 
@@ -441,9 +487,10 @@ musicd::Status InMemoryConfigStore::save() const {
 } // namespace
 
 ConfigStore make_config_store(Config initial,
-                              std::shared_ptr<IConfigPersister> persister) {
-  auto impl = std::make_shared<InMemoryConfigStore>(std::move(initial),
-                                                    std::move(persister));
+                              std::shared_ptr<IConfigPersister> persister,
+                              ConfigObserver observer) {
+  auto impl = std::make_shared<InMemoryConfigStore>(
+      std::move(initial), std::move(persister), std::move(observer));
   return ConfigStore{impl, impl, impl, impl, impl, impl};
 }
 

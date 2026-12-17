@@ -541,18 +541,25 @@ int main(int argc, char *argv[]) {
 
   const auto &cfg = config::get();
 
+  // 数字优先级表的唯一实例：配置观察器写配置层，插件模块写插件层，
+  // MediaRuntime 与 Router/EntityLinkResolver 读取。
+  auto priority_table = std::make_shared<media_library::LibraryPriorityTable>();
+  priority_table->replace_config(cfg.library_priority);
+
   config::ConfigStore config_store;
   try {
     auto persister =
         std::make_shared<config::FileConfigPersister>(config_file);
-    config_store = config::make_config_store(cfg, std::move(persister));
+    config_store = config::make_config_store(
+        cfg, std::move(persister),
+        [priority_table](const config::Config &next) {
+          priority_table->replace_config(next.library_priority);
+        });
   } catch (const std::exception &e) {
     std::cerr << "[fatal] 配置存储初始化失败: " << e.what() << std::endl;
     return 1;
   }
   const config::LibrariesConfig libraries = config_store.libraries->libraries();
-  const std::vector<config::LibraryPriorityConfig> library_priority =
-      config_store.priority->library_priority();
 
   const config::LibraryConfig *local_library = nullptr;
   for (const auto &library : libraries) {
@@ -622,7 +629,7 @@ int main(int argc, char *argv[]) {
   cache_options.gc_interval_seconds = cfg.image_cache.gc_interval_seconds;
 
   auto built = media_library::build_media_runtime_options(
-      libraries, library_priority, cache_options);
+      libraries, cache_options);
   if (!built.ok()) {
     std::cerr << "[fatal] 媒体库配置无效: " << built.error().message
               << std::endl;
@@ -632,6 +639,7 @@ int main(int argc, char *argv[]) {
       std::move(built).value();
   runtime_options.netease_config = config_store.netease;
   runtime_options.storage = std::move(storage_reader);
+  runtime_options.priorities = priority_table;
 
   std::unique_ptr<media_library::MediaRuntime> media_runtime;
   try {
@@ -666,9 +674,15 @@ int main(int argc, char *argv[]) {
         plugin_options.plugins_dir = plugins_dir;
         plugin_options.strict = cfg.strict_plugins;
         plugin_options.fail_if_all_failed = false;
+        std::vector<std::string> reserved_library_ids;
+        reserved_library_ids.reserve(libraries.size());
+        for (const config::LibraryConfig &library : libraries) {
+          reserved_library_ids.push_back(library.id);
+        }
         plugin_options.modules.push_back(
             std::make_shared<musicd::plugin::MediaLibraryModule>(
-                std::move(registry)));
+                std::move(registry), priority_table,
+                std::move(reserved_library_ids)));
         plugin_options.modules.push_back(
             std::make_shared<musicd::plugin::HttpModule>());
         plugin_options.modules.push_back(

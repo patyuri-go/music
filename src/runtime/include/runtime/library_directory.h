@@ -18,7 +18,6 @@ struct LibraryView {
   std::string library_id;
   std::string display_name;
   PlatformKind platform = PlatformKind::Local;
-  int priority = 0;
   bool enabled = true;
   HealthState health = HealthState::Ok;
   std::optional<ErrorCode> health_reason;

@@ -26,7 +26,6 @@ namespace {
 using media_library::Album;
 using media_library::Artist;
 using media_library::Aspect;
-using media_library::AspectPriority;
 using media_library::CallContext;
 using media_library::CapabilityId;
 using media_library::CapabilitySet;
@@ -46,7 +45,6 @@ using media_library::LinkOverrides;
 using media_library::LinkedRef;
 using media_library::make_library_registry;
 using media_library::make_media_router;
-using media_library::make_memory_aggregate_priority;
 using media_library::make_router;
 using media_library::Page;
 using media_library::PageRequest;
@@ -176,14 +174,6 @@ public:
   }
 };
 
-class NullAspectPriority final : public AspectPriority {
-public:
-  std::vector<std::string> order(Aspect) const override { return {}; }
-  Status set_order(Aspect, std::vector<std::string>) override {
-    return Status::success();
-  }
-};
-
 TrackRef trackRef(const std::string &library_id, const std::string &entity_id) {
   return TrackRef{library_id, EntityType::Track, entity_id};
 }
@@ -216,9 +206,7 @@ struct Env {
   std::shared_ptr<Router> router;
 
   void build() {
-    router = make_router(registry, std::make_shared<NullLinks>(),
-                         std::make_shared<NullAspectPriority>(),
-                         make_memory_aggregate_priority());
+    router = make_router(registry, std::make_shared<NullLinks>(), nullptr);
   }
 };
 

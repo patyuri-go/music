@@ -36,7 +36,9 @@ add_executable(unit_tests
   ./metadata_cache_test.cpp
   ./config_store_test.cpp
   ./config_file_test.cpp
+  ./config_priority_test.cpp
   ./config_plugins_test.cpp
+  ./library_order_test.cpp
   ./cookie_test.cpp
   ./netease_cookie_test.cpp
   ./netease_playlist_write_test.cpp

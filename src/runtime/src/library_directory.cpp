@@ -12,7 +12,6 @@ LibraryView view_of(const LibraryRegistration &registration,
   view.library_id = registration.library_id;
   view.display_name = registration.display_name;
   view.platform = registration.platform;
-  view.priority = registration.priority;
   view.enabled = registration.enabled;
   view.health = health.state;
   view.health_reason = health.reason;

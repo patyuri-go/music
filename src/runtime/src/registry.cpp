@@ -239,6 +239,38 @@ public:
     return result;
   }
 
+  std::vector<std::string> fallback_order() const override {
+    std::shared_lock lock(mutex_);
+    std::vector<const Entry *> picked;
+    picked.reserve(entries_.size());
+    for (const auto &pair : entries_) {
+      picked.push_back(&pair.second);
+    }
+    std::sort(picked.begin(), picked.end(), [](const Entry *a, const Entry *b) {
+      const int rank_a = health_rank(a->health.state);
+      const int rank_b = health_rank(b->health.state);
+      if (rank_a != rank_b) {
+        return rank_a < rank_b;
+      }
+      const bool local_a = a->registration.platform == PlatformKind::Local;
+      const bool local_b = b->registration.platform == PlatformKind::Local;
+      if (local_a != local_b) {
+        return local_a;
+      }
+      if (a->registration_order != b->registration_order) {
+        return a->registration_order < b->registration_order;
+      }
+      return a->registration.library_id < b->registration.library_id;
+    });
+
+    std::vector<std::string> result;
+    result.reserve(picked.size());
+    for (const Entry *entry : picked) {
+      result.push_back(entry->registration.library_id);
+    }
+    return result;
+  }
+
   std::vector<LibraryRegistration>
   candidates(CapabilityId capability, bool require_available) const override {
     std::shared_lock lock(mutex_);
@@ -275,7 +307,7 @@ public:
       picked.push_back(entry.registration.library_id);
     }
 
-    // 5.2.5 排序信号：健康状态 > priority 降序 > 本地优先 > 稳定决胜项。
+    // 5.2.5 排序信号：健康状态 > 本地优先 > 稳定决胜项。
     const auto &entries = entries_;
     std::sort(picked.begin(), picked.end(),
               [&entries](const std::string &id_a, const std::string &id_b) {
@@ -285,9 +317,6 @@ public:
                 const int rank_b = health_rank(b.health.state);
                 if (rank_a != rank_b) {
                   return rank_a < rank_b;
-                }
-                if (a.registration.priority != b.registration.priority) {
-                  return a.registration.priority > b.registration.priority;
                 }
                 const bool local_a =
                     a.registration.platform == PlatformKind::Local;

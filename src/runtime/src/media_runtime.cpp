@@ -15,7 +15,6 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
-#include <unordered_set>
 #include <utility>
 
 namespace media_library {
@@ -27,9 +26,9 @@ struct RuntimeState {
   std::shared_ptr<musicd::ITaskPool> metadata_validator_pool;
   std::shared_ptr<IMetadataCache> metadata_cache;
   std::shared_ptr<LibraryRegistry> registry;
-  std::shared_ptr<AspectPriority> aspect_priority;
+  std::shared_ptr<LibraryPriorityTable> priorities;
+  std::shared_ptr<LibraryOrderResolver> order;
   std::shared_ptr<EntityLinkResolver> links;
-  std::shared_ptr<AggregatePriority> aggregate_priority;
   std::shared_ptr<Router> router;
   std::shared_ptr<MediaRouter> media_router;
   std::shared_ptr<IPlaylistDirectory> playlist_directory;
@@ -135,7 +134,6 @@ create_netease_library(
 
 Result<MediaRuntimeOptions> build_media_runtime_options(
     const config::LibrariesConfig &libraries,
-    const std::vector<config::LibraryPriorityConfig> &priority,
     const CacheLibraryOptions &cache) {
   auto invalid = [](const std::string &message) {
     return Result<MediaRuntimeOptions>::failure(
@@ -152,7 +150,6 @@ Result<MediaRuntimeOptions> build_media_runtime_options(
   std::size_t local_count = 0;
   std::size_t enabled_count = 0;
   std::size_t enabled_netease_count = 0;
-  std::unordered_set<std::string> enabled_ids;
 
   for (std::size_t i = 0; i < libraries.size(); ++i) {
     const config::LibraryConfig &library = libraries[i];
@@ -174,7 +171,6 @@ Result<MediaRuntimeOptions> build_media_runtime_options(
     }
 
     ++enabled_count;
-    enabled_ids.insert(library.id);
 
     LibrarySetup setup;
     setup.spec.library_id = library.id;
@@ -189,7 +185,6 @@ Result<MediaRuntimeOptions> build_media_runtime_options(
       }
       setup.spec.platform = PlatformKind::Local;
       setup.spec.options_json = local->options_json;
-      setup.spec.priority = library.priority == 0 ? 100 : library.priority;
     } else if (library.type == "netease") {
       const auto *netease =
           std::get_if<config::NeteaseConfig>(&library.options);
@@ -203,7 +198,6 @@ Result<MediaRuntimeOptions> build_media_runtime_options(
       ++enabled_netease_count;
       setup.spec.platform = PlatformKind::NetEase;
       setup.spec.options_json = netease->options_json;
-      setup.spec.priority = library.priority == 0 ? 50 : library.priority;
       setup.limits.max_concurrency = netease->max_concurrency;
       setup.limits.default_timeout_ms = netease->timeout_ms;
     } else {
@@ -221,24 +215,6 @@ Result<MediaRuntimeOptions> build_media_runtime_options(
   }
   if (enabled_netease_count > 1) {
     return invalid("最多只能启用一个网易云库");
-  }
-
-  for (const config::LibraryPriorityConfig &entry : priority) {
-    if (entry.aspect.empty()) {
-      return invalid("library_priority.aspect 不能为空");
-    }
-
-    PriorityOrder order;
-    order.aspect = entry.aspect;
-    for (const std::string &id : entry.library_ids) {
-      if (enabled_ids.find(id) != enabled_ids.end()) {
-        order.library_ids.push_back(id);
-      }
-    }
-    // 全部引用都被禁用时保留内建顺序，不写入空顺序。
-    if (!order.library_ids.empty()) {
-      options.orders.push_back(std::move(order));
-    }
   }
 
   return Result<MediaRuntimeOptions>::success(std::move(options));
@@ -327,7 +303,6 @@ MediaRuntime::MediaRuntime(const MediaRuntimeOptions &options) {
       registration.display_name =
           spec.display_name.empty() ? spec.library_id : spec.display_name;
       registration.platform = spec.platform;
-      registration.priority = spec.priority;
       registration.enabled = setup.enabled;
       registration.limits = setup.limits;
       registration.initial_health = setup.initial_health;
@@ -353,50 +328,14 @@ MediaRuntime::MediaRuntime(const MediaRuntimeOptions &options) {
       }
     }
 
-    // 方面优先级：留空即三层回落的内建顺序（本地优先，其次注册项 priority）。
-    next->aspect_priority = make_memory_aspect_priority();
-    // 内建兜底顺序从注册表现读，避免两处各存一份库清单。
-    next->links = make_entity_link_resolver(
-        next->aspect_priority, make_registry_builtin_order(next->registry));
-    next->aggregate_priority = make_memory_aggregate_priority();
-    // 配置里的 library_priority 是优先级唯一出口：每个 aspect 一条顺序。
-    // 未注册的 id 只警告不报错：被关闭的库（如 netease.enabled=false）留在
-    // 配置里是正常情况。
-    for (const PriorityOrder &order : options.orders) {
-      for (const std::string &id : order.library_ids) {
-        if (next->registry->library(id) == nullptr) {
-          std::cerr << "[media] library_priority(" << order.aspect
-                    << ") 引用了未注册的库: " << id << std::endl;
-        }
-      }
-      if (order.aspect == "search") {
-        const Status ordered =
-            next->aggregate_priority->set_order(order.library_ids);
-        if (!ordered.ok()) {
-          throw std::runtime_error(
-              "MediaRuntime: search priority: " +
-              std::string(error_code_name(ordered.error().code)) + " " +
-              ordered.error().message);
-        }
-        continue;
-      }
-      const std::optional<Aspect> aspect = parse_aspect(order.aspect);
-      if (!aspect.has_value()) {
-        std::cerr << "[media] library_priority.aspect 未知: " << order.aspect
-                  << std::endl;
-        continue;
-      }
-      const Status ordered =
-          next->aspect_priority->set_order(*aspect, order.library_ids);
-      if (!ordered.ok()) {
-        throw std::runtime_error(
-            "MediaRuntime: " + order.aspect + " priority: " +
-            std::string(error_code_name(ordered.error().code)) + " " +
-            ordered.error().message);
-      }
-    }
-    next->router = make_router(next->registry, next->links,
-                               next->aspect_priority, next->aggregate_priority);
+    // 统一排序：数字优先级表 + registry 健康状态 + 兜底顺序。
+    // 表的配置层由组合根的配置观察回调同步，这里只负责装配。
+    next->priorities = options.priorities != nullptr
+                           ? options.priorities
+                           : std::make_shared<LibraryPriorityTable>();
+    next->order = make_library_order_resolver(next->registry, next->priorities);
+    next->links = make_entity_link_resolver(next->order);
+    next->router = make_router(next->registry, next->links, next->order);
     next->media_router = make_media_router(next->router);
     auto playlist_store = playlist::make_json_playlist_store();
     playlist_store->load();
@@ -473,6 +412,12 @@ std::shared_ptr<IPlaylistDirectory> playlist_directory_ptr() noexcept {
 std::shared_ptr<LibraryRegistry> library_registry_ptr() noexcept {
   std::lock_guard<std::mutex> lock(mutex());
   return runtime_state() == nullptr ? nullptr : runtime_state()->registry;
+}
+
+std::shared_ptr<LibraryPriorityTable>
+library_priority_table_ptr() noexcept {
+  std::lock_guard<std::mutex> lock(mutex());
+  return runtime_state() == nullptr ? nullptr : runtime_state()->priorities;
 }
 
 std::shared_ptr<EntityLinkResolver> entity_links_ptr() noexcept {

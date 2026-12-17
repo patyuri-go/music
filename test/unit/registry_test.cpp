@@ -82,7 +82,6 @@ TEST(RegistryTest, AddThenFindReturnsRegistration) {
   LibraryRegistration registration = registrationFor("lib-a");
   registration.display_name = "Library A";
   registration.platform = PlatformKind::WebDav;
-  registration.priority = 7;
   registration.enabled = false;
   ASSERT_TRUE(registry->add(library, registration).ok());
 
@@ -91,7 +90,6 @@ TEST(RegistryTest, AddThenFindReturnsRegistration) {
   EXPECT_EQ(found->library_id, "lib-a");
   EXPECT_EQ(found->display_name, "Library A");
   EXPECT_EQ(found->platform, PlatformKind::WebDav);
-  EXPECT_EQ(found->priority, 7);
   EXPECT_FALSE(found->enabled);
 }
 

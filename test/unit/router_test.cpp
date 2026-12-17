@@ -4,7 +4,7 @@
 // 等整套接口，和本层关心的「候选生成 + 优先级 + 回退」没有关系。
 //
 // 不读 config.json、不连数据库、不访问网络：registry 用内存实现，
-// EntityLinkResolver 与 AspectPriority 用下面的假实现。
+// EntityLinkResolver 用下面的假实现；搜索分层用真实的 LibraryOrderResolver。
 
 #include "core/error.h"
 #include "media/library.h"
@@ -29,7 +29,6 @@ using media_library::ArtworkBytes;
 using media_library::ArtworkProvider;
 using media_library::ArtworkRef;
 using media_library::Aspect;
-using media_library::AspectPriority;
 using media_library::CallContext;
 using media_library::capability_name;
 using media_library::CapabilityId;
@@ -48,7 +47,6 @@ using media_library::LibraryRegistry;
 using media_library::LinkOverrides;
 using media_library::LinkedRef;
 using media_library::make_library_registry;
-using media_library::make_memory_aggregate_priority;
 using media_library::make_router;
 using media_library::Page;
 using media_library::PageRequest;
@@ -280,15 +278,6 @@ public:
   }
 };
 
-// AspectPriority 用不到：候选顺序由链接的 effective_order 决定。
-class FakeAspectPriority final : public AspectPriority {
-public:
-  std::vector<std::string> order(Aspect) const override { return {}; }
-  Status set_order(Aspect, std::vector<std::string>) override {
-    return Status::success();
-  }
-};
-
 // ---- 装配辅助 -------------------------------------------------------------
 
 TrackRef trackRef(const std::string &library_id, const std::string &entity_id) {
@@ -340,8 +329,7 @@ struct Env {
   std::shared_ptr<Router> router;
 
   void build() {
-    router = make_router(registry, links, std::make_shared<FakeAspectPriority>(),
-                         make_memory_aggregate_priority());
+    router = make_router(registry, links, nullptr);
   }
 };
 

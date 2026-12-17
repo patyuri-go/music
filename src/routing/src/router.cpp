@@ -5,7 +5,6 @@
 #include <chrono>
 #include <map>
 #include <mutex>
-#include <shared_mutex>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -155,71 +154,6 @@ bool decode_search_cursor(std::string_view text, int &offset,
   return true;
 }
 
-class AggregatePriorityImpl final : public AggregatePriority {
-public:
-  std::vector<std::string> order() const override {
-    std::shared_lock lock(mutex_);
-    return order_;
-  }
-
-  Status set_order(std::vector<std::string> library_ids) override {
-    for (const std::string &id : library_ids) {
-      if (id.empty()) {
-        return Status::failure(
-            Error::make(ErrorCode::InvalidRequest, "empty library id"));
-      }
-    }
-    std::unique_lock lock(mutex_);
-    order_ = std::move(library_ids);
-    ++revision_;
-    return Status::success();
-  }
-
-  std::uint64_t revision() const override {
-    std::shared_lock lock(mutex_);
-    return revision_;
-  }
-
-private:
-  mutable std::shared_mutex mutex_;
-  std::vector<std::string> order_;
-  std::uint64_t revision_ = 0;
-};
-
-class RegistryBuiltinOrder final : public BuiltinOrderSource {
-public:
-  explicit RegistryBuiltinOrder(std::shared_ptr<LibraryRegistry> registry)
-      : registry_(std::move(registry)) {}
-
-  std::vector<std::string> order() const override {
-    std::vector<std::string> ids;
-    if (registry_ == nullptr) {
-      return ids;
-    }
-    std::vector<LibraryRegistration> items = registry_->list();
-    std::sort(items.begin(), items.end(),
-              [](const LibraryRegistration &a, const LibraryRegistration &b) {
-                const bool a_local = a.platform == PlatformKind::Local;
-                const bool b_local = b.platform == PlatformKind::Local;
-                if (a_local != b_local) {
-                  return a_local;
-                }
-                if (a.priority != b.priority) {
-                  return a.priority > b.priority;
-                }
-                return a.library_id < b.library_id;
-              });
-    ids.reserve(items.size());
-    for (const LibraryRegistration &item : items) {
-      ids.push_back(item.library_id);
-    }
-    return ids;
-  }
-
-private:
-  std::shared_ptr<LibraryRegistry> registry_;
-};
-
 } // namespace
 
 std::string_view source_state_name(SourceState state) noexcept {
@@ -268,31 +202,18 @@ SourceState source_state_from(ErrorCode code) noexcept {
   return SourceState::Unavailable;
 }
 
-std::shared_ptr<AggregatePriority> make_memory_aggregate_priority() {
-  return std::make_shared<AggregatePriorityImpl>();
-}
-
-std::shared_ptr<BuiltinOrderSource>
-make_registry_builtin_order(std::shared_ptr<LibraryRegistry> registry) {
-  return std::make_shared<RegistryBuiltinOrder>(std::move(registry));
-}
-
 Router::Router(std::shared_ptr<LibraryRegistry> registry,
                std::shared_ptr<EntityLinkResolver> links,
-               std::shared_ptr<AspectPriority> aspect_priority,
-               std::shared_ptr<AggregatePriority> aggregate_priority)
+               std::shared_ptr<LibraryOrderResolver> order)
     : registry_(std::move(registry)), links_(std::move(links)),
-      aspect_priority_(std::move(aspect_priority)),
-      aggregate_priority_(std::move(aggregate_priority)) {}
+      order_(std::move(order)) {}
 
 std::shared_ptr<Router>
 make_router(std::shared_ptr<LibraryRegistry> registry,
             std::shared_ptr<EntityLinkResolver> links,
-            std::shared_ptr<AspectPriority> aspect_priority,
-            std::shared_ptr<AggregatePriority> aggregate_priority) {
+            std::shared_ptr<LibraryOrderResolver> order) {
   return std::make_shared<Router>(std::move(registry), std::move(links),
-                                  std::move(aspect_priority),
-                                  std::move(aggregate_priority));
+                                  std::move(order));
 }
 
 std::int64_t Router::now_ms() const { return current_ms(); }
@@ -1102,16 +1023,18 @@ Result<AggregatedPage<SearchHit>> Router::search(const SearchQuery &query,
     return Result<AggregatedPage<SearchHit>>::success(std::move(page));
   }
 
-  // 5.3.9 聚合优先级：高优先级库整组在前。未列出的库追加末尾。
-  std::vector<std::string> order;
-  if (aggregate_priority_ != nullptr) {
-    order = aggregate_priority_->order();
-  }
+  // 5.3.9 聚合分层：有数字的库按数字升序成 tier（同数字同 tier），
+  // 未设置的库各自独立成 tier，全部排在数字 tier 之后。
   std::unordered_map<std::string, std::size_t> tier_of;
-  for (std::size_t i = 0; i < order.size(); ++i) {
-    tier_of.emplace(order[i], i);
+  std::size_t next_tier = 0;
+  if (order_ != nullptr) {
+    for (const std::vector<std::string> &tier : order_->search_tiers()) {
+      for (const std::string &library_id : tier) {
+        tier_of.emplace(library_id, next_tier);
+      }
+      ++next_tier;
+    }
   }
-  std::size_t next_tier = order.size();
   for (const LibraryRegistration &registration : candidates) {
     if (tier_of.count(registration.library_id) == 0) {
       tier_of.emplace(registration.library_id, next_tier++);
