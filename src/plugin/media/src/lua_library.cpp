@@ -2,6 +2,7 @@
 
 #include "plugin/media/lua_catalog_reader.h"
 #include "plugin/media/lua_playlist_reader.h"
+#include "plugin/media/lua_stream_resolver.h"
 
 #include <utility>
 
@@ -24,6 +25,11 @@ LuaLibrary::LuaLibrary(std::string library_id, std::string display_name,
     playlist_reader_ = std::make_shared<LuaPlaylistReader>(
         library_id_, executor_, callbacks_);
     register_capability<media_library::PlaylistReader>(playlist_reader_);
+  }
+  if (capabilities_.supports(media_library::CapabilityId::StreamResolve)) {
+    stream_resolver_ = std::make_shared<LuaStreamResolver>(
+        library_id_, executor_, callbacks_);
+    register_capability<media_library::StreamResolver>(stream_resolver_);
   }
 }
 
@@ -50,6 +56,7 @@ void LuaLibrary::release_callbacks() {
   callbacks_->list_artist_albums = sol::main_protected_function();
   callbacks_->list_playlists = sol::main_protected_function();
   callbacks_->get_playlist = sol::main_protected_function();
+  callbacks_->resolve_playback = sol::main_protected_function();
 }
 
 } // namespace musicd::plugin

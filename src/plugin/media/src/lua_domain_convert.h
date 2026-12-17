@@ -9,6 +9,7 @@
 
 #include <sol/sol.hpp>
 
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
@@ -19,6 +20,7 @@ namespace musicd::plugin::lua_domain_convert {
 using namespace media_library;
 
 bool fail(std::string &error, std::string message);
+bool is_nil(const sol::object &value);
 
 bool read_track(const sol::object &value, const std::string &library_id,
                 Track &out, std::string &error);
@@ -42,6 +44,22 @@ bool read_call_result(sol::state_view lua, int result_count, const char *method,
                       std::optional<Error> &script_error,
                       std::optional<sol::object> &value,
                       std::string &error);
+
+struct StreamMetadataFields {
+  std::optional<std::string> mime_type;
+  std::optional<std::int64_t> size_bytes;
+  std::optional<bool> seekable;
+  std::optional<std::string> etag;
+  int bitrate_kbps = 0;
+  std::string quality;
+  std::vector<Restriction> restrictions;
+};
+
+// 解析 resolve_playback 返回值里的 metadata 表。未出现的字段保持缺省，
+// 由调用方按 reader 能力和元数据回填。
+bool read_stream_metadata_fields(const sol::object &value,
+                                 StreamMetadataFields &out,
+                                 std::string &error);
 
 bool read_batch(const sol::object &value, const std::vector<TrackRef> &refs,
                 const std::string &library_id, const char *capability,

@@ -1178,6 +1178,10 @@ take_byte_reader(const sol::object &handle) {
     return Result<std::unique_ptr<io::IByteReader>>::failure(
         Error::make(ErrorCode::InvalidRequest, "字节句柄已转移给 C++"));
   }
+  if (state->closed) {
+    return Result<std::unique_ptr<io::IByteReader>>::failure(
+        Error::make(ErrorCode::InvalidRequest, "字节 reader 已关闭"));
+  }
   if (state->active) {
     return Result<std::unique_ptr<io::IByteReader>>::failure(
         Error::make(ErrorCode::Conflict, "字节 reader 仍有未完成操作"));

@@ -5,8 +5,10 @@
 // - setup 暂存、commit 注册、失败回滚；
 // - LuaLibrary 的身份与 CatalogReader 回调调用/类型转换/错误映射。
 
+#include "io/byte_io.h"
 #include "media/library.h"
 #include "media/registry.h"
+#include "plugin/byte_io.h"
 #include "plugin/media/media_library_module.h"
 #include "plugin/plugin_host.h"
 
@@ -15,9 +17,12 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cstddef>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -1092,6 +1097,559 @@ end
   EXPECT_TRUE(capabilities.supports(CapabilityId::PlaylistRead));
   EXPECT_TRUE(library->capability<CatalogReader>().has_value());
   EXPECT_TRUE(library->capability<media_library::PlaylistReader>().has_value());
+
+  host.close();
+}
+
+namespace {
+
+using media_library::CallContext;
+using media_library::EntityType;
+using media_library::RequestCancel;
+using media_library::ResolvedStream;
+using media_library::RestrictionCode;
+using media_library::StreamIntent;
+using media_library::StreamResolver;
+using media_library::TrackRef;
+using musicd::Error;
+using musicd::ErrorCode;
+using musicd::Status;
+using musicd::io::ByteIoError;
+using musicd::io::ByteSpan;
+using musicd::io::IByteReader;
+using musicd::io::IStreamMetadata;
+using musicd::io::StreamInfo;
+using musicd::plugin::ByteIoSubmit;
+using musicd::plugin::PluginModuleContext;
+using musicd::plugin::wrap_byte_reader;
+
+std::string stream_plugin(const std::string &callback_body) {
+  return "function setup(host, settings)\n"
+         "  local function resolve_playback(ref, intent, ctx)\n" +
+         callback_body +
+         "\n  end\n"
+         "  local ok, err = host.register_library({\n"
+         "    id = \"lua-stream\",\n"
+         "    capabilities = { \"stream_resolve\" },\n"
+         "    resolve_playback = resolve_playback,\n"
+         "  })\n"
+         "  if not ok then return false, tostring(err) end\n"
+         "end\n";
+}
+
+class PlainReader final : public IByteReader {
+public:
+  musicd::Result<std::size_t, ByteIoError> read(ByteSpan) override {
+    return musicd::Result<std::size_t, ByteIoError>::success(0);
+  }
+};
+
+class FailingPrepareReader final : public IByteReader,
+                                   public IStreamMetadata {
+public:
+  musicd::Result<std::size_t, ByteIoError> read(ByteSpan) override {
+    return musicd::Result<std::size_t, ByteIoError>::success(0);
+  }
+  StreamInfo info() const override {
+    StreamInfo info;
+    info.mime_type = "audio/fail";
+    info.size_bytes = 42;
+    return info;
+  }
+  Status prepare() override {
+    Error error =
+        Error::make(ErrorCode::ProviderUnavailable, "upstream down");
+    error.retryable = true;
+    return Status::failure(std::move(error));
+  }
+};
+
+class NonSeekableReader final : public IByteReader,
+                                public IStreamMetadata {
+public:
+  musicd::Result<std::size_t, ByteIoError> read(ByteSpan) override {
+    return musicd::Result<std::size_t, ByteIoError>::success(0);
+  }
+  StreamInfo info() const override {
+    StreamInfo info;
+    info.mime_type = "audio/nonseek";
+    info.size_bytes = 7;
+    info.seekable = false;
+    info.etag = "etag-1";
+    return info;
+  }
+  Status prepare() override { return Status::success(); }
+};
+
+class PendingReader final : public IByteReader, public IStreamMetadata {
+public:
+  musicd::Result<std::size_t, ByteIoError> read(ByteSpan) override {
+    return musicd::Result<std::size_t, ByteIoError>::success(0);
+  }
+  StreamInfo info() const override {
+    StreamInfo info;
+    info.mime_type = "audio/pending";
+    info.size_bytes = 3;
+    return info;
+  }
+  Status prepare() override { return Status::success(); }
+};
+
+class TestReaderModule final : public PluginHostModule {
+public:
+  Status install(const PluginModuleContext &ctx) override {
+    sol::table host = ctx.host_table;
+    auto executor = ctx.executor;
+    host["plain_reader"] = [executor](sol::this_state ts) -> sol::object {
+      return wrap_byte_reader(sol::state_view(ts), executor,
+                              std::make_unique<PlainReader>());
+    };
+    host["failing_prepare_reader"] =
+        [executor](sol::this_state ts) -> sol::object {
+      return wrap_byte_reader(sol::state_view(ts), executor,
+                              std::make_unique<FailingPrepareReader>());
+    };
+    host["non_seekable_reader"] =
+        [executor](sol::this_state ts) -> sol::object {
+      return wrap_byte_reader(sol::state_view(ts), executor,
+                              std::make_unique<NonSeekableReader>());
+    };
+    host["pending_reader"] = [executor](sol::this_state ts) -> sol::object {
+      ByteIoSubmit submit = [](std::function<void()> task) {
+        (void)task;
+        return true;
+      };
+      return wrap_byte_reader(sol::state_view(ts), executor,
+                              std::make_unique<PendingReader>(),
+                              std::move(submit));
+    };
+    return Status::success();
+  }
+  Status commit(const PluginModuleContext &) override {
+    return Status::success();
+  }
+  void discard(const PluginModuleContext &) noexcept override {}
+  void close() noexcept override {}
+};
+
+PluginHostOptions stream_host_options(
+    const TempTree &tree,
+    const std::shared_ptr<media_library::LibraryRegistry> &registry) {
+  auto options = host_options(tree, registry);
+  options.modules.insert(options.modules.begin(),
+                         std::make_shared<TestReaderModule>());
+  return options;
+}
+
+} // namespace
+
+TEST(PluginMediaModuleTest, StreamResolveRegistersIndependentlyAndMapsMetadata) {
+  TempTree tree;
+  tree.add_plugin("01-stream", "stream",
+                  stream_plugin(R"(
+    if intent ~= "metadata_only" then
+      return nil, { code = "invalid_request", message = "bad intent " .. tostring(intent) }
+    end
+    if ref.library_id ~= "lua-stream" or ref.entity_type ~= "track" or ref.entity_id ~= "t1" then
+      return nil, { code = "invalid_request", message = "bad ref" }
+    end
+    if ctx.locale ~= "zh-CN" or ctx.cancelled() then
+      return nil, { code = "invalid_request", message = "bad ctx" }
+    end
+    return {
+      metadata = {
+        mime_type = "audio/flac",
+        size_bytes = 123,
+        etag = "tag-1",
+        bitrate_kbps = 999,
+        quality = "lossless",
+        restrictions = { { code = "auth_required", message = "login" } },
+      },
+    }
+  )"));
+  tree.add_plugin("02-plain", "plain", R"(
+function setup(host, settings)
+  local ok, err = host.register_library({ id = "plain-lib" })
+  if not ok then return false, tostring(err) end
+end
+)");
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  ASSERT_EQ(result.value().plugins.size(), 2u);
+
+  auto library = registry->library("lua-stream");
+  ASSERT_NE(library, nullptr);
+  const auto capabilities = library->capabilities();
+  EXPECT_TRUE(capabilities.supports(CapabilityId::StreamResolve));
+  EXPECT_FALSE(capabilities.supports(CapabilityId::CatalogRead));
+  EXPECT_FALSE(capabilities.supports(CapabilityId::PlaylistRead));
+  EXPECT_FALSE(library->capability<CatalogReader>().has_value());
+  EXPECT_FALSE(library->capability<media_library::PlaylistReader>().has_value());
+  auto resolver_opt = library->capability<StreamResolver>();
+  ASSERT_TRUE(resolver_opt.has_value());
+
+  auto plain = registry->library("plain-lib");
+  ASSERT_NE(plain, nullptr);
+  EXPECT_FALSE(plain->capability<StreamResolver>().has_value());
+
+  CallContext ctx;
+  ctx.locale = "zh-CN";
+  ctx.cancel = std::make_shared<RequestCancel>();
+  const TrackRef ref{"lua-stream", EntityType::Track, "t1"};
+  auto resolved =
+      resolver_opt->get().resolve_playback(ref, StreamIntent::MetadataOnly, ctx);
+  ASSERT_TRUE(resolved.ok());
+  const auto &metadata = resolved.value().metadata;
+  EXPECT_EQ(metadata.owner, ref);
+  EXPECT_EQ(metadata.mime_type, "audio/flac");
+  EXPECT_EQ(metadata.size_bytes, 123);
+  EXPECT_FALSE(metadata.seekable);
+  ASSERT_TRUE(metadata.etag.has_value());
+  EXPECT_EQ(*metadata.etag, "tag-1");
+  EXPECT_EQ(metadata.bitrate_kbps, 999);
+  EXPECT_EQ(metadata.quality, "lossless");
+  ASSERT_EQ(metadata.restrictions.size(), 1u);
+  EXPECT_EQ(metadata.restrictions[0].code, RestrictionCode::AuthRequired);
+  EXPECT_EQ(metadata.restrictions[0].message, "login");
+  EXPECT_EQ(resolved.value().stream, nullptr);
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, StreamResolveRequiresResolvePlaybackCallback) {
+  TempTree tree;
+  tree.add_plugin("01-good", "good", stream_plugin(R"(
+    return { metadata = {} }
+  )"));
+  tree.add_plugin("02-bad", "bad", R"(
+function setup(host, settings)
+  local ok, err = host.register_library({
+    id = "missing-resolver",
+    capabilities = { "stream_resolve" },
+  })
+  if not ok then return false, tostring(err) end
+end
+)");
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok());
+  ASSERT_EQ(result.value().errors.size(), 1u);
+  EXPECT_TRUE(has_error_containing(result.value(), "resolve_playback"))
+      << result.value().errors[0];
+  EXPECT_FALSE(registry->find("missing-resolver").has_value());
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, StreamResolveMetadataOnlyDefaultsAndValidation) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo", stream_plugin(R"(
+    if ref.entity_id == "defaults" then
+      return { metadata = {} }
+    end
+    if ref.entity_id == "missing-metadata" then
+      return {}
+    end
+    if ref.entity_id == "bad-size" then
+      return { metadata = { size_bytes = -2 } }
+    end
+    if ref.entity_id == "bad-bitrate" then
+      return { metadata = { bitrate_kbps = "high" } }
+    end
+    if ref.entity_id == "with-reader" then
+      return { metadata = {}, reader = host.bytes.reader("x") }
+    end
+    if ref.entity_id == "script-error" then
+      return nil, { code = "provider_unavailable", message = "upstream says no", retryable = true }
+    end
+    return nil, { code = "invalid_request", message = "unknown case" }
+  )"));
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  auto library = registry->library("lua-stream");
+  ASSERT_NE(library, nullptr);
+  auto resolver_opt = library->capability<StreamResolver>();
+  ASSERT_TRUE(resolver_opt.has_value());
+  auto &resolver = resolver_opt->get();
+  CallContext ctx;
+  ctx.cancel = std::make_shared<RequestCancel>();
+
+  auto resolve = [&](const std::string &id) {
+    return resolver.resolve_playback(
+        TrackRef{"lua-stream", EntityType::Track, id},
+        StreamIntent::MetadataOnly, ctx);
+  };
+
+  auto defaults = resolve("defaults");
+  ASSERT_TRUE(defaults.ok());
+  const auto &default_metadata = defaults.value().metadata;
+  EXPECT_EQ(default_metadata.owner,
+            (TrackRef{"lua-stream", EntityType::Track, "defaults"}));
+  EXPECT_EQ(default_metadata.mime_type, "");
+  EXPECT_EQ(default_metadata.size_bytes, -1);
+  EXPECT_FALSE(default_metadata.seekable);
+  EXPECT_FALSE(default_metadata.etag.has_value());
+  EXPECT_EQ(default_metadata.bitrate_kbps, 0);
+  EXPECT_EQ(default_metadata.quality, "");
+  EXPECT_TRUE(default_metadata.restrictions.empty());
+  EXPECT_EQ(defaults.value().stream, nullptr);
+
+  auto missing_metadata = resolve("missing-metadata");
+  ASSERT_FALSE(missing_metadata.ok());
+  EXPECT_EQ(missing_metadata.error().code, ErrorCode::Internal);
+  EXPECT_EQ(missing_metadata.error().library_id, "lua-stream");
+  EXPECT_EQ(missing_metadata.error().capability, "stream_resolve");
+
+  auto bad_size = resolve("bad-size");
+  ASSERT_FALSE(bad_size.ok());
+  EXPECT_EQ(bad_size.error().code, ErrorCode::Internal);
+  EXPECT_EQ(bad_size.error().library_id, "lua-stream");
+  EXPECT_EQ(bad_size.error().capability, "stream_resolve");
+
+  auto bad_bitrate = resolve("bad-bitrate");
+  ASSERT_FALSE(bad_bitrate.ok());
+  EXPECT_EQ(bad_bitrate.error().code, ErrorCode::Internal);
+
+  auto with_reader = resolve("with-reader");
+  ASSERT_FALSE(with_reader.ok());
+  EXPECT_EQ(with_reader.error().code, ErrorCode::InvalidRequest);
+  EXPECT_EQ(with_reader.error().library_id, "lua-stream");
+  EXPECT_EQ(with_reader.error().capability, "stream_resolve");
+
+  auto script_error = resolve("script-error");
+  ASSERT_FALSE(script_error.ok());
+  EXPECT_EQ(script_error.error().code, ErrorCode::ProviderUnavailable);
+  EXPECT_EQ(script_error.error().message, "upstream says no");
+  EXPECT_TRUE(script_error.error().retryable);
+  EXPECT_EQ(script_error.error().library_id, "lua-stream");
+  EXPECT_EQ(script_error.error().capability, "stream_resolve");
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, StreamResolveStoppedAndForeignRefSkipLua) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo", stream_plugin(R"(
+    error("callback should not run")
+  )"));
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  auto library = registry->library("lua-stream");
+  ASSERT_NE(library, nullptr);
+  auto resolver_opt = library->capability<StreamResolver>();
+  ASSERT_TRUE(resolver_opt.has_value());
+  auto &resolver = resolver_opt->get();
+
+  CallContext stopped;
+  stopped.cancel = std::make_shared<RequestCancel>();
+  stopped.cancel->cancel(media_library::StopReason::ClientGone);
+  auto cancelled = resolver.resolve_playback(
+      TrackRef{"lua-stream", EntityType::Track, "t1"},
+      StreamIntent::MetadataOnly, stopped);
+  ASSERT_FALSE(cancelled.ok());
+  EXPECT_EQ(cancelled.error().code, ErrorCode::Cancelled);
+  EXPECT_EQ(cancelled.error().message, "client disconnected");
+  EXPECT_EQ(cancelled.error().library_id, "lua-stream");
+  EXPECT_EQ(cancelled.error().capability, "stream_resolve");
+
+  CallContext ctx;
+  ctx.cancel = std::make_shared<RequestCancel>();
+  auto foreign = resolver.resolve_playback(
+      TrackRef{"other", EntityType::Track, "t1"},
+      StreamIntent::MetadataOnly, ctx);
+  ASSERT_FALSE(foreign.ok());
+  EXPECT_EQ(foreign.error().code, ErrorCode::InvalidRequest);
+  EXPECT_EQ(foreign.error().library_id, "lua-stream");
+  EXPECT_EQ(foreign.error().capability, "stream_resolve");
+
+  auto wrong_type = resolver.resolve_playback(
+      TrackRef{"lua-stream", EntityType::Album, "t1"},
+      StreamIntent::OpenStream, ctx);
+  ASSERT_FALSE(wrong_type.ok());
+  EXPECT_EQ(wrong_type.error().code, ErrorCode::InvalidRequest);
+  EXPECT_EQ(wrong_type.error().library_id, "lua-stream");
+  EXPECT_EQ(wrong_type.error().capability, "stream_resolve");
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, StreamResolveOpenStreamTransfersReaderAndFallsBack) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo", stream_plugin(R"(
+    if intent ~= "open_stream" then
+      return nil, { code = "invalid_request", message = "unexpected intent " .. tostring(intent) }
+    end
+    local reader = host.bytes.reader("hello")
+    return {
+      metadata = {
+        mime_type = "audio/test",
+        bitrate_kbps = 128,
+        quality = "lossless",
+        restrictions = { { code = "auth_required", message = "login" } },
+      },
+      reader = reader,
+    }
+  )"));
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  auto library = registry->library("lua-stream");
+  ASSERT_NE(library, nullptr);
+  auto resolver_opt = library->capability<StreamResolver>();
+  ASSERT_TRUE(resolver_opt.has_value());
+
+  CallContext ctx;
+  ctx.cancel = std::make_shared<RequestCancel>();
+  const TrackRef ref{"lua-stream", EntityType::Track, "t-open"};
+  auto resolved = resolver_opt->get().resolve_playback(
+      ref, StreamIntent::OpenStream, ctx);
+  ASSERT_TRUE(resolved.ok());
+  const auto &metadata = resolved.value().metadata;
+  EXPECT_EQ(metadata.owner, ref);
+  EXPECT_EQ(metadata.mime_type, "audio/test");
+  EXPECT_EQ(metadata.size_bytes, 5);
+  EXPECT_TRUE(metadata.seekable);
+  EXPECT_FALSE(metadata.etag.has_value());
+  EXPECT_EQ(metadata.bitrate_kbps, 128);
+  EXPECT_EQ(metadata.quality, "lossless");
+  ASSERT_EQ(metadata.restrictions.size(), 1u);
+  EXPECT_EQ(metadata.restrictions[0].code, RestrictionCode::AuthRequired);
+
+  auto &stream = resolved.value().stream;
+  ASSERT_NE(stream, nullptr);
+  auto *seekable = musicd::io::as_seekable(stream.get());
+  ASSERT_NE(seekable, nullptr);
+  std::byte buffer[16];
+  auto first =
+      stream->read(ByteSpan(buffer, sizeof(buffer)));
+  ASSERT_TRUE(first.ok());
+  ASSERT_EQ(first.value(), 5u);
+  EXPECT_EQ(std::string(reinterpret_cast<const char *>(buffer),
+                        first.value()),
+            "hello");
+  ASSERT_TRUE(seekable->seek(0).ok());
+  auto second = stream->read(ByteSpan(buffer, sizeof(buffer)));
+  ASSERT_TRUE(second.ok());
+  ASSERT_EQ(second.value(), 5u);
+  EXPECT_EQ(std::string(reinterpret_cast<const char *>(buffer),
+                        second.value()),
+            "hello");
+  stream.reset();
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, StreamResolveOpenStreamReaderValidation) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo", stream_plugin(R"(
+    if intent ~= "open_stream" then
+      return { metadata = {} }
+    end
+    if ref.entity_id == "plain" then
+      return { metadata = {}, reader = host.plain_reader() }
+    end
+    if ref.entity_id == "fail-prepare" then
+      return { metadata = {}, reader = host.failing_prepare_reader() }
+    end
+    if ref.entity_id == "seek-true" then
+      return { metadata = { seekable = true }, reader = host.non_seekable_reader() }
+    end
+    if ref.entity_id == "seek-fallback" then
+      return { metadata = { bitrate_kbps = 64 }, reader = host.non_seekable_reader() }
+    end
+    if ref.entity_id == "bad-reader" then
+      return { metadata = {}, reader = 42 }
+    end
+    if ref.entity_id == "missing-reader" then
+      return { metadata = {} }
+    end
+    if ref.entity_id == "closed-reader" then
+      local reader = host.bytes.reader("x")
+      reader:close()
+      return { metadata = {}, reader = reader }
+    end
+    return nil, { code = "invalid_request", message = "unknown case" }
+  )"));
+  auto registry = media_library::make_library_registry();
+  PluginHost host(stream_host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  auto library = registry->library("lua-stream");
+  ASSERT_NE(library, nullptr);
+  auto resolver_opt = library->capability<StreamResolver>();
+  ASSERT_TRUE(resolver_opt.has_value());
+  auto &resolver = resolver_opt->get();
+  CallContext ctx;
+  ctx.cancel = std::make_shared<RequestCancel>();
+
+  auto resolve = [&](const std::string &id) {
+    return resolver.resolve_playback(
+        TrackRef{"lua-stream", EntityType::Track, id},
+        StreamIntent::OpenStream, ctx);
+  };
+
+  auto plain = resolve("plain");
+  ASSERT_FALSE(plain.ok());
+  EXPECT_EQ(plain.error().code, ErrorCode::Internal);
+  EXPECT_NE(plain.error().message.find("流元数据"), std::string::npos);
+  EXPECT_EQ(plain.error().library_id, "lua-stream");
+  EXPECT_EQ(plain.error().capability, "stream_resolve");
+
+  auto fail_prepare = resolve("fail-prepare");
+  ASSERT_FALSE(fail_prepare.ok());
+  EXPECT_EQ(fail_prepare.error().code, ErrorCode::ProviderUnavailable);
+  EXPECT_EQ(fail_prepare.error().message, "upstream down");
+  EXPECT_TRUE(fail_prepare.error().retryable);
+  EXPECT_EQ(fail_prepare.error().library_id, "lua-stream");
+  EXPECT_EQ(fail_prepare.error().capability, "stream_resolve");
+
+  auto seek_true = resolve("seek-true");
+  ASSERT_FALSE(seek_true.ok());
+  EXPECT_EQ(seek_true.error().code, ErrorCode::Internal);
+  EXPECT_NE(seek_true.error().message.find("seek"), std::string::npos);
+  EXPECT_EQ(seek_true.error().library_id, "lua-stream");
+  EXPECT_EQ(seek_true.error().capability, "stream_resolve");
+
+  auto seek_fallback = resolve("seek-fallback");
+  ASSERT_TRUE(seek_fallback.ok());
+  const auto &fallback_metadata = seek_fallback.value().metadata;
+  EXPECT_EQ(fallback_metadata.mime_type, "audio/nonseek");
+  EXPECT_EQ(fallback_metadata.size_bytes, 7);
+  EXPECT_FALSE(fallback_metadata.seekable);
+  ASSERT_TRUE(fallback_metadata.etag.has_value());
+  EXPECT_EQ(*fallback_metadata.etag, "etag-1");
+  EXPECT_EQ(fallback_metadata.bitrate_kbps, 64);
+  EXPECT_NE(seek_fallback.value().stream, nullptr);
+  std::byte buffer[8];
+  auto eof = seek_fallback.value().stream->read(ByteSpan(buffer, sizeof(buffer)));
+  ASSERT_TRUE(eof.ok());
+  EXPECT_EQ(eof.value(), 0u);
+
+  auto bad_reader = resolve("bad-reader");
+  ASSERT_FALSE(bad_reader.ok());
+  EXPECT_EQ(bad_reader.error().code, ErrorCode::InvalidRequest);
+  EXPECT_EQ(bad_reader.error().library_id, "lua-stream");
+  EXPECT_EQ(bad_reader.error().capability, "stream_resolve");
+
+  auto missing_reader = resolve("missing-reader");
+  ASSERT_FALSE(missing_reader.ok());
+  EXPECT_EQ(missing_reader.error().code, ErrorCode::InvalidRequest);
+  EXPECT_EQ(missing_reader.error().library_id, "lua-stream");
+  EXPECT_EQ(missing_reader.error().capability, "stream_resolve");
+
+  auto closed_reader = resolve("closed-reader");
+  ASSERT_FALSE(closed_reader.ok());
+  EXPECT_EQ(closed_reader.error().code, ErrorCode::InvalidRequest);
+  EXPECT_NE(closed_reader.error().message.find("已关闭"), std::string::npos);
+  EXPECT_EQ(closed_reader.error().library_id, "lua-stream");
+  EXPECT_EQ(closed_reader.error().capability, "stream_resolve");
 
   host.close();
 }

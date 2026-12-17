@@ -17,6 +17,7 @@ namespace musicd::plugin {
 // CatalogReader 的调用与类型转换在 lua_catalog_reader 中实现。
 class LuaCatalogReader;
 class LuaPlaylistReader;
+class LuaStreamResolver;
 
 class LuaLibrary final : public media_library::Library {
 public:
@@ -31,6 +32,7 @@ public:
     sol::main_protected_function list_artist_albums;
     sol::main_protected_function list_playlists;
     sol::main_protected_function get_playlist;
+    sol::main_protected_function resolve_playback;
   };
   // 库与 reader 共享同一份引用，discard 时一处失效即可。
   using CallbacksPtr = std::shared_ptr<Callbacks>;
@@ -56,6 +58,7 @@ private:
   CallbacksPtr callbacks_;
   std::shared_ptr<LuaCatalogReader> reader_;
   std::shared_ptr<LuaPlaylistReader> playlist_reader_;
+  std::shared_ptr<LuaStreamResolver> stream_resolver_;
 };
 
 } // namespace musicd::plugin

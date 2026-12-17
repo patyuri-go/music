@@ -126,6 +126,19 @@ bool read_optional_string(const sol::object &value, const char *name,
   return true;
 }
 
+bool read_optional_bool(const sol::object &value, const char *name,
+                        std::optional<bool> &out, std::string &error) {
+  if (is_nil(value)) {
+    out.reset();
+    return true;
+  }
+  if (value.get_type() != sol::type::boolean) {
+    return fail(error, std::string(name) + " 必须是布尔值");
+  }
+  out = value.as<bool>();
+  return true;
+}
+
 using ArrayReader =
     std::function<bool(const sol::object &, std::string &)>;
 
@@ -357,6 +370,52 @@ bool read_restrictions(const sol::object &value,
         return true;
       },
       error);
+}
+
+bool read_stream_metadata_fields(const sol::object &value,
+                                 StreamMetadataFields &out,
+                                 std::string &error) {
+  out = StreamMetadataFields{};
+  if (value.get_type() != sol::type::table) {
+    return fail(error, "metadata 必须是表");
+  }
+  const sol::table table = value.as<sol::table>();
+
+  if (!read_optional_string(table.get<sol::object>("mime_type"),
+                            "metadata.mime_type", out.mime_type, error)) {
+    return false;
+  }
+  if (!read_optional_int64(table.get<sol::object>("size_bytes"),
+                           "metadata.size_bytes", out.size_bytes, error)) {
+    return false;
+  }
+  if (out.size_bytes && *out.size_bytes < -1) {
+    return fail(error, "metadata.size_bytes 必须 >= -1");
+  }
+  if (!read_optional_bool(table.get<sol::object>("seekable"),
+                          "metadata.seekable", out.seekable, error)) {
+    return false;
+  }
+  if (!read_optional_string(table.get<sol::object>("etag"), "metadata.etag",
+                            out.etag, error)) {
+    return false;
+  }
+  if (!read_int(table.get<sol::object>("bitrate_kbps"),
+                "metadata.bitrate_kbps", out.bitrate_kbps, error)) {
+    return false;
+  }
+  if (out.bitrate_kbps < 0) {
+    return fail(error, "metadata.bitrate_kbps 必须 >= 0");
+  }
+  if (!read_string(table.get<sol::object>("quality"), "metadata.quality",
+                   out.quality, error)) {
+    return false;
+  }
+  if (!read_restrictions(table.get<sol::object>("restrictions"),
+                         out.restrictions, error)) {
+    return false;
+  }
+  return true;
 }
 
 bool read_user_data(const sol::object &value, UserData &out,

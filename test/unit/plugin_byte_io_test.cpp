@@ -566,6 +566,25 @@ host.capture_writer(123)
   host.close();
 }
 
+TEST(PluginByteIoTest, TakeRejectsClosedReader) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", R"(
+local reader = host.bytes.reader("abc")
+assert(reader:close() == true)
+host.capture_reader(reader)
+)");
+
+  auto capture = std::make_shared<CaptureModule>();
+  PluginHost host(options_for(tree, {capture}));
+  expect_load_ok(host);
+  auto state = capture->state_for("demo-id");
+  ASSERT_NE(state, nullptr);
+  std::lock_guard<std::mutex> lock(state->mutex);
+  EXPECT_EQ(state->reader, nullptr);
+  EXPECT_EQ(state->reader_error, "invalid_request");
+  host.close();
+}
+
 // ---------------------------------------------------------------------------
 // host.http.open_stream 测试
 // ---------------------------------------------------------------------------
@@ -751,6 +770,36 @@ assert(redir.reader:read(5):await() == "hello")
 
   PluginHost host(options_for(tree, {make_http_module()}));
   expect_load_ok(host);
+  host.close();
+}
+
+TEST(PluginByteIoHttpTest, TakeRejectsReaderWithActiveOperation) {
+  LocalHttpServer server(make_test_handler());
+  const std::string base =
+      "http://127.0.0.1:" + std::to_string(server.port());
+
+  TempTree tree;
+  const std::string script =
+      "local BASE = \"" + base + "\"\n" + R"(
+local held = host.http.open_stream{url = BASE .. "/hold"}:await()
+assert(held ~= nil and held.status == 200)
+local op = held.reader:read(4)
+assert(op ~= nil)
+host.capture_reader(held.reader)
+)";
+  tree.add_plugin("demo", "demo-id", script);
+
+  auto capture = std::make_shared<CaptureModule>();
+  PluginHost host(
+      options_for(tree, {make_http_module(), capture}));
+  expect_load_ok(host);
+  auto state = capture->state_for("demo-id");
+  ASSERT_NE(state, nullptr);
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    EXPECT_EQ(state->reader, nullptr);
+    EXPECT_EQ(state->reader_error, "conflict");
+  }
   host.close();
 }
 
