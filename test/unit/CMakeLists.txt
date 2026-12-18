@@ -51,7 +51,9 @@ add_executable(unit_tests
   ./plugin_byte_io_test.cpp
   ./plugin_media_module_test.cpp
   ./plugin_http_module_test.cpp
+  ./plugin_http_cookie_jar_test.cpp
   ./plugin_settings_module_test.cpp
+  ./plugin_crypto_module_test.cpp
   ./plugin_startup_integration_test.cpp
   ./lua_enums_test.cpp
 )
@@ -84,6 +86,7 @@ target_link_libraries(unit_tests PRIVATE
   musicd::plugin_media
   musicd::plugin_http
   musicd::plugin_settings
+  musicd::plugin_crypto
   unofficial::lua::lua
   GTest::gtest_main
   Drogon::Drogon

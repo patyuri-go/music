@@ -123,6 +123,7 @@ target_link_libraries(io PUBLIC musicd::core)
 
 musicd_component(net net
   ./src/net/src/http_client.cpp
+  ./src/net/src/cookie_jar.cpp
   ./src/net/src/stream_buffer.cpp
   ./src/net/src/http_stream.cpp
 )
@@ -333,6 +334,15 @@ target_link_libraries(plugin_settings
   PRIVATE unofficial::lua::lua
 )
 
+# 加密扩展：向插件注入 host.crypto（固定参数的通用底层原语）。
+musicd_component(plugin_crypto plugin/crypto
+  ./src/plugin/crypto/src/crypto_module.cpp
+)
+target_link_libraries(plugin_crypto
+  PUBLIC musicd::plugin sol2::sol2
+  PRIVATE unofficial::lua::lua OpenSSL::Crypto
+)
+
 musicd_component(streaming streaming
   ./src/streaming/src/stream_http.cpp
   ./src/streaming/src/stream_plan.cpp
@@ -399,6 +409,7 @@ target_link_libraries(musicd PRIVATE
   musicd::plugin_media
   musicd::plugin_http
   musicd::plugin_settings
+  musicd::plugin_crypto
   Drogon::Drogon
   JsonCpp::JsonCpp
   SOCI::SOCI

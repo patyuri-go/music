@@ -1,5 +1,6 @@
 #include "plugin/http/http_module.h"
 
+#include "net/cookie_jar.h"
 #include "net/http_client.h"
 #include "plugin/byte_io.h"
 #include "plugin/http/pending_request.h"
@@ -75,6 +76,41 @@ bool has_disallowed_url_char(const std::string &url) {
 bool contains_crlf(const std::string &text) {
   return text.find('\r') != std::string::npos ||
          text.find('\n') != std::string::npos;
+}
+
+std::string_view trim_ascii(std::string_view text);
+
+bool has_header(const std::vector<std::string> &headers,
+                const std::string &name) {
+  const std::string wanted = lower_ascii(name);
+  for (const std::string &line : headers) {
+    const std::size_t colon = line.find(':');
+    if (colon == std::string::npos) {
+      continue;
+    }
+    const std::string name(trim_ascii(line.substr(0, colon)));
+    if (lower_ascii(name) == wanted) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// 每跳开始从 jar 取当前 Cookie 快照，附加到请求头；显式 Cookie 头优先。
+std::vector<std::string>
+build_hop_headers(const std::vector<std::string> &base_headers,
+                  const std::shared_ptr<http_client::CookieJar> &jar,
+                  const std::string &url) {
+  std::vector<std::string> headers = base_headers;
+  if (!jar || has_header(headers, "cookie")) {
+    return headers;
+  }
+  std::string cookie;
+  std::string error;
+  if (jar->cookie_header(url, cookie, error) && !cookie.empty()) {
+    headers.push_back("Cookie: " + cookie);
+  }
+  return headers;
 }
 
 std::int64_t steady_now_ms() {
@@ -405,6 +441,7 @@ struct OpenRequest {
   std::string url;
   std::vector<std::string> headers;
   std::int64_t timeout_ms = 10000;
+  std::shared_ptr<http_client::CookieJar> cookie_jar;
 };
 
 struct StreamOpenOutcome {
@@ -667,10 +704,12 @@ void execute_open(const std::shared_ptr<PendingStreamOpen> &pending,
       pending->fail("timeout", "请求超时", true);
       return;
     }
+    const std::vector<std::string> hop_headers =
+        build_hop_headers(request.headers, request.cookie_jar, current_url);
     http_client::Stream stream;
     try {
       stream = http_client::openStream(
-          parsed, parsed.path, request.headers, remaining,
+          parsed, parsed.path, hop_headers, remaining,
           /*max_redirects=*/0, /*buffer_bytes=*/0,
           [pending]() { return pending->is_cancelled(); });
     } catch (...) {
@@ -699,6 +738,9 @@ void execute_open(const std::shared_ptr<PendingStreamOpen> &pending,
         pending->fail("provider_unavailable", "HTTP 请求失败", true);
       }
       return;
+    }
+    if (request.cookie_jar && !stream.set_cookie.empty()) {
+      request.cookie_jar->absorb(current_url, stream.set_cookie);
     }
     if (is_redirect_status(stream.status)) {
       const auto headers = normalize_headers(stream.headers);
@@ -820,6 +862,181 @@ void ensure_stream_open_metatable(sol::state_view view) {
   registry[kStreamOpenMeta] = metatable;
 }
 
+constexpr const char *kCookieJarMeta = "musicd.http.cookie_jar";
+using CookieJarPtr = std::shared_ptr<http_client::CookieJar>;
+
+CookieJarPtr *cookie_jar_at(lua_State *L, int index) {
+  return static_cast<CookieJarPtr *>(
+      luaL_testudata(L, index, kCookieJarMeta));
+}
+
+void push_cookie_jar_handle(lua_State *L, CookieJarPtr jar) {
+  void *memory = lua_newuserdatauv(L, sizeof(CookieJarPtr), 0);
+  new (memory) CookieJarPtr(std::move(jar));
+  sol::object metatable = sol::state_view(L).registry()[kCookieJarMeta];
+  sol::stack::push(L, metatable);
+  lua_setmetatable(L, -2);
+}
+
+CookieJarPtr resolve_cookie_jar(lua_State *L, sol::table spec,
+                                const CookieJarPtr &default_jar, bool &ok) {
+  ok = false;
+  const int top = lua_gettop(L);
+  sol::stack::push(L, spec);
+  lua_pushliteral(L, "cookie_jar");
+  lua_rawget(L, -2);
+  const int type = lua_type(L, -1);
+  CookieJarPtr jar;
+  if (type == LUA_TNIL) {
+    jar = default_jar;
+    ok = true;
+  } else {
+    CookieJarPtr *slot = cookie_jar_at(L, -1);
+    if (slot != nullptr && *slot) {
+      jar = *slot;
+      ok = true;
+    }
+  }
+  lua_settop(L, top);
+  return jar;
+}
+
+int lua_cookie_jar_clear(lua_State *L) {
+  if (lua_gettop(L) != 1) {
+    return reject(L, "invalid_request", "clear 不接受参数");
+  }
+  CookieJarPtr *slot = cookie_jar_at(L, 1);
+  if (slot == nullptr || !*slot) {
+    return reject(L, "invalid_request", "无效的 cookie jar 句柄");
+  }
+  (*slot)->clear();
+  lua_pushboolean(L, 1);
+  return 1;
+}
+
+int lua_cookie_jar_dump(lua_State *L) {
+  if (lua_gettop(L) != 1) {
+    return reject(L, "invalid_request", "dump 不接受参数");
+  }
+  CookieJarPtr *slot = cookie_jar_at(L, 1);
+  if (slot == nullptr || !*slot) {
+    return reject(L, "invalid_request", "无效的 cookie jar 句柄");
+  }
+  std::vector<std::string> lines;
+  std::string error;
+  if (!(*slot)->dump(lines, error)) {
+    return reject(L, "internal", error.empty() ? "读取 cookie 失败" : error);
+  }
+  lua_createtable(L, static_cast<int>(lines.size()), 0);
+  for (std::size_t i = 0; i < lines.size(); ++i) {
+    lua_pushlstring(L, lines[i].data(), lines[i].size());
+    lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1));
+  }
+  return 1;
+}
+
+int lua_cookie_jar_load(lua_State *L) {
+  if (lua_gettop(L) != 2 || lua_type(L, 2) != LUA_TTABLE) {
+    return reject(L, "invalid_request", "load 需要 cookie 行数组");
+  }
+  CookieJarPtr *slot = cookie_jar_at(L, 1);
+  if (slot == nullptr || !*slot) {
+    return reject(L, "invalid_request", "无效的 cookie jar 句柄");
+  }
+  const lua_Unsigned count = lua_rawlen(L, 2);
+  std::vector<std::string> lines;
+  lines.reserve(static_cast<std::size_t>(count));
+  for (lua_Unsigned i = 1; i <= count; ++i) {
+    lua_rawgeti(L, 2, static_cast<lua_Integer>(i));
+    if (lua_type(L, -1) != LUA_TSTRING) {
+      lua_pop(L, 1);
+      return reject(L, "invalid_request", "cookie 行必须是字符串");
+    }
+    std::size_t length = 0;
+    const char *data = lua_tolstring(L, -1, &length);
+    lines.emplace_back(data, length);
+    lua_pop(L, 1);
+  }
+  std::string error;
+  if (!(*slot)->load(lines, error)) {
+    return reject(L, "invalid_request",
+                  error.empty() ? "cookie 行格式非法" : error);
+  }
+  lua_pushboolean(L, 1);
+  return 1;
+}
+
+int lua_cookie_jar_set_cookie(lua_State *L) {
+  if (lua_gettop(L) != 3 || lua_type(L, 2) != LUA_TSTRING ||
+      lua_type(L, 3) != LUA_TSTRING) {
+    return reject(L, "invalid_request",
+                  "set_cookie 需要 url 和 Set-Cookie 字符串");
+  }
+  CookieJarPtr *slot = cookie_jar_at(L, 1);
+  if (slot == nullptr || !*slot) {
+    return reject(L, "invalid_request", "无效的 cookie jar 句柄");
+  }
+  std::size_t url_length = 0;
+  std::size_t header_length = 0;
+  const char *url_data = lua_tolstring(L, 2, &url_length);
+  const char *header_data = lua_tolstring(L, 3, &header_length);
+  std::string error;
+  if (!(*slot)->set_cookie(std::string(url_data, url_length),
+                           std::string(header_data, header_length), error)) {
+    return reject(L, "invalid_request",
+                  error.empty() ? "Set-Cookie 格式非法" : error);
+  }
+  lua_pushboolean(L, 1);
+  return 1;
+}
+
+int lua_cookie_jar_cookie_header(lua_State *L) {
+  if (lua_gettop(L) != 2 || lua_type(L, 2) != LUA_TSTRING) {
+    return reject(L, "invalid_request", "cookie_header 需要 url 字符串");
+  }
+  CookieJarPtr *slot = cookie_jar_at(L, 1);
+  if (slot == nullptr || !*slot) {
+    return reject(L, "invalid_request", "无效的 cookie jar 句柄");
+  }
+  std::size_t url_length = 0;
+  const char *url_data = lua_tolstring(L, 2, &url_length);
+  std::string header;
+  std::string error;
+  if (!(*slot)->cookie_header(std::string(url_data, url_length), header,
+                              error)) {
+    return reject(L, "invalid_request",
+                  error.empty() ? "url 或 cookie 状态非法" : error);
+  }
+  lua_pushlstring(L, header.data(), header.size());
+  return 1;
+}
+
+int lua_cookie_jar_gc(lua_State *L) {
+  CookieJarPtr *slot = cookie_jar_at(L, 1);
+  if (slot != nullptr) {
+    std::destroy_at(slot);
+  }
+  return 0;
+}
+
+void ensure_cookie_jar_metatable(sol::state_view view) {
+  sol::table registry = view.registry();
+  const sol::object existing = registry.get<sol::object>(kCookieJarMeta);
+  if (existing.get_type() == sol::type::table) {
+    return;
+  }
+  sol::table metatable = view.create_table();
+  metatable["clear"] = &lua_cookie_jar_clear;
+  metatable["dump"] = &lua_cookie_jar_dump;
+  metatable["load"] = &lua_cookie_jar_load;
+  metatable["set_cookie"] = &lua_cookie_jar_set_cookie;
+  metatable["cookie_header"] = &lua_cookie_jar_cookie_header;
+  metatable["__index"] = metatable;
+  metatable["__gc"] = &lua_cookie_jar_gc;
+  metatable["__metatable"] = std::string(kCookieJarMeta);
+  registry[kCookieJarMeta] = metatable;
+}
+
 } // namespace
 
 struct HttpModule::Impl {
@@ -832,6 +1049,7 @@ struct HttpModule::Impl {
     std::size_t inflight = 0;
     std::size_t max_pending = 32;
     std::weak_ptr<HttpWorkerPool> stream_pool;
+    std::shared_ptr<http_client::CookieJar> default_cookie_jar;
     std::vector<std::weak_ptr<PendingRequest>> requests;
     std::vector<std::weak_ptr<PendingStreamOpen>> stream_opens;
   };
@@ -858,6 +1076,7 @@ struct HttpModule::Impl {
     state->executor = ctx.executor;
     state->max_pending = options_.max_pending_per_plugin;
     state->stream_pool = stream_pool_;
+    state->default_cookie_jar = std::make_shared<http_client::CookieJar>();
     {
       std::lock_guard<std::mutex> lock(states_mutex_);
       if (states_.find(ctx.plugin_id) != states_.end()) {
@@ -870,6 +1089,7 @@ struct HttpModule::Impl {
     sol::state_view lua = ctx.lua;
     ensure_pending_metatable(lua);
     ensure_stream_open_metatable(lua);
+    ensure_cookie_jar_metatable(lua);
     PluginState *raw = state.get();
     sol::table http = lua.create_table();
     http["request"] = [raw](sol::this_state ts,
@@ -880,6 +1100,36 @@ struct HttpModule::Impl {
         [raw](sol::this_state ts,
               sol::variadic_args args) -> sol::variadic_results {
       return lua_open_stream(ts.lua_state(), raw, args);
+    };
+    http["new_cookie_jar"] =
+        [](sol::this_state ts, sol::variadic_args args)
+            -> sol::variadic_results {
+      sol::state_view view = ts;
+      if (args.size() != 0) {
+        return reject_view(view, "invalid_request",
+                           "new_cookie_jar 不接受参数");
+      }
+      auto jar = std::make_shared<http_client::CookieJar>();
+      push_cookie_jar_handle(view.lua_state(), std::move(jar));
+      sol::variadic_results out;
+      out.push_back(sol::stack::pop<sol::object>(view.lua_state()));
+      return out;
+    };
+    http["default_cookie_jar"] =
+        [raw](sol::this_state ts, sol::variadic_args args)
+            -> sol::variadic_results {
+      sol::state_view view = ts;
+      if (args.size() != 0) {
+        return reject_view(view, "invalid_request",
+                           "default_cookie_jar 不接受参数");
+      }
+      if (raw == nullptr || !raw->default_cookie_jar) {
+        return reject_view(view, "internal", "缺少插件状态");
+      }
+      push_cookie_jar_handle(view.lua_state(), raw->default_cookie_jar);
+      sol::variadic_results out;
+      out.push_back(sol::stack::pop<sol::object>(view.lua_state()));
+      return out;
     };
     host["http"] = http;
     return Status::success();
@@ -950,6 +1200,8 @@ struct HttpModule::Impl {
         pending->fail({"timeout", "请求超时", true});
         return;
       }
+      const std::vector<std::string> hop_headers =
+          build_hop_headers(request.headers, request.cookie_jar, current_url);
 
       std::unique_ptr<http_client::HttpTransport> transport;
       try {
@@ -970,7 +1222,7 @@ struct HttpModule::Impl {
       http_client::Response response;
       try {
         response = transport->request(
-            method, parsed.path, request.headers, body,
+            method, parsed.path, hop_headers, body,
             [pending]() { return pending->is_cancelled(); }, remaining);
       } catch (...) {
         pending->fail({"internal", "HTTP 请求异常", false});
@@ -1011,6 +1263,9 @@ struct HttpModule::Impl {
           pending->fail({"provider_unavailable", "HTTP 请求失败", true});
         }
         return;
+      }
+      if (request.cookie_jar && !response.set_cookie.empty()) {
+        request.cookie_jar->absorb(current_url, response.set_cookie);
       }
 
       if (is_redirect_status(response.status)) {
@@ -1266,6 +1521,14 @@ struct HttpModule::Impl {
       request.timeout_ms = static_cast<std::int64_t>(timeout);
     }
 
+    bool jar_ok = false;
+    request.cookie_jar =
+        resolve_cookie_jar(L, spec, raw->default_cookie_jar, jar_ok);
+    if (!jar_ok) {
+      return reject_view(view, "invalid_request",
+                         "cookie_jar 必须是 cookie jar 句柄");
+    }
+
     std::shared_ptr<PluginState> state;
     try {
       state = raw->shared_from_this();
@@ -1427,6 +1690,14 @@ struct HttpModule::Impl {
         return reject_view(view, "invalid_request", "timeout_ms 必须是正整数");
       }
       request.timeout_ms = static_cast<std::int64_t>(timeout);
+    }
+
+    bool jar_ok = false;
+    request.cookie_jar =
+        resolve_cookie_jar(L, spec, raw->default_cookie_jar, jar_ok);
+    if (!jar_ok) {
+      return reject_view(view, "invalid_request",
+                         "cookie_jar 必须是 cookie jar 句柄");
     }
 
     std::shared_ptr<PluginState> state;

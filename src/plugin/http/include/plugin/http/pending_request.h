@@ -1,6 +1,7 @@
 #ifndef PLUGIN_HTTP_PENDING_REQUEST_H
 #define PLUGIN_HTTP_PENDING_REQUEST_H
 
+#include "net/cookie_jar.h"
 #include "plugin/plugin_host.h"
 
 #include <atomic>
@@ -25,6 +26,8 @@ public:
     std::vector<std::string> headers;
     std::string body;
     std::int64_t timeout_ms = 10000;
+    // 省略时由 HttpModule 填入该插件的默认 jar。
+    std::shared_ptr<http_client::CookieJar> cookie_jar;
   };
 
   struct Response {

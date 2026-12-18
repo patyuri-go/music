@@ -1,5 +1,6 @@
 #include "net/http_client.h"
 
+#include "curl_global.h"
 #include "stream_buffer.h"
 
 #include <curl/curl.h>
@@ -121,6 +122,7 @@ struct SharedStream {
   long status = 0;
   long long length = -1;
   std::map<std::string, std::string> headers;
+  std::vector<std::string> set_cookie;
   int error = 0;
   bool timed_out = false;
   // 是否跟随 3xx：中间跳转的响应头不能当作最终响应头。
@@ -195,6 +197,7 @@ std::size_t stream_header_cb(char *buffer, std::size_t size,
     if (line.rfind("HTTP/", 0) == 0) {
       // 新一次响应（重定向/100 Continue）重置元数据。
       shared->headers.clear();
+      shared->set_cookie.clear();
       shared->length = -1;
       const std::size_t space = line.find(' ');
       if (space != std::string::npos) {
@@ -206,6 +209,9 @@ std::size_t stream_header_cb(char *buffer, std::size_t size,
         const std::string key = lower(trim(line.substr(0, colon)));
         const std::string value = trim(line.substr(colon + 1));
         shared->headers[key] = value;
+        if (key == "set-cookie") {
+          shared->set_cookie.push_back(value);
+        }
         if (key == "content-length") {
           try {
             shared->length = std::stoll(value);
@@ -385,8 +391,7 @@ Response Client::request(const std::string &method, const std::string &path,
                          const std::string &body,
                          const CancelHook &cancelled,
                          std::int64_t timeout_ms) {
-  static std::once_flag curl_once;
-  std::call_once(curl_once, [] { curl_global_init(CURL_GLOBAL_DEFAULT); });
+  detail::ensure_curl_global_init();
   Response out;
   CURL *handle = curl_easy_init();
   if (handle == nullptr) {
@@ -464,8 +469,7 @@ Stream openStream(const Url &base, const std::string &path,
                   const std::vector<std::string> &extra_headers,
                   std::int64_t header_timeout_ms, int max_redirects,
                   std::size_t buffer_bytes, CancelHook abandon) {
-  static std::once_flag curl_once;
-  std::call_once(curl_once, [] { curl_global_init(CURL_GLOBAL_DEFAULT); });
+  detail::ensure_curl_global_init();
   auto shared = std::make_shared<SharedStream>();
   shared->follow_redirects = max_redirects > 0;
   shared->abandon = std::move(abandon);
@@ -610,6 +614,7 @@ Stream openStream(const Url &base, const std::string &path,
     stream.status = static_cast<int>(shared->status);
     stream.length = shared->length;
     stream.headers = shared->headers;
+    stream.set_cookie = shared->set_cookie;
     stream.error = shared->error;
     stream.timed_out = shared->timed_out;
   }

@@ -62,6 +62,8 @@ struct Stream {
   int status = 0;
   long long length = -1;
   std::map<std::string, std::string> headers;
+  // 按服务端顺序收集的 Set-Cookie 原始值（供上层 cookie jar 合并）。
+  std::vector<std::string> set_cookie;
   // libcurl 的 CURLcode；0 表示没有传输错误。
   int error = 0;
   // 等待响应头是否超时。与正文耗时无关。
