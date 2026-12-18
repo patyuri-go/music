@@ -277,6 +277,134 @@ bool open_sandbox(sol::state_view view) {
   return true;
 }
 
+// 受限模块加载：只允许从插件目录内按点分模块名加载 .lua 普通文件。
+// 不暴露 package/load/loadfile，也不允许绝对路径、.. 或符号链接逃逸。
+void install_plugin_require(sol::state_view view,
+                            const std::filesystem::path &plugin_dir) {
+  std::error_code ec;
+  const auto root = std::filesystem::weakly_canonical(plugin_dir, ec);
+  if (ec) {
+    throw std::runtime_error("无法解析插件目录: " + plugin_dir.string());
+  }
+  sol::table registry = view.registry();
+  registry["musicd.require.loaded"] = view.create_table();
+  const auto loading = std::make_shared<std::unordered_set<std::string>>();
+
+  view["require"] = [root, loading](sol::this_state ts,
+                                    sol::variadic_args args) -> sol::object {
+    lua_State *L = ts.lua_state();
+    sol::state_view lua(L);
+    if (args.size() != 1 ||
+        args[0].get_type() != sol::type::string) {
+      throw std::runtime_error("require 需要一个字符串模块名");
+    }
+    const std::string name = args[0].as<std::string>();
+    if (name.empty() || name.size() > 512) {
+      throw std::runtime_error("require 模块名非法");
+    }
+
+    std::vector<std::string> segments;
+    std::size_t start = 0;
+    while (true) {
+      const std::size_t dot = name.find('.', start);
+      const std::size_t end =
+          dot == std::string::npos ? name.size() : dot;
+      const std::string segment = name.substr(start, end - start);
+      if (segment.empty()) {
+        throw std::runtime_error("require 模块名非法: " + name);
+      }
+      for (unsigned char c : segment) {
+        if (!(std::isalnum(c) != 0 || c == '_' || c == '-')) {
+          throw std::runtime_error("require 模块名非法: " + name);
+        }
+      }
+      segments.push_back(segment);
+      if (dot == std::string::npos) {
+        break;
+      }
+      start = dot + 1;
+    }
+
+    sol::table loaded = lua.registry()["musicd.require.loaded"];
+    if (!loaded.valid()) {
+      throw std::runtime_error("require 缓存不可用");
+    }
+    sol::object cached = loaded[name];
+    if (cached.get_type() != sol::type::nil) {
+      return cached;
+    }
+    if (!loading->insert(name).second) {
+      throw std::runtime_error("检测到循环 require: " + name);
+    }
+    struct LoadingGuard {
+      std::shared_ptr<std::unordered_set<std::string>> loading;
+      std::string name;
+      ~LoadingGuard() { loading->erase(name); }
+    } guard{loading, name};
+
+    std::filesystem::path relative;
+    for (std::size_t i = 0; i < segments.size(); ++i) {
+      const std::string filename =
+          i + 1 == segments.size() ? segments[i] + ".lua" : segments[i];
+      relative /= filename;
+    }
+    std::error_code path_ec;
+    const auto candidate =
+        std::filesystem::weakly_canonical(root / relative, path_ec);
+    if (path_ec) {
+      throw std::runtime_error("require 无法解析模块路径: " + name);
+    }
+    const auto inside = std::filesystem::relative(candidate, root, path_ec);
+    bool escaped = path_ec || inside.empty() || inside.is_absolute();
+    if (!escaped) {
+      for (const auto &part : inside) {
+        if (part == "..") {
+          escaped = true;
+          break;
+        }
+      }
+    }
+    if (escaped) {
+      throw std::runtime_error("require 模块必须位于插件目录内: " + name);
+    }
+    if (!std::filesystem::is_regular_file(candidate, path_ec) || path_ec) {
+      throw std::runtime_error("require 找不到模块文件: " + name);
+    }
+
+    std::string source;
+    std::string read_error;
+    if (!read_file_limited(candidate, kMaxEntryBytes, source, read_error)) {
+      throw std::runtime_error("require 读取模块失败 '" + name +
+                               "': " + read_error);
+    }
+    const std::string chunk_name = "@" + candidate.string();
+    sol::load_result chunk_result =
+        lua.load(source, chunk_name, sol::load_mode::text);
+    if (!chunk_result.valid()) {
+      throw std::runtime_error(
+          "require 加载模块失败 '" + name +
+          "': " + std::string(chunk_result.get<sol::error>().what()));
+    }
+    const sol::protected_function chunk =
+        chunk_result.get<sol::protected_function>();
+    const sol::protected_function_result result = chunk(name);
+    if (!result.valid()) {
+      throw std::runtime_error(
+          "require 执行模块失败 '" + name +
+          "': " + std::string(result.get<sol::error>().what()));
+    }
+    sol::object value(L, sol::lua_nil);
+    if (result.return_count() > 0) {
+      value = result.get<sol::object>();
+    }
+    if (value.get_type() == sol::type::nil) {
+      value = sol::make_object(lua, true);
+    }
+    loaded[name] = value;
+    return value;
+  };
+}
+
 sol::table create_host_table(sol::state_view view, const std::string &plugin_id,
                              std::shared_ptr<PluginExecutor> executor) {
   lua_State *L = view.lua_state();
@@ -1088,6 +1216,7 @@ private:
     {
       const sol::state_view view(lua_);
       open_sandbox(view);
+      install_plugin_require(view, spec_.directory);
       host_table_ = create_host_table(view, spec_.id, executor_);
     }
     bool ok = false;

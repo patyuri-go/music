@@ -586,11 +586,12 @@ TEST(PluginHostTest, SandboxExposesOnlyAllowedRuntime) {
   tree.add_plugin("demo", "demo-id", R"(
     local forbidden = {
       "print", "collectgarbage", "dofile", "loadfile", "load", "warn",
-      "require", "package", "io", "os", "debug", "coroutine",
+      "package", "io", "os", "debug", "coroutine",
     }
     for _, name in ipairs(forbidden) do
       if _G[name] ~= nil then return false, "forbidden global leaked: " .. name end
     end
+    if type(require) ~= "function" then return false, "require missing" end
     if type(string.format) ~= "function" then return false, "string missing" end
     if type(table.insert) ~= "function" then return false, "table missing" end
     if type(math.floor) ~= "function" then return false, "math missing" end
@@ -606,6 +607,179 @@ TEST(PluginHostTest, SandboxExposesOnlyAllowedRuntime) {
   auto result = host.load_all();
   ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
   EXPECT_EQ(result.value().plugins.size(), 1u);
+}
+
+TEST(PluginHostTest, RequireLoadsDottedModulesWithCacheAndNesting) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", R"(
+    local wrapper1 = require("lib.wrapper")
+    local wrapper2 = require("lib.wrapper")
+    if wrapper1 ~= wrapper2 then return false, "module not cached" end
+    local counter = require("lib.counter")
+    if wrapper1.inc() ~= 1 or wrapper2.inc() ~= 2 then
+      return false, "nested module instance was not shared"
+    end
+    if counter.bump(counter) ~= 3 then return false, "wrong counter" end
+    if _G.counter_loads ~= 1 then return false, "counter loaded twice" end
+
+    local side1 = require("lib.side_effect")
+    local side2 = require("lib.side_effect")
+    if side1 ~= true or side2 ~= true then
+      return false, "module returning nil must cache true"
+    end
+    if _G.side_effect_loads ~= 1 then
+      return false, "nil-returning module ran twice"
+    end
+
+    local false1 = require("lib.returns_false")
+    local false2 = require("lib.returns_false")
+    if false1 ~= false or false2 ~= false then
+      return false, "false module result was not cached as false"
+    end
+    if _G.false_loads ~= 1 then return false, "false module ran twice" end
+  )");
+
+  tree.write("demo/lib/counter.lua", R"(
+    _G.counter_loads = (_G.counter_loads or 0) + 1
+    return {
+      count = 0,
+      bump = function(self)
+        self.count = self.count + 1
+        return self.count
+      end,
+    }
+  )");
+  tree.write("demo/lib/wrapper.lua", R"(
+    local counter = require("lib.counter")
+    return {
+      inc = function()
+        counter.count = counter.count + 1
+        return counter.count
+      end,
+    }
+  )");
+  tree.write("demo/lib/side_effect.lua", R"(
+    _G.side_effect_loads = (_G.side_effect_loads or 0) + 1
+  )");
+  tree.write("demo/lib/returns_false.lua", R"(
+    _G.false_loads = (_G.false_loads or 0) + 1
+    return false
+  )");
+
+  PluginHost host(options_for(tree));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  EXPECT_EQ(result.value().plugins.size(), 1u);
+  EXPECT_TRUE(result.value().errors.empty());
+}
+
+TEST(PluginHostTest, RequireRejectsInvalidModuleNames) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", R"(
+    local bad = {
+      "", ".", "..", ".foo", "foo.", "foo..bar", "../secret", "a/b",
+      "a\\b", "/abs", "a b", "a\0b",
+    }
+    for _, name in ipairs(bad) do
+      local ok = pcall(require, name)
+      if ok then return false, "accepted invalid name: " .. string.format("%q", name) end
+    end
+    if pcall(require) then return false, "accepted missing argument" end
+    if pcall(require, 123) then return false, "accepted non-string name" end
+    if pcall(require, "a", "b") then return false, "accepted extra argument" end
+  )");
+
+  PluginHost host(options_for(tree));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  EXPECT_EQ(result.value().plugins.size(), 1u);
+  EXPECT_TRUE(result.value().errors.empty());
+}
+
+TEST(PluginHostTest, RequireRejectsMissingAndEscapingModules) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", R"(
+    local ok, err = pcall(require, "missing")
+    if ok or not tostring(err):find("找不到") then
+      return false, "missing module error: " .. tostring(err)
+    end
+    local ok2, err2 = pcall(require, "escape")
+    if ok2 or not tostring(err2):find("插件目录内") then
+      return false, "escape module error: " .. tostring(err2)
+    end
+    local ok3, err3 = pcall(require, "nested.escape")
+    if ok3 or not tostring(err3):find("插件目录内") then
+      return false, "nested escape module error: " .. tostring(err3)
+    end
+  )");
+  tree.write("outside.lua", "return {escaped = true}\n");
+  tree.write("outside_dir/leaf.lua", "return {escaped = true}\n");
+  std::error_code ec;
+  fs::create_symlink(tree.path() / "outside.lua",
+                     tree.path() / "demo" / "escape.lua", ec);
+  ASSERT_FALSE(ec) << ec.message();
+  fs::create_directories(tree.path() / "demo" / "nested");
+  ec.clear();
+  fs::create_symlink(tree.path() / "outside_dir",
+                     tree.path() / "demo" / "nested" / "escape.lua", ec);
+  ASSERT_FALSE(ec) << ec.message();
+
+  PluginHost host(options_for(tree));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  EXPECT_EQ(result.value().plugins.size(), 1u);
+  EXPECT_TRUE(result.value().errors.empty());
+}
+
+TEST(PluginHostTest, RequireRejectsCyclesAndCleansLoadingState) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", R"(
+    local ok, err = pcall(require, "cycle.a")
+    if ok or not tostring(err):find("循环") then
+      return false, "cycle error: " .. tostring(err)
+    end
+    local ok2, err2 = pcall(require, "cycle.a")
+    if ok2 or not tostring(err2):find("循环") then
+      return false, "cycle retry error: " .. tostring(err2)
+    end
+    local good = require("good")
+    if good.value ~= 7 then return false, "good module after cycle" end
+  )");
+  tree.write("demo/cycle/a.lua", "return require('cycle.b')\n");
+  tree.write("demo/cycle/b.lua", "return require('cycle.a')\n");
+  tree.write("demo/good.lua", "return {value = 7}\n");
+
+  PluginHost host(options_for(tree));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  EXPECT_EQ(result.value().plugins.size(), 1u);
+  EXPECT_TRUE(result.value().errors.empty());
+}
+
+TEST(PluginHostTest, RequireSurfacesLoadAndRuntimeErrors) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", R"(
+    local ok, err = pcall(require, "broken_syntax")
+    if ok or not tostring(err):find("加载模块失败") then
+      return false, "syntax error: " .. tostring(err)
+    end
+    local ok2, err2 = pcall(require, "broken_runtime")
+    if ok2 or not tostring(err2):find("执行模块失败") then
+      return false, "runtime error: " .. tostring(err2)
+    end
+    if _G.runtime_started ~= 1 then return false, "runtime module not entered" end
+  )");
+  tree.write("demo/broken_syntax.lua", "return {\n");
+  tree.write("demo/broken_runtime.lua", R"(
+    _G.runtime_started = (_G.runtime_started or 0) + 1
+    error("module boom")
+  )");
+
+  PluginHost host(options_for(tree));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  EXPECT_EQ(result.value().plugins.size(), 1u);
+  EXPECT_TRUE(result.value().errors.empty());
 }
 
 TEST(PluginHostTest, HostJsonRoundTrips) {
