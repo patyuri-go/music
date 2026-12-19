@@ -683,7 +683,8 @@ int main(int argc, char *argv[]) {
         plugin_options.modules.push_back(
             std::make_shared<musicd::plugin::MediaLibraryModule>(
                 std::move(registry), priority_table,
-                std::move(reserved_library_ids)));
+                std::move(reserved_library_ids),
+                media_library::cache_library_ptr()));
         plugin_options.modules.push_back(
             std::make_shared<musicd::plugin::HttpModule>());
         plugin_options.modules.push_back(

@@ -309,7 +309,7 @@ musicd_component(plugin_media plugin/media
   ./src/plugin/media/src/media_library_module.cpp
 )
 target_link_libraries(plugin_media
-  PUBLIC musicd::plugin musicd::media sol2::sol2
+  PUBLIC musicd::plugin musicd::media musicd::cache sol2::sol2
   PRIVATE unofficial::lua::lua
 )
 

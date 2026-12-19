@@ -15,7 +15,18 @@
 #include <unordered_set>
 #include <vector>
 
+namespace media_library {
+class CacheLibrary;
+} // namespace media_library
+
+namespace musicd {
+class ITaskPool;
+} // namespace musicd
+
 namespace musicd::plugin {
+
+struct MediaImageCacheState;
+struct MediaPendingImageOpen;
 
 // 媒体库扩展：向插件注入 host.register_library，并在 setup 成功后把
 // 暂存的库注册到 LibraryRegistry。核心 PluginHost 不知道“媒体库”这件事。
@@ -26,7 +37,8 @@ public:
   explicit MediaLibraryModule(
       std::shared_ptr<media_library::LibraryRegistry> registry,
       std::shared_ptr<media_library::LibraryPriorityTable> priorities = nullptr,
-      std::vector<std::string> reserved_library_ids = {});
+      std::vector<std::string> reserved_library_ids = {},
+      std::shared_ptr<media_library::CacheLibrary> cache = nullptr);
   ~MediaLibraryModule() override = default;
 
   Status install(const PluginModuleContext &ctx) override;
@@ -47,6 +59,7 @@ private:
     std::filesystem::path directory;
     std::shared_ptr<PluginExecutor> executor;
     std::vector<PendingLibrary> pending;
+    std::shared_ptr<MediaImageCacheState> image_cache;
     bool committed = false;
   };
 
@@ -55,6 +68,9 @@ private:
   std::shared_ptr<media_library::LibraryRegistry> registry_;
   std::shared_ptr<media_library::LibraryPriorityTable> priorities_;
   std::unordered_set<std::string> reserved_library_ids_;
+  std::shared_ptr<media_library::CacheLibrary> cache_;
+  std::shared_ptr<musicd::ITaskPool> image_pool_;
+  std::shared_ptr<musicd::ITaskPool> image_byte_pool_;
   std::mutex mutex_;
   std::unordered_map<std::string, std::unique_ptr<PluginState>> states_;
 };

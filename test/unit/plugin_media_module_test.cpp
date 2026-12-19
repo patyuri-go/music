@@ -5,6 +5,7 @@
 // - setup 暂存、commit 注册、失败回滚；
 // - LuaLibrary 的身份与 CatalogReader 回调调用/类型转换/错误映射。
 
+#include "cache/cache_library.h"
 #include "io/byte_io.h"
 #include "media/library.h"
 #include "media/library_priority.h"
@@ -226,11 +227,13 @@ PluginHostOptions host_options(
     const TempTree &tree,
     const std::shared_ptr<media_library::LibraryRegistry> &registry,
     std::shared_ptr<LibraryPriorityTable> priorities = nullptr,
-    std::vector<std::string> reserved_library_ids = {}) {
+    std::vector<std::string> reserved_library_ids = {},
+    std::shared_ptr<media_library::CacheLibrary> cache = nullptr) {
   PluginHostOptions options;
   options.plugins_dir = tree.path();
   options.modules.push_back(std::make_shared<MediaLibraryModule>(
-      registry, std::move(priorities), std::move(reserved_library_ids)));
+      registry, std::move(priorities), std::move(reserved_library_ids),
+      std::move(cache)));
   return options;
 }
 
@@ -3828,6 +3831,202 @@ TEST(PluginMediaModuleTest, SearchReleaseCallbacksClearsSearchCallback) {
   EXPECT_EQ(failed.error().code, ErrorCode::Internal);
   EXPECT_EQ(failed.error().library_id, "lua-search");
   EXPECT_EQ(failed.error().capability, "search");
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, ImageCacheOpenValidatesDescriptorAndNamespace) {
+  TempTree tree;
+  tree.add_plugin("01-search", "search", search_plugin(R"(
+    local function source(ctx)
+      return nil, { code = "not_found", message = "missing", retryable = false }
+    end
+    local descriptor
+    if query.text == "bad-resource" then
+      descriptor = { resource_id = "other:album:1" }
+    elseif query.text == "bad-width" then
+      descriptor = { resource_id = "lua-search:album:x", width = 4 }
+    elseif query.text == "cancel" then
+      local pending = host.image_cache.open(
+        { resource_id = "lua-search:album:c" }, source)
+      pending:cancel()
+      local reader, err = pending:await()
+      if reader then
+        return nil, { code = "internal", message = "unexpected reader" }
+      end
+      return nil, err or { code = "cancelled", message = "cancelled" }
+    else
+      descriptor = { resource_id = "lua-search:album:err" }
+    end
+    local pending, open_err = host.image_cache.open(descriptor, source)
+    if not pending then
+      return nil, open_err or { code = "internal", message = "open failed" }
+    end
+    local reader, err = pending:await()
+    if reader then
+      return nil, { code = "internal", message = "unexpected reader" }
+    end
+    return nil, err or { code = "internal", message = "await failed" }
+  )"));
+
+  auto registry = media_library::make_library_registry();
+  auto options = std::make_shared<media_library::CacheLibraryOptions>();
+  options->directory = tree.path() / "cache";
+  auto cache = std::make_shared<media_library::CacheLibrary>(*options);
+  std::string cache_error;
+  ASSERT_TRUE(cache->init(cache_error)) << cache_error;
+
+  PluginHost host(host_options(tree, registry, nullptr, {}, cache));
+  auto loaded = host.load_all();
+  ASSERT_TRUE(loaded.ok()) << (loaded.ok() ? "" : loaded.error().message);
+
+  auto library = registry->library("lua-search");
+  ASSERT_NE(library, nullptr);
+  auto provider_opt = library->capability<media_library::Searcher>();
+  ASSERT_TRUE(provider_opt.has_value());
+  auto &provider = provider_opt->get();
+
+  auto run = [&](std::string text) {
+    media_library::SearchQuery query;
+    query.text = std::move(text);
+    media_library::CallContext ctx;
+    ctx.cancel = std::make_shared<media_library::RequestCancel>();
+    return provider.search(query, ctx);
+  };
+
+  auto bad_resource = run("bad-resource");
+  ASSERT_FALSE(bad_resource.ok());
+  EXPECT_EQ(bad_resource.error().code, ErrorCode::PermissionDenied);
+
+  auto bad_width = run("bad-width");
+  ASSERT_FALSE(bad_width.ok());
+  EXPECT_EQ(bad_width.error().code, ErrorCode::InvalidRequest);
+
+  auto cancelled = run("cancel");
+  ASSERT_FALSE(cancelled.ok());
+  EXPECT_EQ(cancelled.error().code, ErrorCode::Cancelled);
+
+  auto source_error = run("source-error");
+  ASSERT_FALSE(source_error.ok());
+  EXPECT_EQ(source_error.error().code, ErrorCode::NotFound);
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, ImageCacheOpenTeesAndHitsCache) {
+  TempTree tree;
+  tree.add_plugin("01-search", "search", search_plugin(R"(
+    local function source(ctx)
+      _G.image_cache_source_calls = (_G.image_cache_source_calls or 0) + 1
+      return host.bytes.reader("hello")
+    end
+    local pending, open_err = host.image_cache.open(
+      { resource_id = "lua-search:album:shared", width = 64 },
+      source, { mime_type = "image/jpeg" })
+    if not pending then
+      return nil, open_err or { code = "internal", message = "open failed" }
+    end
+    local reader, await_err = pending:await()
+    if not reader then
+      return nil, await_err or { code = "internal", message = "await failed" }
+    end
+    local data, read_err = reader:read(32):await()
+    reader:close()
+    if data ~= "hello" then
+      return nil, {
+        code = "internal",
+        message = "bad bytes[" .. tostring(data) .. "][" ..
+            tostring(read_err and read_err.code) .. "]",
+      }
+    end
+    if (_G.image_cache_source_calls or 0) ~= 1 then
+      return nil, { code = "internal", message = "source was called again" }
+    end
+    return { items = {} }
+  )"));
+
+  auto registry = media_library::make_library_registry();
+  auto options = std::make_shared<media_library::CacheLibraryOptions>();
+  options->directory = tree.path() / "cache";
+  auto cache = std::make_shared<media_library::CacheLibrary>(*options);
+  std::string cache_error;
+  ASSERT_TRUE(cache->init(cache_error)) << cache_error;
+
+  PluginHost host(host_options(tree, registry, nullptr, {}, cache));
+  auto loaded = host.load_all();
+  ASSERT_TRUE(loaded.ok()) << (loaded.ok() ? "" : loaded.error().message);
+
+  auto library = registry->library("lua-search");
+  ASSERT_NE(library, nullptr);
+  auto provider_opt = library->capability<media_library::Searcher>();
+  ASSERT_TRUE(provider_opt.has_value());
+  auto &provider = provider_opt->get();
+
+  auto run = [&](const char *text) {
+    media_library::SearchQuery query;
+    query.text = text;
+    media_library::CallContext ctx;
+    ctx.cancel = std::make_shared<media_library::RequestCancel>();
+    return provider.search(query, ctx);
+  };
+
+  auto first = run("first");
+  ASSERT_TRUE(first.ok()) << first.error().message;
+  auto second = run("second");
+  ASSERT_TRUE(second.ok()) << second.error().message;
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, ImageCacheOpenWithoutCacheFallsBackToSource) {
+  TempTree tree;
+  tree.add_plugin("01-search", "search", search_plugin(R"(
+    local function source(ctx)
+      _G.image_cache_source_calls = (_G.image_cache_source_calls or 0) + 1
+      return host.bytes.reader("hello")
+    end
+    for _ = 1, 2 do
+      local pending, open_err = host.image_cache.open(
+        { resource_id = "lua-search:album:nocache" }, source)
+      if not pending then
+        return nil, open_err or { code = "internal", message = "open failed" }
+      end
+      local reader, await_err = pending:await()
+      if not reader then
+        return nil, await_err or { code = "internal", message = "await failed" }
+      end
+      local data = reader:read(32):await()
+      reader:close()
+      if data ~= "hello" then
+        return nil, { code = "internal", message = "bad bytes" }
+      end
+    end
+    if (_G.image_cache_source_calls or 0) ~= 2 then
+      return nil, {
+        code = "internal",
+        message = "source calls:" .. tostring(_G.image_cache_source_calls),
+      }
+    end
+    return { items = {} }
+  )"));
+
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto loaded = host.load_all();
+  ASSERT_TRUE(loaded.ok()) << (loaded.ok() ? "" : loaded.error().message);
+
+  auto library = registry->library("lua-search");
+  ASSERT_NE(library, nullptr);
+  auto provider_opt = library->capability<media_library::Searcher>();
+  ASSERT_TRUE(provider_opt.has_value());
+  auto &provider = provider_opt->get();
+
+  media_library::SearchQuery query;
+  query.text = "no-cache";
+  media_library::CallContext ctx;
+  ctx.cancel = std::make_shared<media_library::RequestCancel>();
+  auto result = provider.search(query, ctx);
+  ASSERT_TRUE(result.ok()) << result.error().message;
 
   host.close();
 }
