@@ -836,8 +836,84 @@ host.capture_reader(reader)
 // host.http.open_stream 测试
 // ---------------------------------------------------------------------------
 
+long long test_range_start(const HttpRequest &request) {
+  const auto it = request.headers.find("range");
+  if (it == request.headers.end()) {
+    return -1;
+  }
+  const std::string &value = it->second;
+  if (value.rfind("bytes=", 0) != 0) {
+    return -1;
+  }
+  const std::size_t dash = value.find('-', 6);
+  if (dash == std::string::npos || dash == 6) {
+    return -1;
+  }
+  try {
+    return std::stoll(value.substr(6, dash - 6));
+  } catch (...) {
+    return -1;
+  }
+}
+
 LocalHttpServer::Handler make_test_handler() {
   return [](const HttpRequest &request, int fd) {
+    if (request.path == "/seekable" || request.path == "/seekable-nolen" ||
+        request.path == "/seekable-ignore-range") {
+      const std::string body =
+          request.path == "/seekable-nolen" ? "abcde" : "0123456789";
+      const long long size = static_cast<long long>(body.size());
+      if (request.path == "/seekable-ignore-range") {
+        send_all(fd, response_bytes(200, "OK",
+                                    {{"Content-Type", "audio/mpeg"},
+                                     {"Content-Length", std::to_string(size)},
+                                     {"Accept-Ranges", "bytes"}},
+                                    body));
+        return;
+      }
+      const long long start = test_range_start(request);
+      if (start >= 0) {
+        if (start >= size) {
+          send_all(fd, response_bytes(416, "Range Not Satisfiable",
+                                      {{"Content-Range",
+                                        "bytes */" + std::to_string(size)},
+                                       {"Content-Length", "0"}},
+                                      ""));
+          return;
+        }
+        const std::string part = body.substr(static_cast<std::size_t>(start));
+        send_all(fd, response_bytes(
+                         206, "Partial Content",
+                         {{"Content-Type", "audio/mpeg"},
+                          {"Content-Range", "bytes " + std::to_string(start) +
+                                                "-" + std::to_string(size - 1) +
+                                                "/" + std::to_string(size)},
+                          {"Content-Length", std::to_string(part.size())},
+                          {"Accept-Ranges", "bytes"}},
+                         part));
+        return;
+      }
+      if (request.path == "/seekable-nolen") {
+        send_all(fd, response_bytes(200, "OK",
+                                    {{"Content-Type", "audio/mpeg"},
+                                     {"Accept-Ranges", "bytes"}},
+                                    body));
+        return;
+      }
+      send_all(fd, response_bytes(200, "OK",
+                                  {{"Content-Type", "audio/mpeg"},
+                                   {"Content-Length", std::to_string(size)},
+                                   {"Accept-Ranges", "bytes"}},
+                                  body));
+      return;
+    }
+    if (request.path == "/seekable-redirect") {
+      send_all(fd, response_bytes(302, "Found",
+                                  {{"Location", "/seekable"},
+                                   {"Content-Length", "0"}},
+                                  ""));
+      return;
+    }
     if (request.path == "/hello") {
       send_all(fd,
                response_bytes(200, "OK",
@@ -1012,6 +1088,115 @@ assert(redir ~= nil and redir.status == 200)
 assert(redir.final_url == base .. "/hello")
 assert(redir.headers["content-type"] == "audio/mpeg")
 assert(redir.reader:read(5):await() == "hello")
+)";
+  tree.add_plugin("demo", "demo-id", script);
+
+  PluginHost host(options_for(tree, {make_http_module()}));
+  expect_load_ok(host);
+  host.close();
+}
+
+TEST(PluginByteIoHttpTest, OpenStreamSeekableReaderReopensWithRange) {
+  LocalHttpServer server(make_test_handler());
+  const std::string base =
+      "http://127.0.0.1:" + std::to_string(server.port());
+
+  TempTree tree;
+  const std::string script =
+      "local base = \"" + base + "\"\n" + R"(
+local res = host.http.open_stream{url = base .. "/seekable"}:await()
+assert(res ~= nil and res.status == 200)
+assert(res.metadata.seekable == true)
+assert(res.metadata.size_bytes == 10)
+local r = res.reader
+local info = r:info()
+assert(info.seekable == true and info.size_bytes == 10)
+
+local first, first_err = r:read(2):await()
+assert(first == "01" and first_err == nil)
+assert(r:seek(5) == true)
+local rest, rest_err = r:read(10):await()
+assert(rest == "56789" and rest_err == nil)
+assert(r:read(1):await() == "")
+
+assert(r:seek(3) == true)
+assert(r:read(4):await() == "3456")
+assert(r:read(10):await() == "789")
+
+assert(r:seek(100) == true)
+assert(r:read(1):await() == "")
+
+assert(r:seek(0) == true)
+assert(r:read(3):await() == "012")
+
+local neg, neg_err = r:seek(-1)
+assert(neg == nil and neg_err.code == host.enums.error_code.invalid_request)
+assert(r:close() == true)
+
+-- 初始请求自带 Range：offset 按 Content-Range 起点初始化。
+local ranged = host.http.open_stream{
+  url = base .. "/seekable",
+  headers = { ["Range"] = "bytes=4-" },
+}:await()
+assert(ranged ~= nil and ranged.status == 206)
+assert(ranged.metadata.seekable == true)
+assert(ranged.metadata.size_bytes == 10)
+assert(ranged.reader:read(3):await() == "456")
+assert(ranged.reader:seek(8) == true)
+assert(ranged.reader:read(5):await() == "89")
+assert(ranged.reader:seek(0) == true)
+assert(ranged.reader:read(4):await() == "0123")
+assert(ranged.reader:close() == true)
+
+-- 总长未知时 seek 越过末尾，由 416 Content-Range 得到 EOF。
+local unknown = host.http.open_stream{url = base .. "/seekable-nolen"}:await()
+assert(unknown ~= nil and unknown.status == 200)
+assert(unknown.metadata.seekable == true)
+assert(unknown.metadata.size_bytes == -1)
+assert(unknown.reader:read(5):await() == "abcde")
+assert(unknown.reader:seek(10) == true)
+local eof, eof_err = unknown.reader:read(1):await()
+assert(eof == "" and eof_err == nil)
+assert(unknown.reader:info().size_bytes == 5)
+assert(unknown.reader:close() == true)
+)";
+  tree.add_plugin("demo", "demo-id", script);
+
+  PluginHost host(options_for(tree, {make_http_module()}));
+  expect_load_ok(host);
+  host.close();
+}
+
+TEST(PluginByteIoHttpTest, OpenStreamSeekableRedirectAndRangeMismatch) {
+  LocalHttpServer server(make_test_handler());
+  const std::string base =
+      "http://127.0.0.1:" + std::to_string(server.port());
+
+  TempTree tree;
+  const std::string script =
+      "local base = \"" + base + "\"\n" + R"(
+local redir = host.http.open_stream{url = base .. "/seekable-redirect"}:await()
+assert(redir ~= nil and redir.status == 200)
+assert(redir.final_url == base .. "/seekable")
+assert(redir.metadata.seekable == true)
+assert(redir.reader:read(1):await() == "0")
+assert(redir.reader:seek(5) == true)
+assert(redir.reader:read(10):await() == "56789")
+assert(redir.reader:close() == true)
+
+-- 上游声称支持 Range 却对非零偏移返回 200：必须报错，不能当作正确字节。
+local liar = host.http.open_stream{
+  url = base .. "/seekable-ignore-range",
+}:await()
+assert(liar ~= nil and liar.metadata.seekable == true)
+assert(liar.reader:seek(5) == true)
+local value, err = liar.reader:read(4):await()
+assert(value == nil)
+assert(err ~= nil and
+       err.code == host.enums.error_code.provider_unavailable)
+local again, again_err = liar.reader:read(4):await()
+assert(again == nil and
+       again_err.code == host.enums.error_code.provider_unavailable)
 )";
   tree.add_plugin("demo", "demo-id", script);
 

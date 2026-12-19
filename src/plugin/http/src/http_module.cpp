@@ -279,6 +279,133 @@ parse_content_range_total(const std::string &value) {
   return parse_nonnegative_size(total);
 }
 
+struct ParsedContentRange {
+  bool has_range = false;
+  std::int64_t start = 0;
+  std::int64_t end = 0;
+  std::optional<std::int64_t> total;
+};
+
+// 解析 `bytes <start>-<end>/<total>` 与 416 的 `bytes */<total>`。
+// 单位只接受 bytes；total 允许 `*`。
+std::optional<ParsedContentRange>
+parse_content_range(const std::string &value) {
+  std::string_view text = trim_ascii(value);
+  const std::size_t unit_end = text.find_first_of(" \t");
+  if (unit_end == std::string_view::npos || unit_end == 0) {
+    return std::nullopt;
+  }
+  if (lower_ascii(std::string(text.substr(0, unit_end))) != "bytes") {
+    return std::nullopt;
+  }
+  text = trim_ascii(text.substr(unit_end + 1));
+  const std::size_t slash = text.find('/');
+  if (slash == std::string_view::npos || slash == 0) {
+    return std::nullopt;
+  }
+  const std::string_view range_spec = trim_ascii(text.substr(0, slash));
+  const std::string_view total_spec = trim_ascii(text.substr(slash + 1));
+  if (range_spec.empty() || total_spec.empty()) {
+    return std::nullopt;
+  }
+
+  ParsedContentRange out;
+  if (total_spec != "*") {
+    const auto total = parse_nonnegative_size(total_spec);
+    if (!total.has_value()) {
+      return std::nullopt;
+    }
+    out.total = *total;
+  }
+  if (range_spec == "*") {
+    return out;
+  }
+  const std::size_t dash = range_spec.find('-');
+  if (dash == std::string_view::npos || dash == 0 ||
+      dash + 1 >= range_spec.size()) {
+    return std::nullopt;
+  }
+  const auto start = parse_nonnegative_size(range_spec.substr(0, dash));
+  const auto end = parse_nonnegative_size(range_spec.substr(dash + 1));
+  if (!start.has_value() || !end.has_value() || *end < *start) {
+    return std::nullopt;
+  }
+  if (out.total.has_value() && *out.total <= *end) {
+    return std::nullopt;
+  }
+  out.has_range = true;
+  out.start = *start;
+  out.end = *end;
+  return out;
+}
+
+bool header_has_token(std::string_view value, const char *token) {
+  std::size_t start = 0;
+  while (start <= value.size()) {
+    const std::size_t comma = value.find(',', start);
+    const std::string_view part =
+        trim_ascii(value.substr(start, comma == std::string_view::npos
+                                           ? std::string_view::npos
+                                           : comma - start));
+    if (lower_ascii(std::string(part)) == token) {
+      return true;
+    }
+    if (comma == std::string_view::npos) {
+      break;
+    }
+    start = comma + 1;
+  }
+  return false;
+}
+
+bool accepts_byte_ranges(
+    long status, const std::map<std::string, std::string> &headers) {
+  if (status == 206) {
+    return true;
+  }
+  const auto it = headers.find("accept-ranges");
+  if (it == headers.end()) {
+    return false;
+  }
+  return header_has_token(it->second, "bytes");
+}
+
+std::vector<std::string>
+headers_with_range(const std::vector<std::string> &headers,
+                   std::int64_t offset) {
+  std::vector<std::string> out;
+  out.reserve(headers.size() + 1);
+  for (const std::string &line : headers) {
+    const std::size_t colon = line.find(':');
+    if (colon != std::string::npos) {
+      const std::string_view name =
+          trim_ascii(std::string_view(line).substr(0, colon));
+      if (lower_ascii(std::string(name)) == "range") {
+        continue;
+      }
+    }
+    out.push_back(line);
+  }
+  out.push_back("Range: bytes=" + std::to_string(offset) + "-");
+  return out;
+}
+
+std::int64_t initial_stream_offset(
+    long status, const std::map<std::string, std::string> &headers) {
+  if (status != 206) {
+    return 0;
+  }
+  const auto it = headers.find("content-range");
+  if (it == headers.end()) {
+    return 0;
+  }
+  const auto parsed = parse_content_range(it->second);
+  if (!parsed.has_value() || !parsed->has_range) {
+    return 0;
+  }
+  return parsed->start;
+}
+
 std::map<std::string, std::string>
 normalize_headers(const std::map<std::string, std::string> &headers) {
   std::map<std::string, std::string> out;
@@ -293,7 +420,7 @@ io::StreamInfo build_stream_info(
   io::StreamInfo info;
   info.mime_type.clear();
   info.size_bytes = -1;
-  info.seekable = false;
+  info.seekable = accepts_byte_ranges(status, headers);
   info.etag.reset();
 
   const auto get = [&headers](const char *key) -> const std::string * {
@@ -311,6 +438,12 @@ io::StreamInfo build_stream_info(
       if (total.has_value()) {
         info.size_bytes = *total;
         size_set = true;
+      } else {
+        const auto parsed = parse_content_range(*content_range);
+        if (parsed.has_value() && !parsed->total.has_value()) {
+          // 206 的 Content-Length 只是本段长度，不能当作总长。
+          size_set = true;
+        }
       }
     }
   }
@@ -350,18 +483,61 @@ sol::table make_stream_info_table(sol::state_view view,
   return table;
 }
 
+struct OpenRequest {
+  std::string url;
+  std::vector<std::string> headers;
+  std::int64_t timeout_ms = 10000;
+  std::shared_ptr<http_client::CookieJar> cookie_jar;
+};
+
+struct OpenedStream {
+  http_client::Stream stream;
+  io::StreamInfo metadata;
+  long status = 0;
+  std::map<std::string, std::string> headers;
+  std::string final_url;
+};
+
+struct OpenAttempt {
+  bool ok = false;
+  bool cancelled = false;
+  OpenedStream opened;
+  const char *error_code = nullptr;
+  std::string error_message;
+  bool error_retryable = false;
+};
+
+void close_http_stream(http_client::Stream &stream) noexcept {
+  if (stream.close) {
+    try {
+      stream.close();
+    } catch (...) {
+    }
+  }
+}
+
+OpenAttempt open_http_stream(const OpenRequest &request,
+                             const std::function<bool()> &cancelled);
+
 // 已打开的响应流读取者。线程约定与 IByteReader 一致：read 只在 stream pool
 // 的工作线程串行调用；abort()/close 可从 runner 线程调用，通过 Stream.close
 // 唤醒并终止阻塞读取，不参与 read 的互斥锁。
-class HttpByteReader final : public io::IByteReader,
-                             public io::IStreamMetadata {
+//
+// 不直接实现 ISeekableReader：只有上游明确支持字节范围（206 或
+// Accept-Ranges: bytes）时，才由 SeekableHttpByteReader 提供 seek 能力。
+// seek 本身只记录偏移并关闭当前连接，下一次 read 再带 Range 重连。
+class HttpByteReader : public io::IByteReader,
+                       public io::IStreamMetadata {
 public:
-  HttpByteReader(http_client::Stream stream, io::StreamInfo info)
-      : read_(std::move(stream.read)),
-        close_(std::move(stream.close)),
-        info_(std::move(info)) {}
+  HttpByteReader(OpenRequest request, OpenedStream opened)
+      : request_(std::move(request)),
+        info_(opened.metadata),
+        final_url_(std::move(opened.final_url)),
+        offset_(initial_stream_offset(opened.status, opened.headers)) {
+    install_stream(std::move(opened.stream));
+  }
 
-  ~HttpByteReader() override { close_transport_once(); }
+  ~HttpByteReader() override { close_handle(); }
 
   Result<std::size_t, io::ByteIoError>
   read(io::ByteSpan buffer) override {
@@ -376,73 +552,398 @@ public:
     if (buffer.size() == 0 || eof_.load(std::memory_order_acquire)) {
       return Result<std::size_t, io::ByteIoError>::success(0);
     }
+
+    if (const std::int64_t known = known_size();
+        known >= 0 && offset_ >= known) {
+      eof_.store(true, std::memory_order_release);
+      close_handle();
+      return Result<std::size_t, io::ByteIoError>::success(0);
+    }
+
     if (!read_) {
-      failed_.store(true, std::memory_order_release);
-      close_transport_once();
-      return Result<std::size_t, io::ByteIoError>::failure(
-          io::ByteIoError::Disconnected);
+      ReconnectStatus status = ReconnectStatus::Failed;
+      try {
+        status = reconnect();
+      } catch (...) {
+        status = ReconnectStatus::Failed;
+      }
+      if (status == ReconnectStatus::Aborted) {
+        close_handle();
+        return Result<std::size_t, io::ByteIoError>::failure(
+            io::ByteIoError::Aborted);
+      }
+      if (status == ReconnectStatus::Failed) {
+        failed_.store(true, std::memory_order_release);
+        close_handle();
+        return Result<std::size_t, io::ByteIoError>::failure(
+            io::ByteIoError::Disconnected);
+      }
+      if (eof_.load(std::memory_order_acquire)) {
+        return Result<std::size_t, io::ByteIoError>::success(0);
+      }
+      if (!read_) {
+        failed_.store(true, std::memory_order_release);
+        close_handle();
+        return Result<std::size_t, io::ByteIoError>::failure(
+            io::ByteIoError::Disconnected);
+      }
+    }
+
+    std::size_t want = buffer.size();
+    if (const std::int64_t known = known_size(); known >= 0) {
+      const std::int64_t remaining = known - offset_;
+      if (remaining <= 0) {
+        eof_.store(true, std::memory_order_release);
+        close_handle();
+        return Result<std::size_t, io::ByteIoError>::success(0);
+      }
+      if (static_cast<std::uint64_t>(want) >
+          static_cast<std::uint64_t>(remaining)) {
+        want = static_cast<std::size_t>(remaining);
+      }
     }
     long long got = -1;
     try {
-      got = read_(reinterpret_cast<char *>(buffer.data()), buffer.size());
+      got = read_(reinterpret_cast<char *>(buffer.data()), want);
     } catch (...) {
       got = -1;
     }
     if (got > 0) {
+      offset_ += got;
       return Result<std::size_t, io::ByteIoError>::success(
           static_cast<std::size_t>(got));
     }
     if (got == 0) {
       eof_.store(true, std::memory_order_release);
+      close_handle();
       return Result<std::size_t, io::ByteIoError>::success(0);
     }
     if (aborted_.load(std::memory_order_acquire)) {
+      close_handle();
       return Result<std::size_t, io::ByteIoError>::failure(
           io::ByteIoError::Aborted);
     }
     failed_.store(true, std::memory_order_release);
-    close_transport_once();
+    close_handle();
     return Result<std::size_t, io::ByteIoError>::failure(
         io::ByteIoError::Disconnected);
   }
 
   void abort() noexcept override {
     aborted_.store(true, std::memory_order_release);
-    close_transport_once();
-  }
-
-  io::StreamInfo info() const override { return info_; }
-
-  Status prepare() override { return Status::success(); }
-
-private:
-  void close_transport_once() noexcept {
-    if (close_done_.exchange(true, std::memory_order_acq_rel)) {
-      return;
+    std::function<void()> fn;
+    {
+      std::lock_guard<std::mutex> lock(cancel_mutex_);
+      fn = cancel_fn_;
     }
-    if (close_) {
+    if (fn) {
       try {
-        close_();
+        fn();
       } catch (...) {
       }
     }
   }
 
+  io::StreamInfo info() const override {
+    std::lock_guard<std::mutex> lock(info_mutex_);
+    return info_;
+  }
+
+  Status prepare() override { return Status::success(); }
+
+protected:
+  Result<void, io::ByteIoError> seek_offset(std::int64_t offset) {
+    if (offset < 0) {
+      return Result<void, io::ByteIoError>::failure(
+          io::ByteIoError::InvalidArgument);
+    }
+    if (aborted_.load(std::memory_order_acquire)) {
+      return Result<void, io::ByteIoError>::failure(io::ByteIoError::Aborted);
+    }
+    if (failed_.load(std::memory_order_acquire)) {
+      return Result<void, io::ByteIoError>::failure(
+          io::ByteIoError::Disconnected);
+    }
+    close_handle();
+    if (aborted_.load(std::memory_order_acquire)) {
+      return Result<void, io::ByteIoError>::failure(io::ByteIoError::Aborted);
+    }
+    offset_ = offset;
+    const std::int64_t known = known_size();
+    eof_.store(known >= 0 && offset >= known, std::memory_order_release);
+    return Result<void, io::ByteIoError>::success();
+  }
+
+private:
+  enum class ReconnectStatus { Ok, Aborted, Failed };
+
+  void install_stream(http_client::Stream stream) {
+    read_ = std::move(stream.read);
+    close_ = std::move(stream.close);
+    {
+      std::lock_guard<std::mutex> lock(cancel_mutex_);
+      cancel_fn_ = close_;
+    }
+    if (aborted_.load(std::memory_order_acquire)) {
+      close_handle();
+    }
+  }
+
+  void close_handle() noexcept {
+    std::function<void()> fn;
+    {
+      std::lock_guard<std::mutex> lock(cancel_mutex_);
+      fn = std::move(cancel_fn_);
+      cancel_fn_ = nullptr;
+    }
+    if (fn) {
+      try {
+        fn();
+      } catch (...) {
+      }
+    }
+    read_ = nullptr;
+    close_ = nullptr;
+  }
+
+  std::int64_t known_size() const {
+    std::lock_guard<std::mutex> lock(info_mutex_);
+    return info_.size_bytes;
+  }
+
+  void set_known_size(std::int64_t total) {
+    std::lock_guard<std::mutex> lock(info_mutex_);
+    if (info_.size_bytes < 0) {
+      info_.size_bytes = total;
+    }
+  }
+
+  void merge_missing_metadata(const io::StreamInfo &fresh, bool merge_size) {
+    std::lock_guard<std::mutex> lock(info_mutex_);
+    if (info_.mime_type.empty()) {
+      info_.mime_type = fresh.mime_type;
+    }
+    if (merge_size && info_.size_bytes < 0 && fresh.size_bytes >= 0) {
+      info_.size_bytes = fresh.size_bytes;
+    }
+    if (!info_.etag.has_value() && fresh.etag.has_value()) {
+      info_.etag = fresh.etag;
+    }
+  }
+
+  ReconnectStatus reconnect() {
+    if (aborted_.load(std::memory_order_acquire)) {
+      return ReconnectStatus::Aborted;
+    }
+    OpenRequest next = request_;
+    next.url = final_url_;
+    next.headers = headers_with_range(request_.headers, offset_);
+    OpenAttempt attempt = open_http_stream(
+        next, [this]() { return aborted_.load(std::memory_order_acquire); });
+    if (!attempt.ok) {
+      if (attempt.cancelled || aborted_.load(std::memory_order_acquire)) {
+        return ReconnectStatus::Aborted;
+      }
+      return ReconnectStatus::Failed;
+    }
+    if (aborted_.load(std::memory_order_acquire)) {
+      close_http_stream(attempt.opened.stream);
+      return ReconnectStatus::Aborted;
+    }
+
+    const long status = attempt.opened.status;
+    const auto &headers = attempt.opened.headers;
+    if (status == 200) {
+      // 只有从 0 开始时忽略 Range 的 200 才与当前偏移一致。
+      if (offset_ != 0) {
+        close_http_stream(attempt.opened.stream);
+        return ReconnectStatus::Failed;
+      }
+      merge_missing_metadata(attempt.opened.metadata, /*merge_size=*/true);
+    } else if (status == 206) {
+      const auto it = headers.find("content-range");
+      if (it == headers.end()) {
+        close_http_stream(attempt.opened.stream);
+        return ReconnectStatus::Failed;
+      }
+      const auto range = parse_content_range(it->second);
+      if (!range.has_value() || !range->has_range ||
+          range->start != offset_) {
+        close_http_stream(attempt.opened.stream);
+        return ReconnectStatus::Failed;
+      }
+      const std::int64_t known = known_size();
+      if (range->total.has_value()) {
+        if (known >= 0 && *range->total != known) {
+          close_http_stream(attempt.opened.stream);
+          return ReconnectStatus::Failed;
+        }
+        if (known < 0) {
+          set_known_size(*range->total);
+        }
+      }
+      merge_missing_metadata(attempt.opened.metadata, /*merge_size=*/false);
+    } else if (status == 416) {
+      std::optional<std::int64_t> total;
+      if (const auto it = headers.find("content-range");
+          it != headers.end()) {
+        const auto range = parse_content_range(it->second);
+        if (range.has_value() && range->total.has_value()) {
+          total = range->total;
+        }
+      }
+      if (!total.has_value()) {
+        close_http_stream(attempt.opened.stream);
+        return ReconnectStatus::Failed;
+      }
+      const std::int64_t known = known_size();
+      if (known >= 0 && *total != known) {
+        close_http_stream(attempt.opened.stream);
+        return ReconnectStatus::Failed;
+      }
+      if (offset_ < *total) {
+        close_http_stream(attempt.opened.stream);
+        return ReconnectStatus::Failed;
+      }
+      set_known_size(*total);
+      eof_.store(true, std::memory_order_release);
+      close_http_stream(attempt.opened.stream);
+      request_ = std::move(next);
+      final_url_ = std::move(attempt.opened.final_url);
+      return ReconnectStatus::Ok;
+    } else {
+      close_http_stream(attempt.opened.stream);
+      return ReconnectStatus::Failed;
+    }
+
+    request_ = std::move(next);
+    final_url_ = std::move(attempt.opened.final_url);
+    install_stream(std::move(attempt.opened.stream));
+    if (aborted_.load(std::memory_order_acquire)) {
+      close_handle();
+      return ReconnectStatus::Aborted;
+    }
+    return ReconnectStatus::Ok;
+  }
+
+  OpenRequest request_;
+  std::string final_url_;
+  std::int64_t offset_ = 0;
   std::function<long long(char *, std::size_t)> read_;
   std::function<void()> close_;
+  mutable std::mutex info_mutex_;
   io::StreamInfo info_;
+  std::mutex cancel_mutex_;
+  std::function<void()> cancel_fn_;
   std::atomic<bool> aborted_{false};
   std::atomic<bool> failed_{false};
   std::atomic<bool> eof_{false};
-  std::atomic<bool> close_done_{false};
 };
 
-struct OpenRequest {
-  std::string url;
-  std::vector<std::string> headers;
-  std::int64_t timeout_ms = 10000;
-  std::shared_ptr<http_client::CookieJar> cookie_jar;
+class SeekableHttpByteReader final : public HttpByteReader,
+                                     public io::ISeekableReader {
+public:
+  using HttpByteReader::HttpByteReader;
+
+  Result<void, io::ByteIoError> seek(std::int64_t offset) override {
+    return seek_offset(offset);
+  }
 };
+
+OpenAttempt open_http_stream(const OpenRequest &request,
+                             const std::function<bool()> &cancelled) {
+  const auto failed = [](const char *code, std::string message,
+                         bool retryable) {
+    OpenAttempt attempt;
+    attempt.error_code = code;
+    attempt.error_message = std::move(message);
+    attempt.error_retryable = retryable;
+    return attempt;
+  };
+  const auto was_cancelled = []() {
+    OpenAttempt attempt;
+    attempt.cancelled = true;
+    return attempt;
+  };
+  const std::int64_t deadline = steady_now_ms() + request.timeout_ms;
+  std::string current_url = request.url;
+  int redirects = 0;
+
+  while (true) {
+    if (cancelled && cancelled()) {
+      return was_cancelled();
+    }
+    http_client::Url parsed;
+    if (!http_client::parseUrl(current_url, parsed) || parsed.host.empty()) {
+      return failed("provider_unavailable", "url 无效", false);
+    }
+    const std::int64_t remaining = deadline - steady_now_ms();
+    if (remaining <= 0) {
+      return failed("timeout", "请求超时", true);
+    }
+    const std::vector<std::string> hop_headers =
+        build_hop_headers(request.headers, request.cookie_jar, current_url);
+    http_client::Stream stream;
+    try {
+      stream = http_client::openStream(
+          parsed, parsed.path, hop_headers, remaining,
+          /*max_redirects=*/0, /*buffer_bytes=*/0, cancelled);
+    } catch (...) {
+      return failed("provider_unavailable", "HTTP 请求失败", true);
+    }
+    if (cancelled && cancelled()) {
+      close_http_stream(stream);
+      return was_cancelled();
+    }
+    if (stream.status == 0) {
+      const bool timed_out = stream.timed_out || steady_now_ms() >= deadline;
+      close_http_stream(stream);
+      if (timed_out) {
+        return failed("timeout", "请求超时", true);
+      }
+      return failed("provider_unavailable", "HTTP 请求失败", true);
+    }
+    if (request.cookie_jar && !stream.set_cookie.empty()) {
+      request.cookie_jar->absorb(current_url, stream.set_cookie);
+    }
+    if (is_redirect_status(stream.status)) {
+      const auto headers = normalize_headers(stream.headers);
+      const auto location_it = headers.find("location");
+      if (location_it != headers.end()) {
+        if (redirects >= kMaxRedirects) {
+          close_http_stream(stream);
+          return failed("provider_unavailable", "重定向次数超过 5 次", false);
+        }
+        std::string next_url;
+        if (!detail::resolve_redirect(parsed, location_it->second, next_url)) {
+          close_http_stream(stream);
+          return failed("provider_unavailable",
+                        "重定向地址无效或协议不受支持", false);
+        }
+        close_http_stream(stream);
+        ++redirects;
+        current_url = std::move(next_url);
+        continue;
+      }
+    }
+
+    OpenAttempt attempt;
+    try {
+      attempt.opened.status = stream.status;
+      attempt.opened.headers = normalize_headers(stream.headers);
+      attempt.opened.metadata =
+          build_stream_info(stream.status, attempt.opened.headers);
+      attempt.opened.final_url = current_url;
+      attempt.opened.stream = std::move(stream);
+      attempt.ok = true;
+    } catch (...) {
+      close_http_stream(stream);
+      close_http_stream(attempt.opened.stream);
+      return failed("internal", "无法创建流读取器", false);
+    }
+    return attempt;
+  }
+}
 
 struct StreamOpenOutcome {
   bool ok = false;
@@ -686,106 +1187,40 @@ private:
 
 void execute_open(const std::shared_ptr<PendingStreamOpen> &pending,
                   OpenRequest request) {
-  const std::int64_t deadline = steady_now_ms() + request.timeout_ms;
-  std::string current_url = request.url;
-  int redirects = 0;
-
-  while (true) {
-    if (pending->is_cancelled()) {
+  OpenAttempt attempt = open_http_stream(
+      request, [pending]() { return pending->is_cancelled(); });
+  if (!attempt.ok) {
+    if (attempt.cancelled) {
       return;
     }
-    http_client::Url parsed;
-    if (!http_client::parseUrl(current_url, parsed) || parsed.host.empty()) {
-      pending->fail("provider_unavailable", "url 无效", false);
-      return;
-    }
-    const std::int64_t remaining = deadline - steady_now_ms();
-    if (remaining <= 0) {
-      pending->fail("timeout", "请求超时", true);
-      return;
-    }
-    const std::vector<std::string> hop_headers =
-        build_hop_headers(request.headers, request.cookie_jar, current_url);
-    http_client::Stream stream;
-    try {
-      stream = http_client::openStream(
-          parsed, parsed.path, hop_headers, remaining,
-          /*max_redirects=*/0, /*buffer_bytes=*/0,
-          [pending]() { return pending->is_cancelled(); });
-    } catch (...) {
-      pending->fail("provider_unavailable", "HTTP 请求失败", true);
-      return;
-    }
-    const auto close_stream = [&stream]() noexcept {
-      if (stream.close) {
-        try {
-          stream.close();
-        } catch (...) {
-        }
-      }
-    };
-    if (pending->is_cancelled()) {
-      close_stream();
-      return;
-    }
-    if (stream.status == 0) {
-      const bool timed_out =
-          stream.timed_out || steady_now_ms() >= deadline;
-      close_stream();
-      if (timed_out) {
-        pending->fail("timeout", "请求超时", true);
-      } else {
-        pending->fail("provider_unavailable", "HTTP 请求失败", true);
-      }
-      return;
-    }
-    if (request.cookie_jar && !stream.set_cookie.empty()) {
-      request.cookie_jar->absorb(current_url, stream.set_cookie);
-    }
-    if (is_redirect_status(stream.status)) {
-      const auto headers = normalize_headers(stream.headers);
-      const auto location_it = headers.find("location");
-      if (location_it != headers.end()) {
-        if (redirects >= kMaxRedirects) {
-          close_stream();
-          pending->fail("provider_unavailable", "重定向次数超过 5 次", false);
-          return;
-        }
-        std::string next_url;
-        if (!detail::resolve_redirect(parsed, location_it->second, next_url)) {
-          close_stream();
-          pending->fail("provider_unavailable",
-                        "重定向地址无效或协议不受支持", false);
-          return;
-        }
-        close_stream();
-        ++redirects;
-        current_url = std::move(next_url);
-        continue;
-      }
-    }
-
-    StreamOpenOutcome outcome;
-    try {
-      const long status = stream.status;
-      outcome.headers = normalize_headers(stream.headers);
-      outcome.metadata = build_stream_info(status, outcome.headers);
-      outcome.status = status;
-      outcome.final_url = current_url;
-      outcome.reader =
-          std::make_unique<HttpByteReader>(std::move(stream), outcome.metadata);
-      outcome.ok = true;
-    } catch (...) {
-      close_stream();
-      pending->fail("internal", "无法创建流读取器", false);
-      return;
-    }
-    try {
-      pending->complete(std::move(outcome));
-    } catch (...) {
-      // complete 失败时 outcome 已在栈上析构，reader 析构会自动关闭流。
-    }
+    pending->fail(attempt.error_code, attempt.error_message,
+                  attempt.error_retryable);
     return;
+  }
+
+  StreamOpenOutcome outcome;
+  try {
+    outcome.headers = attempt.opened.headers;
+    outcome.metadata = attempt.opened.metadata;
+    outcome.status = attempt.opened.status;
+    outcome.final_url = attempt.opened.final_url;
+    if (outcome.metadata.seekable) {
+      outcome.reader = std::make_unique<SeekableHttpByteReader>(
+          std::move(request), std::move(attempt.opened));
+    } else {
+      outcome.reader = std::make_unique<HttpByteReader>(
+          std::move(request), std::move(attempt.opened));
+    }
+    outcome.ok = true;
+  } catch (...) {
+    close_http_stream(attempt.opened.stream);
+    pending->fail("internal", "无法创建流读取器", false);
+    return;
+  }
+  try {
+    pending->complete(std::move(outcome));
+  } catch (...) {
+    // complete 失败时 outcome 已在栈上析构，reader 析构会自动关闭流。
   }
 }
 
