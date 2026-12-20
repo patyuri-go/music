@@ -274,6 +274,141 @@ public:
                                           const CallContext &ctx) = 0;
 };
 
+// 显式三态：未出现 / 设置为某值 / 显式清空。
+// PATCH 语义下，Unset 表示保持原值；Clear 只对可清空字段合法。
+template <typename T> struct Patch {
+  enum class State { Unset, Set, Clear };
+
+  State state = State::Unset;
+  T value{};
+
+  static Patch set(T v) {
+    Patch patch;
+    patch.state = State::Set;
+    patch.value = std::move(v);
+    return patch;
+  }
+
+  static Patch clear() {
+    Patch patch;
+    patch.state = State::Clear;
+    return patch;
+  }
+
+  bool is_unset() const { return state == State::Unset; }
+  bool is_set() const { return state == State::Set; }
+  bool is_clear() const { return state == State::Clear; }
+};
+
+// 创建曲目：storage_entity_id 与 title 必填；storage_entity_id 创建后不可改。
+struct TrackCreate {
+  std::string storage_entity_id;
+  std::string title;
+  std::optional<int> track_no;
+  std::optional<int> disc_no;
+  std::vector<ArtistRef> artists;
+  std::optional<AlbumRef> album;
+};
+
+struct TrackPatch {
+  Patch<std::string> title; // 只接受 Set；Clear 返回 invalid_request
+  Patch<int> track_no;
+  Patch<int> disc_no;
+  // Set 时整体替换并保留顺序；空列表或 Clear 表示清空。
+  Patch<std::vector<ArtistRef>> artists;
+  Patch<AlbumRef> album;
+};
+
+struct TrackUpdate {
+  TrackRef ref;
+  TrackPatch patch;
+};
+
+// 创建专辑：title 必填；album_artists 顺序即写入顺序。
+struct AlbumCreate {
+  std::string title;
+  std::optional<int> year;
+  std::vector<AlbumArtistRef> album_artists;
+  std::optional<std::string> artwork_storage_entity_id;
+};
+
+struct AlbumPatch {
+  Patch<std::string> title; // 只接受 Set；Clear 返回 invalid_request
+  Patch<int> year;
+  // Set 时整体替换并保留顺序；空列表或 Clear 表示清空。
+  Patch<std::vector<AlbumArtistRef>> album_artists;
+  Patch<std::string> artwork_storage_entity_id;
+};
+
+struct AlbumUpdate {
+  AlbumRef ref;
+  AlbumPatch patch;
+};
+
+// 创建艺术家：name 必填。
+struct ArtistCreate {
+  std::string name;
+  std::optional<std::string> sort_name;
+};
+
+struct ArtistPatch {
+  Patch<std::string> name;      // 只接受 Set；Clear 返回 invalid_request
+  Patch<std::string> sort_name; // Set / Clear
+};
+
+struct ArtistUpdate {
+  ArtistRef ref;
+  ArtistPatch patch;
+};
+
+struct TrackLyricsUpdate {
+  TrackRef ref;
+  std::optional<std::string> text; // nullopt 或空串表示清空歌词
+};
+
+// 可选能力：本地媒体库写实体（创建 / 更新 / 删除）。
+//
+// 写操作按实体类型分批，一次调用只处理一种实体；整批全成功或全失败，
+// 任一项失败则不产生任何修改并返回单个错误。输入顺序保留，空批次为合法
+// 空操作。同一批 update/delete 中出现重复 ref 视为请求不合法。关联实体
+// 只通过 SourceRef 引用本批开始前已存在的对象，不按名称自动创建。
+// 创建/更新返回写入后的完整实体快照，顺序与输入一一对应。
+class LibraryWriter {
+public:
+  virtual ~LibraryWriter() = default;
+
+  virtual Result<std::vector<Track>>
+  create_tracks(const std::vector<TrackCreate> &inputs,
+                const CallContext &ctx) = 0;
+  virtual Result<std::vector<Track>>
+  update_tracks(const std::vector<TrackUpdate> &inputs,
+                const CallContext &ctx) = 0;
+  virtual Status delete_tracks(const std::vector<TrackRef> &refs,
+                               const CallContext &ctx) = 0;
+
+  virtual Result<std::vector<Album>>
+  create_albums(const std::vector<AlbumCreate> &inputs,
+                const CallContext &ctx) = 0;
+  virtual Result<std::vector<Album>>
+  update_albums(const std::vector<AlbumUpdate> &inputs,
+                const CallContext &ctx) = 0;
+  virtual Status delete_albums(const std::vector<AlbumRef> &refs,
+                               const CallContext &ctx) = 0;
+
+  virtual Result<std::vector<Artist>>
+  create_artists(const std::vector<ArtistCreate> &inputs,
+                 const CallContext &ctx) = 0;
+  virtual Result<std::vector<Artist>>
+  update_artists(const std::vector<ArtistUpdate> &inputs,
+                 const CallContext &ctx) = 0;
+  virtual Status delete_artists(const std::vector<ArtistRef> &refs,
+                                const CallContext &ctx) = 0;
+
+  virtual Result<std::vector<Track>>
+  set_track_lyrics(const std::vector<TrackLyricsUpdate> &inputs,
+                   const CallContext &ctx) = 0;
+};
+
 // 可选能力：把封面描述变成字节流。
 //
 // ArtworkProvider 只返回 ArtworkRef（描述），不含字节；ArtworkBytes 负责
