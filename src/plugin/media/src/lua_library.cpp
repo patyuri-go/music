@@ -5,6 +5,7 @@
 #include "plugin/media/lua_info.h"
 #include "plugin/media/lua_lyrics.h"
 #include "plugin/media/lua_playlist_reader.h"
+#include "plugin/media/lua_playlist_writer.h"
 #include "plugin/media/lua_searcher.h"
 #include "plugin/media/lua_stream_resolver.h"
 
@@ -29,6 +30,12 @@ LuaLibrary::LuaLibrary(std::string library_id, std::string display_name,
     playlist_reader_ = std::make_shared<LuaPlaylistReader>(
         library_id_, executor_, callbacks_);
     register_capability<media_library::PlaylistReader>(playlist_reader_);
+  }
+  if (capabilities_.supports(media_library::CapabilityId::PlaylistWrite)) {
+    playlist_writer_ = std::make_shared<LuaPlaylistWriter>(library_id_,
+                                                           executor_,
+                                                           callbacks_);
+    register_capability<media_library::PlaylistWriter>(playlist_writer_);
   }
   if (capabilities_.supports(media_library::CapabilityId::StreamResolve)) {
     stream_resolver_ = std::make_shared<LuaStreamResolver>(
@@ -84,6 +91,14 @@ void LuaLibrary::release_callbacks() {
   callbacks_->get_album_info = sol::main_protected_function();
   callbacks_->get_artist_info = sol::main_protected_function();
   callbacks_->search = sol::main_protected_function();
+  callbacks_->create_playlist = sol::main_protected_function();
+  callbacks_->rename_playlist = sol::main_protected_function();
+  callbacks_->update_description = sol::main_protected_function();
+  callbacks_->delete_playlist = sol::main_protected_function();
+  callbacks_->add_tracks = sol::main_protected_function();
+  callbacks_->remove_tracks = sol::main_protected_function();
+  callbacks_->move_track = sol::main_protected_function();
+  callbacks_->clear_playlist = sol::main_protected_function();
 }
 
 } // namespace musicd::plugin

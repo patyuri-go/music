@@ -38,6 +38,10 @@ constexpr const char *kCatalogFunctions[] = {
 
 constexpr const char *kPlaylistFunctions[] = {"list_playlists",
                                               "get_playlist"};
+constexpr const char *kPlaylistWriterFunctions[] = {
+    "create_playlist", "rename_playlist", "update_description",
+    "delete_playlist", "add_tracks",       "remove_tracks",
+    "move_track",      "clear_playlist"};
 constexpr const char *kStreamFunctions[] = {"resolve_playback"};
 constexpr const char *kArtworkFunctions[] = {"get_artwork",
                                              "artwork_location"};
@@ -1173,6 +1177,7 @@ Status MediaLibraryModule::install(const PluginModuleContext &ctx) {
 
     bool has_catalog_read = false;
     bool has_playlist_read = false;
+    bool has_playlist_write = false;
     bool has_stream_resolve = false;
     bool has_artwork_read = false;
     bool has_lyrics_read = false;
@@ -1203,6 +1208,9 @@ Status MediaLibraryModule::install(const PluginModuleContext &ctx) {
           break;
         case media_library::CapabilityId::PlaylistRead:
           has_playlist_read = true;
+          break;
+        case media_library::CapabilityId::PlaylistWrite:
+          has_playlist_write = true;
           break;
         case media_library::CapabilityId::StreamResolve:
           has_stream_resolve = true;
@@ -1254,6 +1262,26 @@ Status MediaLibraryModule::install(const PluginModuleContext &ctx) {
           return register_error(
               L, "能力 playlist_read 需要函数 " +
                      std::string(kPlaylistFunctions[i]));
+        }
+        *refs[i] = sol::main_protected_function(fn);
+      }
+    }
+    if (has_playlist_write) {
+      sol::main_protected_function *refs[] = {
+          &callbacks->create_playlist, &callbacks->rename_playlist,
+          &callbacks->update_description, &callbacks->delete_playlist,
+          &callbacks->add_tracks, &callbacks->remove_tracks,
+          &callbacks->move_track, &callbacks->clear_playlist};
+      for (std::size_t i = 0;
+           i < sizeof(kPlaylistWriterFunctions) /
+                   sizeof(kPlaylistWriterFunctions[0]);
+           ++i) {
+        const sol::object fn =
+            spec.get<sol::object>(kPlaylistWriterFunctions[i]);
+        if (fn.get_type() != sol::type::function) {
+          return register_error(
+              L, "能力 playlist_write 需要函数 " +
+                     std::string(kPlaylistWriterFunctions[i]));
         }
         *refs[i] = sol::main_protected_function(fn);
       }
@@ -1326,9 +1354,9 @@ Status MediaLibraryModule::install(const PluginModuleContext &ctx) {
         *refs[i] = sol::main_protected_function(fn);
       }
     }
-    if (!has_catalog_read && !has_playlist_read && !has_stream_resolve &&
-        !has_artwork_read && !has_lyrics_read && !has_info_read &&
-        !has_search) {
+    if (!has_catalog_read && !has_playlist_read && !has_playlist_write &&
+        !has_stream_resolve && !has_artwork_read && !has_lyrics_read &&
+        !has_info_read && !has_search) {
       std::cerr << "[plugin:" << raw->plugin_id << "] [warn] library '"
                 << library_id << "' 没有声明任何能力\n";
     }
@@ -1395,6 +1423,13 @@ Status MediaLibraryModule::install(const PluginModuleContext &ctx) {
     if (has_playlist_read) {
       media_library::CapabilityState capability;
       capability.id = media_library::CapabilityId::PlaylistRead;
+      capability.supported = true;
+      capability.available = true;
+      capabilities.items.push_back(capability);
+    }
+    if (has_playlist_write) {
+      media_library::CapabilityState capability;
+      capability.id = media_library::CapabilityId::PlaylistWrite;
       capability.supported = true;
       capability.available = true;
       capabilities.items.push_back(capability);

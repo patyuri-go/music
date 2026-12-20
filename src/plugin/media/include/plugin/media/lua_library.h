@@ -20,6 +20,7 @@ class LuaCatalogReader;
 class LuaInfo;
 class LuaLyrics;
 class LuaPlaylistReader;
+class LuaPlaylistWriter;
 class LuaSearcher;
 class LuaStreamResolver;
 
@@ -43,6 +44,14 @@ public:
     sol::main_protected_function get_album_info;
     sol::main_protected_function get_artist_info;
     sol::main_protected_function search;
+    sol::main_protected_function create_playlist;
+    sol::main_protected_function rename_playlist;
+    sol::main_protected_function update_description;
+    sol::main_protected_function delete_playlist;
+    sol::main_protected_function add_tracks;
+    sol::main_protected_function remove_tracks;
+    sol::main_protected_function move_track;
+    sol::main_protected_function clear_playlist;
   };
   // 库与 reader 共享同一份引用，discard 时一处失效即可。
   using CallbacksPtr = std::shared_ptr<Callbacks>;
@@ -73,6 +82,7 @@ private:
   std::shared_ptr<LuaLyrics> lyrics_;
   std::shared_ptr<LuaInfo> info_;
   std::shared_ptr<LuaSearcher> search_;
+  std::shared_ptr<LuaPlaylistWriter> playlist_writer_;
 };
 
 } // namespace musicd::plugin

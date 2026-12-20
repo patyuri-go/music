@@ -4030,3 +4030,411 @@ TEST(PluginMediaModuleTest, ImageCacheOpenWithoutCacheFallsBackToSource) {
 
   host.close();
 }
+
+TEST(PluginMediaModuleTest, PlaylistWriterCallbacksCoverAllMethods) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo", R"(
+local enums
+local lib = "lua-writer"
+local function ref(kind, id)
+  return { library_id = lib, entity_type = kind, entity_id = id }
+end
+local function create_playlist(name, description, ctx)
+  if ctx.locale ~= "zh-CN" or ctx.cancelled() then error("bad ctx") end
+  return {
+    ref = ref(enums.entity_type.playlist, "new1"),
+    name = name,
+    description = description,
+  }
+end
+local function rename_playlist(r, name, ctx)
+  return { ref = r, name = name }
+end
+local function update_description(r, description, ctx)
+  return { ref = r, name = "keep", description = description }
+end
+local function delete_playlist(r, ctx)
+  if r.entity_id ~= "p1" then error("bad delete ref") end
+  return true
+end
+local function add_tracks(r, tracks, position, ctx)
+  local parts = {}
+  for i, t in ipairs(tracks) do
+    if t.library_id ~= lib or t.entity_type ~= enums.entity_type.track then
+      error("bad track")
+    end
+    parts[#parts + 1] = t.entity_id
+  end
+  return {
+    ref = r,
+    name = "[" .. table.concat(parts, ",") .. "]@" .. tostring(position),
+  }
+end
+local function remove_tracks(r, indices, ctx)
+  local parts = {}
+  for i, v in ipairs(indices) do parts[#parts + 1] = tostring(v) end
+  return { ref = r, name = "[" .. table.concat(parts, ",") .. "]" }
+end
+local function move_track(r, from, to, ctx)
+  return { ref = r, name = tostring(from) .. "->" .. tostring(to) }
+end
+local function clear_playlist(r, ctx)
+  return { ref = r, name = "cleared" }
+end
+function setup(host, settings)
+  enums = host.enums
+  local ok, err = host.register_library({
+    id = lib,
+    display_name = "Writer Demo",
+    capabilities = { enums.capability_id.playlist_write },
+    create_playlist = create_playlist,
+    rename_playlist = rename_playlist,
+    update_description = update_description,
+    delete_playlist = delete_playlist,
+    add_tracks = add_tracks,
+    remove_tracks = remove_tracks,
+    move_track = move_track,
+    clear_playlist = clear_playlist,
+  })
+  if not ok then return false, tostring(err) end
+end
+)");
+
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  ASSERT_EQ(result.value().plugins.size(), 1u);
+
+  auto library = registry->library("lua-writer");
+  ASSERT_NE(library, nullptr);
+  auto capabilities = library->capabilities();
+  EXPECT_TRUE(capabilities.supports(CapabilityId::PlaylistWrite));
+  EXPECT_FALSE(capabilities.supports(CapabilityId::PlaylistRead));
+  auto writer_opt = library->capability<media_library::PlaylistWriter>();
+  ASSERT_TRUE(writer_opt.has_value());
+  auto &writer = writer_opt->get();
+
+  CallContext ctx;
+  ctx.cancel = std::make_shared<RequestCancel>();
+  ctx.locale = "zh-CN";
+
+  auto created = writer.create_playlist("My List", "desc", ctx);
+  ASSERT_TRUE(created.ok()) << created.error().message;
+  EXPECT_EQ(created.value().ref.library_id, "lua-writer");
+  EXPECT_EQ(created.value().ref.entity_type, EntityType::Playlist);
+  EXPECT_EQ(created.value().ref.entity_id, "new1");
+  EXPECT_EQ(created.value().name, "My List");
+  EXPECT_EQ(created.value().description, "desc");
+
+  const media_library::PlaylistRef p1{"lua-writer", EntityType::Playlist,
+                                       "p1"};
+
+  auto renamed = writer.rename_playlist(p1, "Renamed", ctx);
+  ASSERT_TRUE(renamed.ok()) << renamed.error().message;
+  EXPECT_EQ(renamed.value().ref, p1);
+  EXPECT_EQ(renamed.value().name, "Renamed");
+
+  auto described = writer.update_description(p1, "New desc", ctx);
+  ASSERT_TRUE(described.ok()) << described.error().message;
+  EXPECT_EQ(described.value().ref, p1);
+  EXPECT_EQ(described.value().name, "keep");
+  EXPECT_EQ(described.value().description, "New desc");
+
+  auto deleted = writer.delete_playlist(p1, ctx);
+  ASSERT_TRUE(deleted.ok()) << deleted.error().message;
+
+  const std::vector<media_library::TrackRef> tracks{
+      {"lua-writer", EntityType::Track, "t1"},
+      {"lua-writer", EntityType::Track, "t2"}};
+  auto added = writer.add_tracks(p1, tracks, 3, ctx);
+  ASSERT_TRUE(added.ok()) << added.error().message;
+  EXPECT_EQ(added.value().name, "[t1,t2]@3");
+
+  auto appended = writer.add_tracks(p1, tracks, std::nullopt, ctx);
+  ASSERT_TRUE(appended.ok()) << appended.error().message;
+  EXPECT_EQ(appended.value().name, "[t1,t2]@nil");
+
+  auto removed = writer.remove_tracks(p1, {0, 2}, ctx);
+  ASSERT_TRUE(removed.ok()) << removed.error().message;
+  EXPECT_EQ(removed.value().name, "[1,3]");
+
+  auto removed_empty = writer.remove_tracks(p1, {}, ctx);
+  ASSERT_TRUE(removed_empty.ok()) << removed_empty.error().message;
+  EXPECT_EQ(removed_empty.value().name, "[]");
+
+  auto moved = writer.move_track(p1, 0, 2, ctx);
+  ASSERT_TRUE(moved.ok()) << moved.error().message;
+  EXPECT_EQ(moved.value().name, "1->3");
+
+  auto moved_same = writer.move_track(p1, 1, 1, ctx);
+  ASSERT_TRUE(moved_same.ok()) << moved_same.error().message;
+  EXPECT_EQ(moved_same.value().name, "2->2");
+
+  auto cleared = writer.clear_playlist(p1, ctx);
+  ASSERT_TRUE(cleared.ok()) << cleared.error().message;
+  EXPECT_EQ(cleared.value().name, "cleared");
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, PlaylistWriteCapabilityRequiresAllFunctions) {
+  TempTree tree;
+  tree.add_plugin("01-missing", "missing", R"(
+function setup(host, settings)
+  local enums = host.enums
+  local ok, err = host.register_library({
+    id = "missing-writer",
+    capabilities = { enums.capability_id.playlist_write },
+    create_playlist = function(name, description, ctx)
+      return {
+        ref = {
+          library_id = "missing-writer",
+          entity_type = enums.entity_type.playlist,
+          entity_id = "p",
+        },
+        name = name,
+      }
+    end,
+    rename_playlist = function(r, name, ctx) return { ref = r, name = name } end,
+    update_description = function(r, description, ctx) return { ref = r, name = "P" } end,
+    delete_playlist = function(r, ctx) return true end,
+    add_tracks = function(r, tracks, position, ctx) return { ref = r, name = "P" } end,
+    remove_tracks = function(r, indices, ctx) return { ref = r, name = "P" } end,
+    move_track = function(r, from, to, ctx) return { ref = r, name = "P" } end,
+  })
+  if not ok then return false, tostring(err) end
+end
+)");
+  tree.add_plugin("02-present", "present", R"(
+function setup(host, settings)
+  local enums = host.enums
+  local function snapshot(r) return { ref = r, name = "P" } end
+  local ok, err = host.register_library({
+    id = "present-writer",
+    capabilities = { enums.capability_id.playlist_write },
+    create_playlist = function(name, description, ctx)
+      return {
+        ref = {
+          library_id = "present-writer",
+          entity_type = enums.entity_type.playlist,
+          entity_id = "p",
+        },
+        name = name,
+      }
+    end,
+    rename_playlist = function(r, name, ctx) return { ref = r, name = name } end,
+    update_description = function(r, description, ctx) return snapshot(r) end,
+    delete_playlist = function(r, ctx) return true end,
+    add_tracks = function(r, tracks, position, ctx) return snapshot(r) end,
+    remove_tracks = function(r, indices, ctx) return snapshot(r) end,
+    move_track = function(r, from, to, ctx) return snapshot(r) end,
+    clear_playlist = function(r, ctx) return snapshot(r) end,
+  })
+  if not ok then return false, tostring(err) end
+end
+)");
+
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  ASSERT_EQ(result.value().plugins.size(), 1u);
+  ASSERT_EQ(result.value().errors.size(), 1u);
+  EXPECT_TRUE(has_error_containing(result.value(), "playlist_write"))
+      << result.value().errors[0];
+  EXPECT_TRUE(has_error_containing(result.value(), "clear_playlist"))
+      << result.value().errors[0];
+  EXPECT_FALSE(registry->find("missing-writer").has_value());
+  EXPECT_TRUE(registry->find("present-writer").has_value());
+
+  host.close();
+}
+
+TEST(PluginMediaModuleTest, PlaylistWriterValidatesInputsAndPropagatesErrors) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo", R"(
+local enums
+local lib = "lua-write-err"
+local function ref(kind, id)
+  return { library_id = lib, entity_type = kind, entity_id = id }
+end
+local function snapshot(r)
+  if r.entity_id == "badref" then
+    return { ref = ref(enums.entity_type.playlist, "other"), name = "Wrong" }
+  end
+  if r.entity_id == "gone" then
+    return nil, {
+      code = enums.error_code.not_found,
+      message = "missing",
+      retryable = true,
+    }
+  end
+  return { ref = r, name = "ok" }
+end
+local function create_playlist(name, description, ctx)
+  if name == "deny" then
+    return nil, {
+      code = enums.error_code.permission_denied,
+      message = "denied",
+      retryable = false,
+    }
+  end
+  return { ref = ref(enums.entity_type.playlist, "created"), name = name }
+end
+local function rename_playlist(r, name, ctx) return snapshot(r) end
+local function update_description(r, description, ctx) return snapshot(r) end
+local function add_tracks(r, tracks, position, ctx) return snapshot(r) end
+local function remove_tracks(r, indices, ctx) return snapshot(r) end
+local function move_track(r, from, to, ctx) return snapshot(r) end
+local function clear_playlist(r, ctx) return snapshot(r) end
+local function delete_playlist(r, ctx)
+  if r.entity_id == "badret" then return "yes" end
+  if r.entity_id == "gone" then
+    return nil, {
+      code = enums.error_code.not_found,
+      message = "missing",
+      retryable = true,
+    }
+  end
+  return true
+end
+function setup(host, settings)
+  enums = host.enums
+  local ok, err = host.register_library({
+    id = lib,
+    display_name = "Writer Errors",
+    capabilities = { enums.capability_id.playlist_write },
+    create_playlist = create_playlist,
+    rename_playlist = rename_playlist,
+    update_description = update_description,
+    delete_playlist = delete_playlist,
+    add_tracks = add_tracks,
+    remove_tracks = remove_tracks,
+    move_track = move_track,
+    clear_playlist = clear_playlist,
+  })
+  if not ok then return false, tostring(err) end
+end
+)");
+
+  auto registry = media_library::make_library_registry();
+  PluginHost host(host_options(tree, registry));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+
+  auto library = registry->library("lua-write-err");
+  ASSERT_NE(library, nullptr);
+  auto writer_opt = library->capability<media_library::PlaylistWriter>();
+  ASSERT_TRUE(writer_opt.has_value());
+  auto &writer = writer_opt->get();
+
+  CallContext ctx;
+  ctx.cancel = std::make_shared<RequestCancel>();
+
+  const media_library::PlaylistRef p1{"lua-write-err", EntityType::Playlist,
+                                       "p1"};
+  const media_library::PlaylistRef badref{"lua-write-err",
+                                           EntityType::Playlist, "badref"};
+  const media_library::PlaylistRef gone{"lua-write-err", EntityType::Playlist,
+                                        "gone"};
+  const media_library::PlaylistRef badret{"lua-write-err",
+                                           EntityType::Playlist, "badret"};
+
+  auto expect_invalid = [](const auto &outcome) {
+    ASSERT_FALSE(outcome.ok());
+    EXPECT_EQ(outcome.error().code, ErrorCode::InvalidRequest);
+    EXPECT_EQ(outcome.error().library_id, "lua-write-err");
+    EXPECT_EQ(outcome.error().capability, "playlist_write");
+  };
+
+  expect_invalid(writer.rename_playlist(
+      media_library::PlaylistRef{"other", EntityType::Playlist, "p1"}, "x",
+      ctx));
+  expect_invalid(writer.rename_playlist(
+      media_library::PlaylistRef{"lua-write-err", EntityType::Track, "p1"},
+      "x", ctx));
+  expect_invalid(writer.rename_playlist(
+      media_library::PlaylistRef{"lua-write-err", EntityType::Playlist, ""},
+      "x", ctx));
+  expect_invalid(writer.delete_playlist(
+      media_library::PlaylistRef{"other", EntityType::Playlist, "p1"}, ctx));
+
+  expect_invalid(writer.add_tracks(
+      p1, {media_library::TrackRef{"other", EntityType::Track, "t1"}}, 0,
+      ctx));
+  expect_invalid(writer.add_tracks(
+      p1,
+      {media_library::TrackRef{"lua-write-err", EntityType::Album, "t1"}}, 0,
+      ctx));
+  expect_invalid(writer.add_tracks(
+      p1, {media_library::TrackRef{"lua-write-err", EntityType::Track, ""}},
+      0, ctx));
+  auto bad_position = writer.add_tracks(
+      p1, {media_library::TrackRef{"lua-write-err", EntityType::Track, "t1"}},
+      std::numeric_limits<std::size_t>::max(), ctx);
+  expect_invalid(bad_position);
+  EXPECT_NE(bad_position.error().message.find("position"), std::string::npos);
+
+  auto bad_indices = writer.remove_tracks(p1, {2, 0}, ctx);
+  expect_invalid(bad_indices);
+  EXPECT_NE(bad_indices.error().message.find("indices"), std::string::npos);
+  auto dup_indices = writer.remove_tracks(p1, {1, 1}, ctx);
+  expect_invalid(dup_indices);
+
+  auto bad_move = writer.move_track(
+      p1, 0, std::numeric_limits<std::size_t>::max(), ctx);
+  expect_invalid(bad_move);
+
+  auto denied = writer.create_playlist("deny", "", ctx);
+  ASSERT_FALSE(denied.ok());
+  EXPECT_EQ(denied.error().code, ErrorCode::PermissionDenied);
+  EXPECT_EQ(denied.error().message, "denied");
+  EXPECT_FALSE(denied.error().retryable);
+  EXPECT_EQ(denied.error().library_id, "lua-write-err");
+  EXPECT_EQ(denied.error().capability, "playlist_write");
+
+  auto mismatch = writer.rename_playlist(badref, "x", ctx);
+  expect_invalid(mismatch);
+  EXPECT_NE(mismatch.error().message.find("ref"), std::string::npos);
+
+  auto gone_result = writer.clear_playlist(gone, ctx);
+  ASSERT_FALSE(gone_result.ok());
+  EXPECT_EQ(gone_result.error().code, ErrorCode::NotFound);
+  EXPECT_EQ(gone_result.error().message, "missing");
+  EXPECT_TRUE(gone_result.error().retryable);
+  EXPECT_EQ(gone_result.error().library_id, "lua-write-err");
+  EXPECT_EQ(gone_result.error().capability, "playlist_write");
+
+  auto bad_delete = writer.delete_playlist(badret, ctx);
+  ASSERT_FALSE(bad_delete.ok());
+  EXPECT_EQ(bad_delete.error().code, ErrorCode::InvalidRequest);
+  EXPECT_NE(bad_delete.error().message.find("true"), std::string::npos);
+  EXPECT_EQ(bad_delete.error().capability, "playlist_write");
+
+  auto gone_delete = writer.delete_playlist(gone, ctx);
+  ASSERT_FALSE(gone_delete.ok());
+  EXPECT_EQ(gone_delete.error().code, ErrorCode::NotFound);
+  EXPECT_EQ(gone_delete.error().message, "missing");
+  EXPECT_TRUE(gone_delete.error().retryable);
+
+  CallContext cancelled;
+  cancelled.cancel = std::make_shared<RequestCancel>();
+  cancelled.cancel->cancel(media_library::StopReason::ClientGone);
+  auto stopped = writer.clear_playlist(p1, cancelled);
+  ASSERT_FALSE(stopped.ok());
+  EXPECT_EQ(stopped.error().code, ErrorCode::Cancelled);
+  EXPECT_EQ(stopped.error().library_id, "lua-write-err");
+  EXPECT_EQ(stopped.error().capability, "playlist_write");
+
+  auto lua_library = dynamic_cast<LuaLibrary *>(library.get());
+  ASSERT_NE(lua_library, nullptr);
+  lua_library->release_callbacks();
+  auto released = writer.rename_playlist(p1, "x", ctx);
+  ASSERT_FALSE(released.ok());
+  EXPECT_EQ(released.error().code, ErrorCode::Internal);
+  EXPECT_EQ(released.error().library_id, "lua-write-err");
+  EXPECT_EQ(released.error().capability, "playlist_write");
+
+  host.close();
+}

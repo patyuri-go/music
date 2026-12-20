@@ -304,6 +304,7 @@ musicd_component(plugin_media plugin/media
   ./src/plugin/media/src/lua_searcher.cpp
   ./src/plugin/media/src/lua_domain_convert.cpp
   ./src/plugin/media/src/lua_playlist_reader.cpp
+  ./src/plugin/media/src/lua_playlist_writer.cpp
   ./src/plugin/media/src/lua_stream_resolver.cpp
   ./src/plugin/media/src/lua_library.cpp
   ./src/plugin/media/src/media_library_module.cpp
