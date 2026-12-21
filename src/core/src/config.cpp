@@ -357,6 +357,22 @@ const Config &load(const std::string &file) {
       }
     }
 
+    if (json.isMember("plugin_api_pool")) {
+      const auto &pool = json["plugin_api_pool"];
+      if (pool.isMember("workers")) {
+        loaded.plugin_api_pool.workers =
+            static_cast<int>(pool["workers"].asInt64());
+      }
+      if (pool.isMember("queue")) {
+        loaded.plugin_api_pool.queue =
+            static_cast<int>(pool["queue"].asInt64());
+      }
+      if (pool.isMember("timeout_ms")) {
+        loaded.plugin_api_pool.timeout_ms =
+            static_cast<int>(pool["timeout_ms"].asInt64());
+      }
+    }
+
     // 媒体库：libraries 是唯一权威来源，必须恰好包含一个 local 库。
     if (!json.isMember("libraries")) {
       throw std::runtime_error("配置缺少 libraries");
@@ -721,6 +737,24 @@ const Config &load(const std::string &file) {
     throw std::runtime_error(
         "http_api_pool.request_queue 超出范围 (1-10000): " +
         std::to_string(loaded.http_api_pool.request_queue));
+  }
+  if (loaded.plugin_api_pool.workers < 1 ||
+      loaded.plugin_api_pool.workers > 64) {
+    throw std::runtime_error(
+        "plugin_api_pool.workers 超出范围 (1-64): " +
+        std::to_string(loaded.plugin_api_pool.workers));
+  }
+  if (loaded.plugin_api_pool.queue < 1 ||
+      loaded.plugin_api_pool.queue > 10000) {
+    throw std::runtime_error(
+        "plugin_api_pool.queue 超出范围 (1-10000): " +
+        std::to_string(loaded.plugin_api_pool.queue));
+  }
+  if (loaded.plugin_api_pool.timeout_ms < 0 ||
+      loaded.plugin_api_pool.timeout_ms > 600000) {
+    throw std::runtime_error(
+        "plugin_api_pool.timeout_ms 超出范围 (0-600000): " +
+        std::to_string(loaded.plugin_api_pool.timeout_ms));
   }
   for (const auto &library : loaded.libraries) {
     if (library.type != "netease") {

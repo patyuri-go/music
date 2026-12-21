@@ -27,6 +27,7 @@
 #include "plugin/media/media_library_module.h"
 #include "plugin/plugin_host.h"
 #include "plugin/settings/settings_module.h"
+#include "plugin/web/web_module.h"
 
 
 #include <algorithm>
@@ -633,6 +634,7 @@ int main(int argc, char *argv[]) {
   // 插件在入站请求开始前同步加载。默认单个插件失败只记录；strict_plugins
   // 为 true 时任何失败都终止启动。插件目录为空表示禁用插件。
   std::unique_ptr<musicd::plugin::PluginHost> plugin_host;
+  std::shared_ptr<musicd::plugin::WebModule> web_module;
   if (cfg.plugins_dir.empty()) {
     std::cout << "[boot] 插件已禁用 (plugins_dir=\"\")\n";
   } else {
@@ -670,6 +672,13 @@ int main(int argc, char *argv[]) {
             std::make_shared<musicd::plugin::SettingsModule>());
         plugin_options.modules.push_back(
             std::make_shared<musicd::plugin::CryptoModule>());
+        auto web = std::make_shared<musicd::plugin::WebModule>(
+            musicd::plugin::WebModule::Options{
+                static_cast<std::size_t>(cfg.plugin_api_pool.workers),
+                static_cast<std::size_t>(cfg.plugin_api_pool.queue),
+                cfg.plugin_api_pool.timeout_ms});
+        web_module = web;
+        plugin_options.modules.push_back(std::move(web));
         plugin_host = std::make_unique<musicd::plugin::PluginHost>(
             std::move(plugin_options));
 
@@ -1430,6 +1439,11 @@ int main(int argc, char *argv[]) {
                                      : std::string("off"))
             << std::endl;
 
+  // 插件页面与 action 走独立路由，必须在 app().run() 前挂载。
+  if (web_module) {
+    web_module->mount_http(cfg.port);
+  }
+
   // 三个服务共用进程内唯一的 Drogon app：入站按本地端口加路由前缀，
   // 各端口的路由互不串扰。
   http_server::installPortRouting();
@@ -1463,6 +1477,7 @@ int main(int argc, char *argv[]) {
     plugin_host->close();
     plugin_host.reset();
   }
+  web_module.reset();
   // MediaRuntime 析构会按注册逆序关闭全部库，再关闭共享缓存。
   media_runtime.reset();
   return 0;

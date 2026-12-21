@@ -1579,8 +1579,31 @@ LuaCallStatus Executor::call_lua(
   }
   state_->cv.notify_all();
 
+  // 定时轮询取消信号：调用方（HTTP worker）在插件 action 超时或断连后
+  // 必须能停止等待。runner 之后仍会正常完成该协程，迟到结果由
+  // finalize_call 按 should_stop 丢弃，这里只提前返回。
   std::unique_lock<std::mutex> lock(state_->mutex);
-  state_->cv.wait(lock, [&call]() { return call->done; });
+  bool stop_seen = false;
+  std::chrono::steady_clock::time_point stop_deadline;
+  while (!call->done) {
+    if (should_stop && should_stop()) {
+      const auto now = std::chrono::steady_clock::now();
+      if (!stop_seen) {
+        stop_seen = true;
+        // 留一个很短的窗口让 runner 在检查点观察到取消并结束协程；
+        // 协程卡在纯 Lua 循环时窗口到期即返回，不阻塞池 worker。
+        stop_deadline = now + std::chrono::milliseconds(100);
+      }
+      if (now >= stop_deadline) {
+        error = "调用已取消";
+        return LuaCallStatus::Stopped;
+      }
+      state_->cv.wait_for(lock, std::chrono::milliseconds(10));
+    } else {
+      stop_seen = false;
+      state_->cv.wait_for(lock, std::chrono::milliseconds(20));
+    }
+  }
   error = call->error;
   return call->status;
 }

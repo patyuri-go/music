@@ -343,6 +343,19 @@ target_link_libraries(plugin_crypto
   PRIVATE unofficial::lua::lua OpenSSL::Crypto
 )
 
+# Web 路由扩展：向插件注入 host.register_static / host.register_action，
+# 在 /plugins/<plugin_id>/ 下提供独立静态页面与 POST JSON action。
+musicd_component(plugin_web plugin/web
+  ./src/plugin/web/src/web_module.cpp
+  ./src/plugin/web/src/static_handler.cpp
+  ./src/plugin/web/src/action_handler.cpp
+  ./src/plugin/web/src/action_pool.cpp
+)
+target_link_libraries(plugin_web
+  PUBLIC musicd::plugin musicd::http musicd::protocol sol2::sol2
+  PRIVATE unofficial::lua::lua JsonCpp::JsonCpp
+)
+
 musicd_component(streaming streaming
   ./src/streaming/src/stream_http.cpp
   ./src/streaming/src/stream_plan.cpp
@@ -410,6 +423,7 @@ target_link_libraries(musicd PRIVATE
   musicd::plugin_http
   musicd::plugin_settings
   musicd::plugin_crypto
+  musicd::plugin_web
   Drogon::Drogon
   JsonCpp::JsonCpp
   SOCI::SOCI

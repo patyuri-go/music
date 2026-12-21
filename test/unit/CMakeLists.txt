@@ -55,6 +55,7 @@ add_executable(unit_tests
   ./plugin_http_cookie_jar_test.cpp
   ./plugin_settings_module_test.cpp
   ./plugin_crypto_module_test.cpp
+  ./plugin_web_module_test.cpp
   ./plugin_startup_integration_test.cpp
   ./lua_enums_test.cpp
 )
@@ -63,6 +64,7 @@ target_include_directories(unit_tests PRIVATE
   ${MUSICD_COMPONENT_INCLUDES}
   ${PROJECT_SOURCE_DIR}/src/net/src
   ${PROJECT_SOURCE_DIR}/src/http/src
+  ${PROJECT_SOURCE_DIR}/src/plugin/web/src
 )
 
 target_link_libraries(unit_tests PRIVATE
@@ -88,6 +90,7 @@ target_link_libraries(unit_tests PRIVATE
   musicd::plugin_http
   musicd::plugin_settings
   musicd::plugin_crypto
+  musicd::plugin_web
   unofficial::lua::lua
   GTest::gtest_main
   Drogon::Drogon

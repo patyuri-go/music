@@ -173,6 +173,16 @@ struct HttpApiPoolConfig {
   int request_queue{256};
 };
 
+// 插件 action 专用池。与 http_api_pool 隔离：插件 handler 只在插件自己的
+// runner 线程执行 Lua，池只负责调度宿主侧的等待与超时。
+// 队列满时立即 503；排队或执行超过统一预算时回 504。
+struct PluginApiPoolConfig {
+  int workers{4};
+  int queue{64};
+  // 从 HTTP 入口算起的统一预算（含排队）。0 表示不设预算。
+  int timeout_ms{30000};
+};
+
 // 歌单领域模型缓存的运行参数。作为 Config 的一节，由配置存储统一持有；
 // 校验规则见 IPlaylistConfig::apply。
 struct PlaylistCacheConfig {
@@ -210,6 +220,7 @@ struct Config {
   ImageCacheConfig image_cache;
   HttpStreamConfig http_stream;
   HttpApiPoolConfig http_api_pool;
+  PluginApiPoolConfig plugin_api_pool;
   // 媒体库配置的唯一权威来源。
   LibrariesConfig libraries;
   PlaylistCacheConfig playlist_cache;

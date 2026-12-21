@@ -299,6 +299,19 @@ std::string serialize_config(const Config &config, const Json::Value &original) 
       1, pool_fields, &pool_original,
       {"request_timeout_ms", "request_workers", "request_queue"});
 
+  const Json::Value plugin_pool_original =
+      member_or_null(original, "plugin_api_pool");
+  std::vector<Field> plugin_pool_fields;
+  plugin_pool_fields.emplace_back("workers",
+                                  json_int(config.plugin_api_pool.workers));
+  plugin_pool_fields.emplace_back("queue",
+                                  json_int(config.plugin_api_pool.queue));
+  plugin_pool_fields.emplace_back(
+      "timeout_ms", json_int(config.plugin_api_pool.timeout_ms));
+  const std::string plugin_api_pool = object_with_unknown(
+      1, plugin_pool_fields, &plugin_pool_original,
+      {"workers", "queue", "timeout_ms"});
+
   std::vector<std::string> libraries;
   libraries.reserve(config.libraries.size());
   for (const LibraryConfig &library : config.libraries) {
@@ -346,6 +359,7 @@ std::string serialize_config(const Config &config, const Json::Value &original) 
   top.emplace_back("image_cache", image_cache);
   top.emplace_back("http_stream", http_stream);
   top.emplace_back("http_api_pool", http_api_pool);
+  top.emplace_back("plugin_api_pool", plugin_api_pool);
   top.emplace_back("libraries", array(1, libraries));
   top.emplace_back("playlist_cache", playlist_cache);
   top.emplace_back("library_priority", library_priority);
@@ -355,8 +369,8 @@ std::string serialize_config(const Config &config, const Json::Value &original) 
              {"db", "static_dir", "plugins_dir", "strict_plugins",
               "main_port", "page_size", "transcode",
               "jellyfin", "subsonic", "image_cache", "http_stream",
-              "http_api_pool", "libraries", "playlist_cache",
-              "library_priority"}) +
+              "http_api_pool", "plugin_api_pool", "libraries",
+              "playlist_cache", "library_priority"}) +
          "\n";
 }
 
