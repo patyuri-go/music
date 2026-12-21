@@ -9,11 +9,13 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "cache/metadata_cache.h"
+#include "db/session.h"
 #include "media/domain.h"
 #include "media/source_ref.h"
 #include "providers/local/local_library.h"
@@ -165,8 +167,10 @@ private:
 std::shared_ptr<LocalLibrary>
 make_library(const std::shared_ptr<IMetadataCache> &cache,
              std::chrono::milliseconds ttl = std::chrono::milliseconds{1500}) {
-  return std::make_shared<LocalLibrary>("local-main", "Local", nullptr, cache,
-                                        ttl);
+  return std::make_shared<LocalLibrary>(
+      "local-main", "Local",
+      []() -> db::Session & { throw std::logic_error("no database"); },
+      nullptr, cache, ttl);
 }
 
 TEST(LocalMetadataCacheTest, ForwardsKeysAndConfigForThreeGetters) {

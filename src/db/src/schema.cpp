@@ -180,6 +180,15 @@ std::string trackInsert(db::Dialect dialect) {
          nowExpr(dialect) + ",0,NULL,0)";
 }
 
+std::string trackInsertWithEntity(db::Dialect dialect) {
+  return "INSERT INTO track(root_id, path, title, album_id, disc_no, "
+         "track_no, duration_ms, bitrate, sample_rate, channels, format, "
+         "size_bytes, mtime, added_at, play_count, last_played, rating, "
+         "entity_id) "
+         "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?," +
+         nowExpr(dialect) + ",0,NULL,0,?)";
+}
+
 std::string trackByRootId(db::Dialect dialect) {
   return "SELECT t.*, " +
          artistIdsSubquery(dialect, "track_artist", "track_id", "t.id") +

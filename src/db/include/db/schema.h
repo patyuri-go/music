@@ -72,6 +72,11 @@ inline constexpr const char *kArtistByName =
     "SELECT id FROM artist WHERE name = ?";
 inline constexpr const char *kArtistById = "SELECT * FROM artist WHERE id = ?";
 std::string artistInsert(db::Dialect dialect);
+inline constexpr const char *kArtistInsertStrict =
+    "INSERT INTO artist(name, sort_name) VALUES (?, ?)";
+inline constexpr const char *kArtistUpdate =
+    "UPDATE artist SET name = ?, sort_name = ? WHERE id = ?";
+inline constexpr const char *kArtistDelete = "DELETE FROM artist WHERE id = ?";
 // 搜索：艺术家名包含匹配（由媒体库层做归一，SQL 只负责粗筛）。
 std::string artistsSearchByName(db::Dialect dialect);
 
@@ -94,14 +99,24 @@ inline constexpr const char *kAlbumUpdateArtistKey =
     "UPDATE album SET artist_key = ? WHERE id = ?";
 inline constexpr const char *kAlbumUpdateNameKey =
     "UPDATE album SET name = ?, artist_key = ? WHERE id = ?";
+inline constexpr const char *kAlbumInsertStrict =
+    "INSERT INTO album(name, year, cover_path, artist_key, entity_id) "
+    "VALUES (?, ?, NULL, ?, ?)";
+inline constexpr const char *kAlbumUpdateEntity =
+    "UPDATE album SET entity_id = ? WHERE id = ?";
 inline constexpr const char *kAlbumDelete = "DELETE FROM album WHERE id = ?";
 inline constexpr const char *kTrackReassignAlbum =
     "UPDATE track SET album_id = ? WHERE album_id = ?";
+inline constexpr const char *kAlbumTrackCount =
+    "SELECT COUNT(*) FROM track WHERE album_id = ?";
 
 // album_artist (多对多)
 inline constexpr const char *kAlbumArtistClear =
     "DELETE FROM album_artist WHERE album_id = ?";
 std::string albumArtistInsert(db::Dialect dialect);
+inline constexpr const char *kAlbumArtistInsertStrict =
+    "INSERT INTO album_artist(album_id, artist_id, position) "
+    "VALUES (?, ?, ?)";
 inline constexpr const char *kAlbumArtistsByAlbumId =
     "SELECT artist_id FROM album_artist WHERE album_id = ? ORDER BY position, artist_id";
 
@@ -114,6 +129,21 @@ std::string trackById(db::Dialect dialect);
 std::string tracksByAlbum(db::Dialect dialect);
 std::string tracksByArtist(db::Dialect dialect);
 std::string trackInsert(db::Dialect dialect);
+std::string trackInsertWithEntity(db::Dialect dialect);
+inline constexpr const char *kTrackUpdateTitle =
+    "UPDATE track SET title = ? WHERE id = ?";
+inline constexpr const char *kTrackUpdateTrackNo =
+    "UPDATE track SET track_no = ? WHERE id = ?";
+inline constexpr const char *kTrackUpdateDiscNo =
+    "UPDATE track SET disc_no = ? WHERE id = ?";
+inline constexpr const char *kTrackUpdateAlbum =
+    "UPDATE track SET album_id = ? WHERE id = ?";
+inline constexpr const char *kTrackByEntityId =
+    "SELECT id FROM track WHERE entity_id = ?";
+inline constexpr const char *kTrackIdsByAlbum =
+    "SELECT id FROM track WHERE album_id = ? ORDER BY id";
+inline constexpr const char *kTrackIdsByArtist =
+    "SELECT track_id FROM track_artist WHERE artist_id = ? ORDER BY track_id";
 inline constexpr const char *kTrackUpdate =
     "UPDATE track SET title = ?, album_id = ?, disc_no = ?, "
     "track_no = ?, duration_ms = ?, bitrate = ?, sample_rate = ?, "
@@ -145,8 +175,20 @@ std::string recentPlays(db::Dialect dialect);
 inline constexpr const char *kTrackArtistClear =
     "DELETE FROM track_artist WHERE track_id = ?";
 std::string trackArtistInsert(db::Dialect dialect);
+inline constexpr const char *kTrackArtistInsertStrict =
+    "INSERT INTO track_artist(track_id, artist_id, position) "
+    "VALUES (?, ?, ?)";
 inline constexpr const char *kTrackArtistsByTrackId =
     "SELECT artist_id FROM track_artist WHERE track_id = ? ORDER BY position, artist_id";
+inline constexpr const char *kArtistTrackRefCount =
+    "SELECT COUNT(*) FROM track_artist WHERE artist_id = ?";
+inline constexpr const char *kArtistAlbumRefCount =
+    "SELECT COUNT(*) FROM album_artist WHERE artist_id = ?";
+inline constexpr const char *kArtistAlbumsByArtistId =
+    "SELECT album_id FROM album_artist WHERE artist_id = ? ORDER BY album_id";
+inline constexpr const char *kEntityLinkMemberExists =
+    "SELECT 1 FROM entity_link_member "
+    "WHERE library_id = ? AND entity_type = ? AND entity_id = ?";
 
 // genre
 inline constexpr const char *kGenreByName =
@@ -177,6 +219,8 @@ inline constexpr const char *kScanRootUpdateName =
 
 // track_lyrics
 std::string trackLyricsUpsert(db::Dialect dialect);
+inline constexpr const char *kTrackLyricsDelete =
+    "DELETE FROM track_lyrics WHERE track_id = ?";
 inline constexpr const char *kTrackLyricsByTrackId =
     "SELECT text, synced FROM track_lyrics WHERE track_id = ?";
 inline constexpr const char *kTracksWithLyrics =

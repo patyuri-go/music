@@ -11,8 +11,10 @@
 #include "db/session.h"
 
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -21,7 +23,7 @@ namespace media_library {
 class IMetadataCache;
 
 // 把现有本地数据库、文件存储和歌词/封面读取封装成一个 Library 对象。
-// 只实现只读能力；不写 HTTP，不返回平台 DTO，不传音频字节。
+// 不写 HTTP，不返回平台 DTO，不传音频字节。
 class LocalLibrary : public Library,
                      public CatalogReader,
                      public CatalogLister,
@@ -30,16 +32,19 @@ class LocalLibrary : public Library,
                      public LyricsProvider,
                      public ArtworkProvider,
                      public ArtworkBytes,
+                     public LibraryWriter,
                      public CacheLibraryAware,
                      public std::enable_shared_from_this<LocalLibrary> {
 public:
-  LocalLibrary(
-      std::string library_id, std::string display_name,
-      std::shared_ptr<CacheLibrary> cache = nullptr,
-      std::shared_ptr<IMetadataCache> metadata_cache = nullptr,
-      std::chrono::milliseconds metadata_ttl =
-          std::chrono::milliseconds{600000},
-      std::shared_ptr<storage::IStorageReader> storage = nullptr);
+  using SessionProvider = std::function<db::Session &()>;
+
+  LocalLibrary(std::string library_id, std::string display_name,
+               SessionProvider session_provider,
+               std::shared_ptr<CacheLibrary> cache = nullptr,
+               std::shared_ptr<IMetadataCache> metadata_cache = nullptr,
+               std::chrono::milliseconds metadata_ttl =
+                   std::chrono::milliseconds{600000},
+               std::shared_ptr<storage::IStorageReader> storage = nullptr);
 
   // 必须在 make_shared 之后调用：注册能力接口。
   void initialize();
@@ -92,6 +97,37 @@ public:
                                           StreamIntent intent,
                                           const CallContext &ctx) override;
 
+  Result<std::vector<Track>>
+  create_tracks(const std::vector<TrackCreate> &inputs,
+                const CallContext &ctx) override;
+  Result<std::vector<Track>>
+  update_tracks(const std::vector<TrackUpdate> &inputs,
+                const CallContext &ctx) override;
+  Status delete_tracks(const std::vector<TrackRef> &refs,
+                       const CallContext &ctx) override;
+
+  Result<std::vector<Album>>
+  create_albums(const std::vector<AlbumCreate> &inputs,
+                const CallContext &ctx) override;
+  Result<std::vector<Album>>
+  update_albums(const std::vector<AlbumUpdate> &inputs,
+                const CallContext &ctx) override;
+  Status delete_albums(const std::vector<AlbumRef> &refs,
+                       const CallContext &ctx) override;
+
+  Result<std::vector<Artist>>
+  create_artists(const std::vector<ArtistCreate> &inputs,
+                 const CallContext &ctx) override;
+  Result<std::vector<Artist>>
+  update_artists(const std::vector<ArtistUpdate> &inputs,
+                 const CallContext &ctx) override;
+  Status delete_artists(const std::vector<ArtistRef> &refs,
+                        const CallContext &ctx) override;
+
+  Result<std::vector<Track>>
+  set_track_lyrics(const std::vector<TrackLyricsUpdate> &inputs,
+                   const CallContext &ctx) override;
+
   void set_cache_library(std::shared_ptr<CacheLibrary> cache) override;
 
   // 当前 Jellyfin 兼容 id 直接编码库内部 id；过渡期用它换成 SourceRef。
@@ -131,6 +167,15 @@ private:
   Result<Track> load_track(const TrackRef &ref, const CallContext &ctx);
   Result<Album> fetch_album(const AlbumRef &ref, const CallContext &ctx);
   Result<Artist> fetch_artist(const ArtistRef &ref, const CallContext &ctx);
+  // 写路径辅助。
+  Error make_error(ErrorCode code, std::string message) const;
+  Error map_db_error(const db::Error &error, const char *context) const;
+  int ensure_writer_root();
+  std::string writer_artist_key(const std::vector<int> &artist_ids) const;
+  void invalidate_entity(const char *ns, const SourceRef &ref);
+  void invalidate_track(int id);
+  void invalidate_album(int id);
+  void invalidate_artist(int id);
   std::vector<std::string> genres_of(int track_id) const;
   std::optional<repo::Album> album_of(const repo::Track &row) const;
   // 封面来源：专辑的云端实体 ID。
@@ -140,6 +185,7 @@ private:
   CoverSource cover_source_of(const SourceRef &owner) const;
   std::string library_id_;
   std::string display_name_;
+  SessionProvider session_provider_;
   // 共享图片缓存；由 MediaRuntime 注入，可为空（不缓存）。
   std::shared_ptr<CacheLibrary> cache_library_;
   // 后端存储桥；由 MediaRuntime 注入。为空时只提供元数据。

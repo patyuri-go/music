@@ -3,6 +3,7 @@
 #include "cache/metadata_cache.h"
 #include "core/json_util.h"
 #include "core/task_pool.h"
+#include "db/db.h"
 #include "playlist/playlist.h"
 #include "providers/local/local_library.h"
 #include "providers/netease/netease_library.h"
@@ -75,8 +76,9 @@ create_local_library(const LibrarySpec &spec,
 
   try {
     auto library = std::make_shared<LocalLibrary>(
-        spec.library_id, spec.display_name, /*cache=*/nullptr,
-        std::move(metadata_cache),
+        spec.library_id, spec.display_name,
+        []() -> db::Session & { return db::mainSession(); },
+        /*cache=*/nullptr, std::move(metadata_cache),
         std::chrono::milliseconds{metadata_ttl_ms}, std::move(storage));
     library->initialize();
     return Result<std::shared_ptr<Library>>::success(std::move(library));

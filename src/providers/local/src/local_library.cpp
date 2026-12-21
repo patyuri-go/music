@@ -8,6 +8,7 @@
 #include "cache/artwork_cache.h"
 #include "cache/metadata_cache.h"
 #include "io/byte_io.h"
+#include "media/metadata.h"
 #include "media/source_ref.h"
 #include "providers/netease/lyric_parser.h"
 
@@ -16,10 +17,13 @@
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <set>
 #include <sstream>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -128,19 +132,95 @@ std::string text_at(const db::Row &row, std::size_t index) {
   return {};
 }
 
+constexpr const char *kWriterRootName = "__local_library_writer__";
+constexpr const char *kWriterRootPath =
+    "https://musicd.invalid/local-library-writer";
+constexpr const char *kWriterRootType = "library_writer";
+
+std::string trim_copy(std::string text) {
+  const auto not_space = [](unsigned char c) { return !std::isspace(c); };
+  const auto begin = std::find_if(text.begin(), text.end(), not_space);
+  const auto end = std::find_if(text.rbegin(), text.rend(), not_space).base();
+  if (begin >= end) {
+    return {};
+  }
+  return std::string(begin, end);
+}
+
+bool has_text(const std::string &text) {
+  return !trim_copy(text).empty();
+}
+
+Error make_ref_error(const std::string &library_id, ErrorCode code,
+                     std::string message) {
+  Error error = Error::make(code, std::move(message));
+  error.library_id = library_id;
+  return error;
+}
+
+Result<int> checked_ref_id(const LocalLibrary &library,
+                           const std::string &library_id, const SourceRef &ref,
+                           EntityType expected, const char *what) {
+  if (ref.library_id != library_id || ref.entity_type != expected) {
+    return Result<int>::failure(make_ref_error(
+        library_id, ErrorCode::InvalidRequest,
+        std::string("invalid ") + what + " reference: " + to_string(ref)));
+  }
+  const auto id = library.internal_id_of(ref);
+  if (!id) {
+    return Result<int>::failure(make_ref_error(
+        library_id, ErrorCode::InvalidRequest,
+        std::string("invalid ") + what + " reference: " + to_string(ref)));
+  }
+  return Result<int>::success(*id);
+}
+
+db::Value nullable_int(const std::optional<int> &value) {
+  if (!value) {
+    return db::Value{db::Null{}};
+  }
+  return db::Value{static_cast<std::int64_t>(*value)};
+}
+
+db::Value nullable_string(const std::optional<std::string> &value) {
+  if (!value) {
+    return db::Value{db::Null{}};
+  }
+  return db::Value{*value};
+}
+
+bool link_member_exists_as(db::Session &session, const std::string &library_id,
+                           EntityType type, const std::string &entity_id) {
+  const auto result = session.query(
+      schema::sql::kEntityLinkMemberExists,
+      {library_id, std::string(entity_type_name(type)), entity_id});
+  return !result.rows.empty();
+}
+
+bool link_member_exists(db::Session &session, const SourceRef &ref) {
+  return link_member_exists_as(session, ref.library_id, ref.entity_type,
+                               ref.entity_id);
+}
+
 } // namespace
 
 LocalLibrary::LocalLibrary(std::string library_id, std::string display_name,
+                           SessionProvider session_provider,
                            std::shared_ptr<CacheLibrary> cache,
                            std::shared_ptr<IMetadataCache> metadata_cache,
                            std::chrono::milliseconds metadata_ttl,
                            std::shared_ptr<storage::IStorageReader> storage)
     : library_id_(std::move(library_id)),
       display_name_(std::move(display_name)),
+      session_provider_(std::move(session_provider)),
       cache_library_(std::move(cache)),
       storage_(std::move(storage)),
       metadata_cache_(std::move(metadata_cache)),
-      metadata_ttl_(metadata_ttl) {}
+      metadata_ttl_(metadata_ttl) {
+  if (!session_provider_) {
+    throw std::invalid_argument("LocalLibrary requires a session provider");
+  }
+}
 
 void LocalLibrary::set_cache_library(std::shared_ptr<CacheLibrary> cache) {
   cache_library_ = std::move(cache);
@@ -155,6 +235,7 @@ void LocalLibrary::initialize() {
   register_capability<LyricsProvider>(self);
   register_capability<ArtworkProvider>(self);
   register_capability<ArtworkBytes>(self);
+  register_capability<LibraryWriter>(self);
 }
 
 LibraryIdentity LocalLibrary::identity() const {
@@ -180,7 +261,7 @@ CapabilitySet LocalLibrary::capabilities() const {
   add(CapabilityId::PlaylistWrite, false);
   add(CapabilityId::FavoriteRead, false);
   add(CapabilityId::FavoriteWrite, false);
-  add(CapabilityId::LibraryWrite, false);
+  add(CapabilityId::LibraryWrite, true);
   add(CapabilityId::Auth, false);
   return set;
 }
@@ -1515,6 +1596,1133 @@ Result<Page<Track>> LocalLibrary::list_recent(const PageRequest &page,
   return Result<Page<Track>>::success(local_slice_page(snap.tracks, page));
 }
 
-db::Session &LocalLibrary::db() const { return db::mainSession(); }
+db::Session &LocalLibrary::db() const { return session_provider_(); }
+
+// ---------------------------------------------------------------------------
+// LibraryWriter
+// ---------------------------------------------------------------------------
+
+Error LocalLibrary::make_error(ErrorCode code, std::string message) const {
+  return make_ref_error(library_id_, code, std::move(message));
+}
+
+Error LocalLibrary::map_db_error(const db::Error &error,
+                                 const char *context) const {
+  ErrorCode code = ErrorCode::Internal;
+  switch (error.kind()) {
+  case db::ErrorKind::Constraint:
+  case db::ErrorKind::NotNull:
+    code = ErrorCode::Conflict;
+    break;
+  case db::ErrorKind::Busy:
+  case db::ErrorKind::Unavailable:
+    code = ErrorCode::ProviderUnavailable;
+    break;
+  case db::ErrorKind::Timeout:
+    code = ErrorCode::Timeout;
+    break;
+  case db::ErrorKind::Auth:
+    code = ErrorCode::PermissionDenied;
+    break;
+  case db::ErrorKind::Unsupported:
+    code = ErrorCode::Unsupported;
+    break;
+  case db::ErrorKind::Internal:
+    code = ErrorCode::Internal;
+    break;
+  }
+  Error out = make_error(code, std::string(context) + ": " + error.what());
+  out.retryable = code == ErrorCode::ProviderUnavailable ||
+                  code == ErrorCode::Timeout;
+  return out;
+}
+
+int LocalLibrary::ensure_writer_root() {
+  repo::ScanRootRepo roots(db());
+  const int id = roots.add(kWriterRootPath, "", "", kWriterRootName,
+                           kWriterRootType);
+  if (id <= 0) {
+    throw db::Error(db::ErrorKind::Internal, "writer scan root was not created");
+  }
+  return id;
+}
+
+std::string
+LocalLibrary::writer_artist_key(const std::vector<int> &artist_ids) const {
+  repo::ArtistRepo artists(db());
+  std::vector<std::string> sorted;
+  sorted.reserve(artist_ids.size());
+  for (const int id : artist_ids) {
+    const auto artist = artists.byId(id);
+    if (!artist) {
+      continue;
+    }
+    std::string lowered = lower(artist->name);
+    if (!lowered.empty()) {
+      sorted.push_back(std::move(lowered));
+    }
+  }
+  std::sort(sorted.begin(), sorted.end());
+  sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+  std::string key;
+  for (std::size_t i = 0; i < sorted.size(); ++i) {
+    if (i != 0) {
+      key.push_back('|');
+    }
+    key += sorted[i];
+  }
+  return key;
+}
+
+void LocalLibrary::invalidate_entity(const char *ns,
+                                     const SourceRef &ref) {
+  if (metadata_cache_ == nullptr) {
+    return;
+  }
+  metadata_cache_->invalidate(MetadataCacheKey{ns, to_string(ref)});
+}
+
+void LocalLibrary::invalidate_track(int id) {
+  invalidate_entity("track", ref_for(EntityType::Track, id));
+}
+
+void LocalLibrary::invalidate_album(int id) {
+  invalidate_entity("album", ref_for(EntityType::Album, id));
+}
+
+void LocalLibrary::invalidate_artist(int id) {
+  invalidate_entity("artist", ref_for(EntityType::Artist, id));
+}
+
+Result<std::vector<Track>>
+LocalLibrary::create_tracks(const std::vector<TrackCreate> &inputs,
+                            const CallContext &) {
+  using R = Result<std::vector<Track>>;
+  if (inputs.empty()) {
+    return R::success({});
+  }
+  for (const TrackCreate &input : inputs) {
+    if (!has_text(input.title)) {
+      return R::failure(make_error(ErrorCode::InvalidRequest,
+                                   "track title must not be empty"));
+    }
+    if (!storage::valid_entity_id(trim_copy(input.storage_entity_id))) {
+      return R::failure(make_error(ErrorCode::InvalidRequest,
+                                   "track storage_entity_id must be a UUID"));
+    }
+    if (input.track_no.has_value() && *input.track_no < 0) {
+      return R::failure(make_error(ErrorCode::InvalidRequest,
+                                   "track_no must be non-negative"));
+    }
+    if (input.disc_no.has_value() && *input.disc_no <= 0) {
+      return R::failure(make_error(ErrorCode::InvalidRequest,
+                                   "disc_no must be positive"));
+    }
+    std::unordered_set<int> seen_artists;
+    for (const ArtistRef &artist : input.artists) {
+      const auto id =
+          checked_ref_id(*this, library_id_, artist, EntityType::Artist,
+                         "artist");
+      if (!id.ok()) {
+        return R::failure(id.error());
+      }
+      if (!seen_artists.insert(id.value()).second) {
+        return R::failure(make_error(ErrorCode::InvalidRequest,
+                                     "duplicate artist reference in track"));
+      }
+    }
+    if (input.album) {
+      const auto id = checked_ref_id(*this, library_id_, *input.album,
+                                     EntityType::Album, "album");
+      if (!id.ok()) {
+        return R::failure(id.error());
+      }
+    }
+  }
+
+  std::unordered_set<std::string> seen_storage;
+  for (const TrackCreate &input : inputs) {
+    const std::string id = trim_copy(input.storage_entity_id);
+    if (!seen_storage.insert(id).second) {
+      return R::failure(
+          make_error(ErrorCode::Conflict, "duplicate storage_entity_id"));
+    }
+  }
+
+  std::vector<int> created_ids;
+  try {
+    db::Transaction txn(db(), db::TransactionMode::Immediate);
+    const int root_id = ensure_writer_root();
+    repo::ArtistRepo artists(db());
+    repo::AlbumRepo albums(db());
+    for (const TrackCreate &input : inputs) {
+      const std::string storage_id = trim_copy(input.storage_entity_id);
+      if (!db().query(schema::sql::kTrackByEntityId, {storage_id}).rows.empty()) {
+        return R::failure(
+            make_error(ErrorCode::Conflict, "storage_entity_id already in use"));
+      }
+      int album_id = 0;
+      if (input.album) {
+        const auto id = internal_id_of(*input.album);
+        if (!id || !albums.byId(*id)) {
+          return R::failure(
+              make_error(ErrorCode::NotFound, "album not found"));
+        }
+        album_id = *id;
+      }
+      for (const ArtistRef &artist : input.artists) {
+        const auto id = internal_id_of(artist);
+        if (!id || !artists.byId(*id)) {
+          return R::failure(
+              make_error(ErrorCode::NotFound, "artist not found"));
+        }
+      }
+      const std::string path =
+          std::string(kWriterRootName) + "/" + storage_id;
+      const int disc_no = input.disc_no.value_or(1);
+      const db::Value track_no = nullable_int(input.track_no);
+      db().execute(schema::sql::trackInsertWithEntity(db().dialect()),
+                   {static_cast<std::int64_t>(root_id), path, input.title,
+                    album_id > 0 ? db::Value{static_cast<std::int64_t>(album_id)}
+                                 : db::Value{db::Null{}},
+                    static_cast<std::int64_t>(disc_no), track_no,
+                    static_cast<std::int64_t>(0),
+                    static_cast<std::int64_t>(0),
+                    static_cast<std::int64_t>(0),
+                    static_cast<std::int64_t>(0), std::string(),
+                    static_cast<std::int64_t>(0),
+                    static_cast<std::int64_t>(0), storage_id});
+      const int track_id = static_cast<int>(db().lastInsertId());
+      for (std::size_t i = 0; i < input.artists.size(); ++i) {
+        const int artist_id = *internal_id_of(input.artists[i]);
+        db().execute(schema::sql::kTrackArtistInsertStrict,
+                     {static_cast<std::int64_t>(track_id),
+                      static_cast<std::int64_t>(artist_id),
+                      static_cast<std::int64_t>(i)});
+      }
+      created_ids.push_back(track_id);
+    }
+    txn.commit();
+  } catch (const db::Error &error) {
+    return R::failure(map_db_error(error, "create tracks"));
+  } catch (const std::exception &error) {
+    return R::failure(
+        make_error(ErrorCode::Internal, std::string("create tracks: ") +
+                                            error.what()));
+  }
+
+  try {
+    repo::TrackRepo tracks(db());
+    std::vector<repo::Track> rows;
+    rows.reserve(created_ids.size());
+    for (const int id : created_ids) {
+      const auto row = tracks.byId(id);
+      if (!row) {
+        return R::failure(
+            make_error(ErrorCode::Internal, "created track disappeared"));
+      }
+      rows.push_back(*row);
+    }
+    return R::success(build_tracks(rows));
+  } catch (const db::Error &error) {
+    return R::failure(map_db_error(error, "read created tracks"));
+  } catch (const std::exception &error) {
+    return R::failure(
+        make_error(ErrorCode::Internal, std::string("read created tracks: ") +
+                                            error.what()));
+  }
+}
+
+Result<std::vector<Track>>
+LocalLibrary::update_tracks(const std::vector<TrackUpdate> &inputs,
+                            const CallContext &) {
+  using R = Result<std::vector<Track>>;
+  if (inputs.empty()) {
+    return R::success({});
+  }
+  std::unordered_set<int> seen;
+  for (const TrackUpdate &input : inputs) {
+    const auto id =
+        checked_ref_id(*this, library_id_, input.ref, EntityType::Track,
+                       "track");
+    if (!id.ok()) {
+      return R::failure(id.error());
+    }
+    if (!seen.insert(id.value()).second) {
+      return R::failure(
+          make_error(ErrorCode::InvalidRequest, "duplicate track reference"));
+    }
+    const TrackPatch &patch = input.patch;
+    if (patch.title.is_clear()) {
+      return R::failure(make_error(ErrorCode::InvalidRequest,
+                                   "track title cannot be cleared"));
+    }
+    if (patch.title.is_set() && !has_text(patch.title.value)) {
+      return R::failure(make_error(ErrorCode::InvalidRequest,
+                                   "track title must not be empty"));
+    }
+    if (patch.track_no.is_set() && patch.track_no.value < 0) {
+      return R::failure(make_error(ErrorCode::InvalidRequest,
+                                   "track_no must be non-negative"));
+    }
+    if (patch.disc_no.is_set() && patch.disc_no.value <= 0) {
+      return R::failure(make_error(ErrorCode::InvalidRequest,
+                                   "disc_no must be positive"));
+    }
+    if (patch.artists.is_set()) {
+      std::unordered_set<int> seen_artists;
+      for (const ArtistRef &artist : patch.artists.value) {
+        const auto artist_id = checked_ref_id(*this, library_id_, artist,
+                                              EntityType::Artist, "artist");
+        if (!artist_id.ok()) {
+          return R::failure(artist_id.error());
+        }
+        if (!seen_artists.insert(artist_id.value()).second) {
+          return R::failure(make_error(ErrorCode::InvalidRequest,
+                                       "duplicate artist reference in track"));
+        }
+      }
+    }
+    if (patch.album.is_set()) {
+      const auto album_id = checked_ref_id(*this, library_id_,
+                                           patch.album.value, EntityType::Album,
+                                           "album");
+      if (!album_id.ok()) {
+        return R::failure(album_id.error());
+      }
+    }
+  }
+
+  std::vector<int> ids;
+  ids.reserve(inputs.size());
+  try {
+    db::Transaction txn(db(), db::TransactionMode::Immediate);
+    repo::TrackRepo tracks(db());
+    repo::ArtistRepo artists(db());
+    repo::AlbumRepo albums(db());
+    for (const TrackUpdate &input : inputs) {
+      const int id = *internal_id_of(input.ref);
+      if (!tracks.byId(id)) {
+        return R::failure(make_error(ErrorCode::NotFound, "track not found"));
+      }
+      const TrackPatch &patch = input.patch;
+      if (patch.title.is_set()) {
+        db().execute(schema::sql::kTrackUpdateTitle,
+                     {patch.title.value, static_cast<std::int64_t>(id)});
+      }
+      if (patch.track_no.is_set()) {
+        db().execute(schema::sql::kTrackUpdateTrackNo,
+                     {static_cast<std::int64_t>(patch.track_no.value),
+                      static_cast<std::int64_t>(id)});
+      } else if (patch.track_no.is_clear()) {
+        db().execute(schema::sql::kTrackUpdateTrackNo,
+                     {db::Value{db::Null{}}, static_cast<std::int64_t>(id)});
+      }
+      if (patch.disc_no.is_set()) {
+        db().execute(schema::sql::kTrackUpdateDiscNo,
+                     {static_cast<std::int64_t>(patch.disc_no.value),
+                      static_cast<std::int64_t>(id)});
+      } else if (patch.disc_no.is_clear()) {
+        db().execute(schema::sql::kTrackUpdateDiscNo,
+                     {static_cast<std::int64_t>(1),
+                      static_cast<std::int64_t>(id)});
+      }
+      if (patch.album.is_set()) {
+        const auto album_id = internal_id_of(patch.album.value);
+        if (!album_id || !albums.byId(*album_id)) {
+          return R::failure(
+              make_error(ErrorCode::NotFound, "album not found"));
+        }
+        db().execute(schema::sql::kTrackUpdateAlbum,
+                     {static_cast<std::int64_t>(*album_id),
+                      static_cast<std::int64_t>(id)});
+      } else if (patch.album.is_clear()) {
+        db().execute(schema::sql::kTrackUpdateAlbum,
+                     {db::Value{db::Null{}}, static_cast<std::int64_t>(id)});
+      }
+      if (patch.artists.is_set() || patch.artists.is_clear()) {
+        db().execute(schema::sql::kTrackArtistClear,
+                     {static_cast<std::int64_t>(id)});
+        if (patch.artists.is_set()) {
+          for (std::size_t i = 0; i < patch.artists.value.size(); ++i) {
+            const auto artist_id = internal_id_of(patch.artists.value[i]);
+            if (!artist_id || !artists.byId(*artist_id)) {
+              return R::failure(
+                  make_error(ErrorCode::NotFound, "artist not found"));
+            }
+            db().execute(schema::sql::kTrackArtistInsertStrict,
+                         {static_cast<std::int64_t>(id),
+                          static_cast<std::int64_t>(*artist_id),
+                          static_cast<std::int64_t>(i)});
+          }
+        }
+      }
+      ids.push_back(id);
+    }
+    txn.commit();
+  } catch (const db::Error &error) {
+    return R::failure(map_db_error(error, "update tracks"));
+  } catch (const std::exception &error) {
+    return R::failure(
+        make_error(ErrorCode::Internal, std::string("update tracks: ") +
+                                            error.what()));
+  }
+
+  for (const int id : ids) {
+    invalidate_track(id);
+  }
+  try {
+    repo::TrackRepo tracks(db());
+    std::vector<repo::Track> rows;
+    rows.reserve(ids.size());
+    for (const int id : ids) {
+      const auto row = tracks.byId(id);
+      if (!row) {
+        return R::failure(
+            make_error(ErrorCode::Internal, "updated track disappeared"));
+      }
+      rows.push_back(*row);
+    }
+    return R::success(build_tracks(rows));
+  } catch (const db::Error &error) {
+    return R::failure(map_db_error(error, "read updated tracks"));
+  } catch (const std::exception &error) {
+    return R::failure(
+        make_error(ErrorCode::Internal, std::string("read updated tracks: ") +
+                                            error.what()));
+  }
+}
+
+Status LocalLibrary::delete_tracks(const std::vector<TrackRef> &refs,
+                                   const CallContext &) {
+  if (refs.empty()) {
+    return Status::success();
+  }
+  std::unordered_set<int> seen;
+  for (const TrackRef &ref : refs) {
+    const auto id = checked_ref_id(*this, library_id_, ref, EntityType::Track,
+                                   "track");
+    if (!id.ok()) {
+      return Status::failure(id.error());
+    }
+    if (!seen.insert(id.value()).second) {
+      return Status::failure(
+          make_error(ErrorCode::InvalidRequest, "duplicate track reference"));
+    }
+  }
+  std::vector<int> ids;
+  ids.reserve(refs.size());
+  try {
+    db::Transaction txn(db(), db::TransactionMode::Immediate);
+    repo::TrackRepo tracks(db());
+    for (const TrackRef &ref : refs) {
+      const int id = *internal_id_of(ref);
+      if (!tracks.byId(id)) {
+        return Status::failure(
+            make_error(ErrorCode::NotFound, "track not found"));
+      }
+      if (link_member_exists(db(), ref)) {
+        return Status::failure(
+            make_error(ErrorCode::Conflict, "track is referenced by entity link"));
+      }
+      ids.push_back(id);
+    }
+    for (const int id : ids) {
+      db().execute(schema::sql::kTrackDelete,
+                   {static_cast<std::int64_t>(id)});
+    }
+    txn.commit();
+  } catch (const db::Error &error) {
+    return Status::failure(map_db_error(error, "delete tracks"));
+  } catch (const std::exception &error) {
+    return Status::failure(
+        make_error(ErrorCode::Internal, std::string("delete tracks: ") +
+                                            error.what()));
+  }
+  for (const int id : ids) {
+    invalidate_track(id);
+  }
+  return Status::success();
+}
+
+Result<std::vector<Album>>
+LocalLibrary::create_albums(const std::vector<AlbumCreate> &inputs,
+                            const CallContext &) {
+  using R = Result<std::vector<Album>>;
+  if (inputs.empty()) {
+    return R::success({});
+  }
+  for (const AlbumCreate &input : inputs) {
+    if (!has_text(input.title)) {
+      return R::failure(make_error(ErrorCode::InvalidRequest,
+                                   "album title must not be empty"));
+    }
+    if (input.year.has_value() && *input.year < 0) {
+      return R::failure(make_error(ErrorCode::InvalidRequest,
+                                   "album year must be non-negative"));
+    }
+    if (input.artwork_storage_entity_id.has_value() &&
+        !storage::valid_entity_id(
+            trim_copy(*input.artwork_storage_entity_id))) {
+      return R::failure(make_error(
+          ErrorCode::InvalidRequest,
+          "album artwork_storage_entity_id must be a UUID"));
+    }
+    std::unordered_set<int> seen_artists;
+    for (const AlbumArtistRef &artist : input.album_artists) {
+      const auto id = checked_ref_id(*this, library_id_, artist,
+                                     EntityType::AlbumArtist, "album artist");
+      if (!id.ok()) {
+        return R::failure(id.error());
+      }
+      if (!seen_artists.insert(id.value()).second) {
+        return R::failure(make_error(
+            ErrorCode::InvalidRequest, "duplicate album artist reference"));
+      }
+    }
+  }
+
+  std::vector<int> created_ids;
+  try {
+    db::Transaction txn(db(), db::TransactionMode::Immediate);
+    repo::ArtistRepo artists(db());
+    for (const AlbumCreate &input : inputs) {
+      std::vector<int> artist_ids;
+      artist_ids.reserve(input.album_artists.size());
+      for (const AlbumArtistRef &artist : input.album_artists) {
+        const auto id = internal_id_of(artist);
+        if (!id || !artists.byId(*id)) {
+          return R::failure(
+              make_error(ErrorCode::NotFound, "artist not found"));
+        }
+        artist_ids.push_back(id.value());
+      }
+      const std::string key = writer_artist_key(artist_ids);
+      if (!db()
+               .query(schema::sql::kAlbumByKey,
+                      {input.title, key})
+               .rows.empty()) {
+        return R::failure(
+            make_error(ErrorCode::Conflict, "album already exists"));
+      }
+      const std::optional<std::string> artwork =
+          input.artwork_storage_entity_id
+              ? std::optional<std::string>(
+                    trim_copy(*input.artwork_storage_entity_id))
+              : std::nullopt;
+      db().execute(schema::sql::kAlbumInsertStrict,
+                   {input.title, nullable_int(input.year), key,
+                    nullable_string(artwork)});
+      const int album_id = static_cast<int>(db().lastInsertId());
+      for (std::size_t i = 0; i < artist_ids.size(); ++i) {
+        db().execute(schema::sql::kAlbumArtistInsertStrict,
+                     {static_cast<std::int64_t>(album_id),
+                      static_cast<std::int64_t>(artist_ids[i]),
+                      static_cast<std::int64_t>(i)});
+      }
+      created_ids.push_back(album_id);
+    }
+    txn.commit();
+  } catch (const db::Error &error) {
+    return R::failure(map_db_error(error, "create albums"));
+  } catch (const std::exception &error) {
+    return R::failure(
+        make_error(ErrorCode::Internal, std::string("create albums: ") +
+                                            error.what()));
+  }
+
+  try {
+    repo::AlbumRepo albums(db());
+    std::vector<repo::Album> rows;
+    rows.reserve(created_ids.size());
+    for (const int id : created_ids) {
+      const auto row = albums.byId(id);
+      if (!row) {
+        return R::failure(
+            make_error(ErrorCode::Internal, "created album disappeared"));
+      }
+      rows.push_back(*row);
+    }
+    return R::success(build_albums(rows));
+  } catch (const db::Error &error) {
+    return R::failure(map_db_error(error, "read created albums"));
+  } catch (const std::exception &error) {
+    return R::failure(
+        make_error(ErrorCode::Internal, std::string("read created albums: ") +
+                                            error.what()));
+  }
+}
+
+Result<std::vector<Album>>
+LocalLibrary::update_albums(const std::vector<AlbumUpdate> &inputs,
+                            const CallContext &) {
+  using R = Result<std::vector<Album>>;
+  if (inputs.empty()) {
+    return R::success({});
+  }
+  std::unordered_set<int> seen;
+  for (const AlbumUpdate &input : inputs) {
+    const auto id =
+        checked_ref_id(*this, library_id_, input.ref, EntityType::Album,
+                       "album");
+    if (!id.ok()) {
+      return R::failure(id.error());
+    }
+    if (!seen.insert(id.value()).second) {
+      return R::failure(
+          make_error(ErrorCode::InvalidRequest, "duplicate album reference"));
+    }
+    const AlbumPatch &patch = input.patch;
+    if (patch.title.is_clear()) {
+      return R::failure(make_error(ErrorCode::InvalidRequest,
+                                   "album title cannot be cleared"));
+    }
+    if (patch.title.is_set() && !has_text(patch.title.value)) {
+      return R::failure(make_error(ErrorCode::InvalidRequest,
+                                   "album title must not be empty"));
+    }
+    if (patch.year.is_set() && patch.year.value < 0) {
+      return R::failure(make_error(ErrorCode::InvalidRequest,
+                                   "album year must be non-negative"));
+    }
+    if (patch.artwork_storage_entity_id.is_set() &&
+        !storage::valid_entity_id(
+            trim_copy(patch.artwork_storage_entity_id.value))) {
+      return R::failure(make_error(
+          ErrorCode::InvalidRequest,
+          "album artwork_storage_entity_id must be a UUID"));
+    }
+    if (patch.album_artists.is_set()) {
+      std::unordered_set<int> seen_artists;
+      for (const AlbumArtistRef &artist : patch.album_artists.value) {
+        const auto artist_id = checked_ref_id(
+            *this, library_id_, artist, EntityType::AlbumArtist,
+            "album artist");
+        if (!artist_id.ok()) {
+          return R::failure(artist_id.error());
+        }
+        if (!seen_artists.insert(artist_id.value()).second) {
+          return R::failure(make_error(
+              ErrorCode::InvalidRequest, "duplicate album artist reference"));
+        }
+      }
+    }
+  }
+
+  std::vector<int> ids;
+  try {
+    db::Transaction txn(db(), db::TransactionMode::Immediate);
+    repo::AlbumRepo albums(db());
+    repo::ArtistRepo artists(db());
+    for (const AlbumUpdate &input : inputs) {
+      const int id = *internal_id_of(input.ref);
+      const auto current = albums.byId(id);
+      if (!current) {
+        return R::failure(make_error(ErrorCode::NotFound, "album not found"));
+      }
+      const AlbumPatch &patch = input.patch;
+      const bool artists_changed =
+          patch.album_artists.is_set() || patch.album_artists.is_clear();
+      std::vector<int> artist_ids = current->artist_ids;
+      if (patch.album_artists.is_set()) {
+        artist_ids.clear();
+        for (const AlbumArtistRef &artist : patch.album_artists.value) {
+          const auto artist_id = internal_id_of(artist);
+          if (!artist_id || !artists.byId(*artist_id)) {
+            return R::failure(
+                make_error(ErrorCode::NotFound, "artist not found"));
+          }
+          artist_ids.push_back(*artist_id);
+        }
+      } else if (patch.album_artists.is_clear()) {
+        artist_ids.clear();
+      }
+      if (patch.title.is_set() || artists_changed) {
+        const std::string name =
+            patch.title.is_set() ? patch.title.value : current->name;
+        const std::string key = writer_artist_key(artist_ids);
+        const auto conflict =
+            db().query(schema::sql::kAlbumByKey, {name, key});
+        if (!conflict.rows.empty() &&
+            static_cast<int>(int_at(conflict.rows.front(), 0)) != id) {
+          return R::failure(
+              make_error(ErrorCode::Conflict, "album already exists"));
+        }
+        db().execute(schema::sql::kAlbumUpdateNameKey,
+                     {name, key, static_cast<std::int64_t>(id)});
+      }
+      if (patch.year.is_set()) {
+        db().execute(schema::sql::kAlbumUpdateYear,
+                     {static_cast<std::int64_t>(patch.year.value),
+                      static_cast<std::int64_t>(id)});
+      } else if (patch.year.is_clear()) {
+        db().execute(schema::sql::kAlbumUpdateYear,
+                     {db::Value{db::Null{}}, static_cast<std::int64_t>(id)});
+      }
+      if (patch.artwork_storage_entity_id.is_set()) {
+        db().execute(schema::sql::kAlbumUpdateEntity,
+                     {trim_copy(patch.artwork_storage_entity_id.value),
+                      static_cast<std::int64_t>(id)});
+      } else if (patch.artwork_storage_entity_id.is_clear()) {
+        db().execute(schema::sql::kAlbumUpdateEntity,
+                     {db::Value{db::Null{}}, static_cast<std::int64_t>(id)});
+      }
+      if (artists_changed) {
+        db().execute(schema::sql::kAlbumArtistClear,
+                     {static_cast<std::int64_t>(id)});
+        for (std::size_t i = 0; i < artist_ids.size(); ++i) {
+          db().execute(schema::sql::kAlbumArtistInsertStrict,
+                       {static_cast<std::int64_t>(id),
+                        static_cast<std::int64_t>(artist_ids[i]),
+                        static_cast<std::int64_t>(i)});
+        }
+      }
+      ids.push_back(id);
+    }
+    txn.commit();
+  } catch (const db::Error &error) {
+    return R::failure(map_db_error(error, "update albums"));
+  } catch (const std::exception &error) {
+    return R::failure(
+        make_error(ErrorCode::Internal, std::string("update albums: ") +
+                                            error.what()));
+  }
+
+  for (const int id : ids) {
+    invalidate_album(id);
+    for (const db::Row &row :
+         db().query(schema::sql::kTrackIdsByAlbum,
+                    {static_cast<std::int64_t>(id)})
+             .rows) {
+      invalidate_track(static_cast<int>(int_at(row, 0)));
+    }
+    for (const db::Row &row :
+         db().query(schema::sql::kAlbumArtistsByAlbumId,
+                    {static_cast<std::int64_t>(id)})
+             .rows) {
+      invalidate_artist(static_cast<int>(int_at(row, 0)));
+    }
+  }
+  try {
+    repo::AlbumRepo albums(db());
+    std::vector<repo::Album> rows;
+    rows.reserve(ids.size());
+    for (const int id : ids) {
+      const auto row = albums.byId(id);
+      if (!row) {
+        return R::failure(
+            make_error(ErrorCode::Internal, "updated album disappeared"));
+      }
+      rows.push_back(*row);
+    }
+    return R::success(build_albums(rows));
+  } catch (const db::Error &error) {
+    return R::failure(map_db_error(error, "read updated albums"));
+  } catch (const std::exception &error) {
+    return R::failure(
+        make_error(ErrorCode::Internal, std::string("read updated albums: ") +
+                                            error.what()));
+  }
+}
+
+Status LocalLibrary::delete_albums(const std::vector<AlbumRef> &refs,
+                                   const CallContext &) {
+  if (refs.empty()) {
+    return Status::success();
+  }
+  std::unordered_set<int> seen;
+  for (const AlbumRef &ref : refs) {
+    const auto id = checked_ref_id(*this, library_id_, ref, EntityType::Album,
+                                   "album");
+    if (!id.ok()) {
+      return Status::failure(id.error());
+    }
+    if (!seen.insert(id.value()).second) {
+      return Status::failure(
+          make_error(ErrorCode::InvalidRequest, "duplicate album reference"));
+    }
+  }
+  std::vector<int> ids;
+  std::vector<int> affected_artists;
+  ids.reserve(refs.size());
+  try {
+    db::Transaction txn(db(), db::TransactionMode::Immediate);
+    repo::AlbumRepo albums(db());
+    for (const AlbumRef &ref : refs) {
+      const int id = *internal_id_of(ref);
+      if (!albums.byId(id)) {
+        return Status::failure(
+            make_error(ErrorCode::NotFound, "album not found"));
+      }
+      const auto tracks =
+          db().query(schema::sql::kAlbumTrackCount,
+                     {static_cast<std::int64_t>(id)});
+      if (!tracks.rows.empty() && int_at(tracks.rows.front(), 0) > 0) {
+        return Status::failure(
+            make_error(ErrorCode::Conflict, "album still has tracks"));
+      }
+      if (link_member_exists(db(), ref)) {
+        return Status::failure(
+            make_error(ErrorCode::Conflict, "album is referenced by entity link"));
+      }
+      for (const db::Row &row :
+           db().query(schema::sql::kAlbumArtistsByAlbumId,
+                      {static_cast<std::int64_t>(id)})
+               .rows) {
+        affected_artists.push_back(static_cast<int>(int_at(row, 0)));
+      }
+      ids.push_back(id);
+    }
+    for (const int id : ids) {
+      db().execute(schema::sql::kAlbumDelete,
+                   {static_cast<std::int64_t>(id)});
+    }
+    txn.commit();
+  } catch (const db::Error &error) {
+    return Status::failure(map_db_error(error, "delete albums"));
+  } catch (const std::exception &error) {
+    return Status::failure(
+        make_error(ErrorCode::Internal, std::string("delete albums: ") +
+                                            error.what()));
+  }
+  for (const int id : ids) {
+    invalidate_album(id);
+  }
+  for (const int id : affected_artists) {
+    invalidate_artist(id);
+  }
+  return Status::success();
+}
+
+Result<std::vector<Artist>>
+LocalLibrary::create_artists(const std::vector<ArtistCreate> &inputs,
+                             const CallContext &) {
+  using R = Result<std::vector<Artist>>;
+  if (inputs.empty()) {
+    return R::success({});
+  }
+  std::unordered_set<std::string> names;
+  for (const ArtistCreate &input : inputs) {
+    if (!has_text(input.name)) {
+      return R::failure(make_error(ErrorCode::InvalidRequest,
+                                   "artist name must not be empty"));
+    }
+    if (!names.insert(input.name).second) {
+      return R::failure(
+          make_error(ErrorCode::Conflict, "artist name already exists"));
+    }
+  }
+
+  std::vector<int> created_ids;
+  try {
+    db::Transaction txn(db(), db::TransactionMode::Immediate);
+    for (const ArtistCreate &input : inputs) {
+      if (!db().query(schema::sql::kArtistByName, {input.name}).rows.empty()) {
+        return R::failure(
+            make_error(ErrorCode::Conflict, "artist name already exists"));
+      }
+      const std::optional<std::string> sort_name =
+          input.sort_name ? std::optional<std::string>(*input.sort_name)
+                          : std::nullopt;
+      db().execute(schema::sql::kArtistInsertStrict,
+                   {input.name, nullable_string(sort_name)});
+      created_ids.push_back(static_cast<int>(db().lastInsertId()));
+    }
+    txn.commit();
+  } catch (const db::Error &error) {
+    return R::failure(map_db_error(error, "create artists"));
+  } catch (const std::exception &error) {
+    return R::failure(
+        make_error(ErrorCode::Internal, std::string("create artists: ") +
+                                            error.what()));
+  }
+
+  try {
+    repo::ArtistRepo artists(db());
+    std::vector<repo::Artist> rows;
+    rows.reserve(created_ids.size());
+    for (const int id : created_ids) {
+      const auto row = artists.byId(id);
+      if (!row) {
+        return R::failure(
+            make_error(ErrorCode::Internal, "created artist disappeared"));
+      }
+      rows.push_back(*row);
+    }
+    return R::success(build_artists(rows));
+  } catch (const db::Error &error) {
+    return R::failure(map_db_error(error, "read created artists"));
+  } catch (const std::exception &error) {
+    return R::failure(
+        make_error(ErrorCode::Internal, std::string("read created artists: ") +
+                                            error.what()));
+  }
+}
+
+Result<std::vector<Artist>>
+LocalLibrary::update_artists(const std::vector<ArtistUpdate> &inputs,
+                             const CallContext &) {
+  using R = Result<std::vector<Artist>>;
+  if (inputs.empty()) {
+    return R::success({});
+  }
+  std::unordered_set<int> seen;
+  for (const ArtistUpdate &input : inputs) {
+    const auto id =
+        checked_ref_id(*this, library_id_, input.ref, EntityType::Artist,
+                       "artist");
+    if (!id.ok()) {
+      return R::failure(id.error());
+    }
+    if (!seen.insert(id.value()).second) {
+      return R::failure(
+          make_error(ErrorCode::InvalidRequest, "duplicate artist reference"));
+    }
+    if (input.patch.name.is_clear()) {
+      return R::failure(make_error(ErrorCode::InvalidRequest,
+                                   "artist name cannot be cleared"));
+    }
+    if (input.patch.name.is_set() && !has_text(input.patch.name.value)) {
+      return R::failure(make_error(ErrorCode::InvalidRequest,
+                                   "artist name must not be empty"));
+    }
+  }
+
+  std::vector<int> ids;
+  try {
+    db::Transaction txn(db(), db::TransactionMode::Immediate);
+    repo::ArtistRepo artists(db());
+    for (const ArtistUpdate &input : inputs) {
+      const int id = *internal_id_of(input.ref);
+      const auto current = artists.byId(id);
+      if (!current) {
+        return R::failure(make_error(ErrorCode::NotFound, "artist not found"));
+      }
+      const ArtistPatch &patch = input.patch;
+      const std::string name =
+          patch.name.is_set() ? patch.name.value : current->name;
+      const std::string sort_name =
+          patch.sort_name.is_set()
+              ? patch.sort_name.value
+              : (patch.sort_name.is_clear() ? std::string() : current->sort_name);
+      if (patch.name.is_set() && name != current->name) {
+        const auto conflict = db().query(schema::sql::kArtistByName, {name});
+        if (!conflict.rows.empty() &&
+            static_cast<int>(int_at(conflict.rows.front(), 0)) != id) {
+          return R::failure(
+              make_error(ErrorCode::Conflict, "artist name already exists"));
+        }
+      }
+      db().execute(schema::sql::kArtistUpdate,
+                   {name, sort_name, static_cast<std::int64_t>(id)});
+      if (patch.name.is_set() && name != current->name) {
+        for (const db::Row &row :
+             db().query(schema::sql::kArtistAlbumsByArtistId,
+                        {static_cast<std::int64_t>(id)})
+                 .rows) {
+          const int album_id = static_cast<int>(int_at(row, 0));
+          const auto album = repo::AlbumRepo(db()).byId(album_id);
+          if (!album) {
+            continue;
+          }
+          const std::string key = writer_artist_key(album->artist_ids);
+          const auto conflict =
+              db().query(schema::sql::kAlbumByKey, {album->name, key});
+          if (!conflict.rows.empty() &&
+              static_cast<int>(int_at(conflict.rows.front(), 0)) != album_id) {
+            return R::failure(
+                make_error(ErrorCode::Conflict, "album already exists"));
+          }
+          db().execute(schema::sql::kAlbumUpdateArtistKey,
+                       {key, static_cast<std::int64_t>(album_id)});
+        }
+      }
+      ids.push_back(id);
+    }
+    txn.commit();
+  } catch (const db::Error &error) {
+    return R::failure(map_db_error(error, "update artists"));
+  } catch (const std::exception &error) {
+    return R::failure(
+        make_error(ErrorCode::Internal, std::string("update artists: ") +
+                                            error.what()));
+  }
+
+  for (const int id : ids) {
+    invalidate_artist(id);
+    for (const db::Row &row :
+         db().query(schema::sql::kTrackIdsByArtist,
+                    {static_cast<std::int64_t>(id)})
+             .rows) {
+      invalidate_track(static_cast<int>(int_at(row, 0)));
+    }
+    for (const db::Row &row :
+         db().query(schema::sql::kArtistAlbumsByArtistId,
+                    {static_cast<std::int64_t>(id)})
+             .rows) {
+      invalidate_album(static_cast<int>(int_at(row, 0)));
+    }
+  }
+  try {
+    repo::ArtistRepo artists(db());
+    std::vector<repo::Artist> rows;
+    rows.reserve(ids.size());
+    for (const int id : ids) {
+      const auto row = artists.byId(id);
+      if (!row) {
+        return R::failure(
+            make_error(ErrorCode::Internal, "updated artist disappeared"));
+      }
+      rows.push_back(*row);
+    }
+    return R::success(build_artists(rows));
+  } catch (const db::Error &error) {
+    return R::failure(map_db_error(error, "read updated artists"));
+  } catch (const std::exception &error) {
+    return R::failure(
+        make_error(ErrorCode::Internal, std::string("read updated artists: ") +
+                                            error.what()));
+  }
+}
+
+Status LocalLibrary::delete_artists(const std::vector<ArtistRef> &refs,
+                                    const CallContext &) {
+  if (refs.empty()) {
+    return Status::success();
+  }
+  std::unordered_set<int> seen;
+  for (const ArtistRef &ref : refs) {
+    const auto id = checked_ref_id(*this, library_id_, ref, EntityType::Artist,
+                                   "artist");
+    if (!id.ok()) {
+      return Status::failure(id.error());
+    }
+    if (!seen.insert(id.value()).second) {
+      return Status::failure(
+          make_error(ErrorCode::InvalidRequest, "duplicate artist reference"));
+    }
+  }
+  std::vector<int> ids;
+  ids.reserve(refs.size());
+  try {
+    db::Transaction txn(db(), db::TransactionMode::Immediate);
+    repo::ArtistRepo artists(db());
+    for (const ArtistRef &ref : refs) {
+      const int id = *internal_id_of(ref);
+      if (!artists.byId(id)) {
+        return Status::failure(
+            make_error(ErrorCode::NotFound, "artist not found"));
+      }
+      const auto track_refs =
+          db().query(schema::sql::kArtistTrackRefCount,
+                     {static_cast<std::int64_t>(id)});
+      const auto album_refs =
+          db().query(schema::sql::kArtistAlbumRefCount,
+                     {static_cast<std::int64_t>(id)});
+      if ((!track_refs.rows.empty() && int_at(track_refs.rows.front(), 0) > 0) ||
+          (!album_refs.rows.empty() && int_at(album_refs.rows.front(), 0) > 0)) {
+        return Status::failure(
+            make_error(ErrorCode::Conflict, "artist is still referenced"));
+      }
+      if (link_member_exists(db(), ref) ||
+          link_member_exists_as(db(), library_id_, EntityType::AlbumArtist,
+                                ref.entity_id)) {
+        return Status::failure(make_error(
+            ErrorCode::Conflict, "artist is referenced by entity link"));
+      }
+      ids.push_back(id);
+    }
+    for (const int id : ids) {
+      db().execute(schema::sql::kArtistDelete,
+                   {static_cast<std::int64_t>(id)});
+    }
+    txn.commit();
+  } catch (const db::Error &error) {
+    return Status::failure(map_db_error(error, "delete artists"));
+  } catch (const std::exception &error) {
+    return Status::failure(
+        make_error(ErrorCode::Internal, std::string("delete artists: ") +
+                                            error.what()));
+  }
+  for (const int id : ids) {
+    invalidate_artist(id);
+  }
+  return Status::success();
+}
+
+Result<std::vector<Track>>
+LocalLibrary::set_track_lyrics(const std::vector<TrackLyricsUpdate> &inputs,
+                               const CallContext &) {
+  using R = Result<std::vector<Track>>;
+  if (inputs.empty()) {
+    return R::success({});
+  }
+  std::unordered_set<int> seen;
+  for (const TrackLyricsUpdate &input : inputs) {
+    const auto id =
+        checked_ref_id(*this, library_id_, input.ref, EntityType::Track,
+                       "track");
+    if (!id.ok()) {
+      return R::failure(id.error());
+    }
+    if (!seen.insert(id.value()).second) {
+      return R::failure(
+          make_error(ErrorCode::InvalidRequest, "duplicate track reference"));
+    }
+  }
+
+  std::vector<int> ids;
+  try {
+    db::Transaction txn(db(), db::TransactionMode::Immediate);
+    repo::TrackRepo tracks(db());
+    for (const TrackLyricsUpdate &input : inputs) {
+      const int id = *internal_id_of(input.ref);
+      if (!tracks.byId(id)) {
+        return R::failure(make_error(ErrorCode::NotFound, "track not found"));
+      }
+      if (!input.text || input.text->empty()) {
+        db().execute(schema::sql::kTrackLyricsDelete,
+                     {static_cast<std::int64_t>(id)});
+      } else {
+        const bool synced = metadata::isSyncedLyrics(*input.text);
+        db().execute(schema::sql::trackLyricsUpsert(db().dialect()),
+                     {static_cast<std::int64_t>(id), *input.text,
+                      static_cast<std::int64_t>(synced ? 1 : 0)});
+      }
+      ids.push_back(id);
+    }
+    txn.commit();
+  } catch (const db::Error &error) {
+    return R::failure(map_db_error(error, "set track lyrics"));
+  } catch (const std::exception &error) {
+    return R::failure(
+        make_error(ErrorCode::Internal, std::string("set track lyrics: ") +
+                                            error.what()));
+  }
+
+  for (const int id : ids) {
+    invalidate_track(id);
+  }
+  try {
+    repo::TrackRepo tracks(db());
+    std::vector<repo::Track> rows;
+    rows.reserve(ids.size());
+    for (const int id : ids) {
+      const auto row = tracks.byId(id);
+      if (!row) {
+        return R::failure(
+            make_error(ErrorCode::Internal, "updated track disappeared"));
+      }
+      rows.push_back(*row);
+    }
+    return R::success(build_tracks(rows));
+  } catch (const db::Error &error) {
+    return R::failure(map_db_error(error, "read updated tracks"));
+  } catch (const std::exception &error) {
+    return R::failure(
+        make_error(ErrorCode::Internal, std::string("read updated tracks: ") +
+                                            error.what()));
+  }
+}
 
 } // namespace media_library
