@@ -93,7 +93,6 @@ std::string local_options_json(const LocalLibraryConfig &cfg) {
   Json::Value json(Json::objectValue);
   json["type"] = "local";
   json["id"] = cfg.id;
-  json["follow_symlinks"] = cfg.follow_symlinks;
   json["playlist_dir"] = cfg.playlist_dir.string();
   json["metadata_ttl_ms"] = cfg.metadata_ttl_ms;
   json["storage_host"] = cfg.storage_host;
@@ -413,9 +412,6 @@ const Config &load(const std::string &file) {
         }
         LocalLibraryConfig options;
         options.id = id;
-        if (item.isMember("follow_symlinks")) {
-          options.follow_symlinks = item["follow_symlinks"].asBool();
-        }
         if (item.isMember("storage_host")) {
           options.storage_host = item["storage_host"].asString();
         }

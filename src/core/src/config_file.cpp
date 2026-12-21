@@ -145,7 +145,6 @@ std::string serialize_library(const LibraryConfig &library, int indent) {
 
   if (library.type == "local") {
     const auto &options = std::get<LocalLibraryConfig>(library.options);
-    fields.emplace_back("follow_symlinks", json_bool(options.follow_symlinks));
     fields.emplace_back("playlist_dir", json_util::quote(
                                             options.playlist_dir.string()));
     fields.emplace_back("metadata_ttl_ms", json_int(options.metadata_ttl_ms));

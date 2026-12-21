@@ -102,7 +102,7 @@ TEST(LibraryOrderResolverTest, UnsetLibrariesFollowNumberedOnes) {
 
 TEST(LibraryOrderResolverTest, NoNumbersUsesHealthThenLocalThenRegistration) {
   auto registry = make_library_registry();
-  add(registry, "webdav-main", PlatformKind::WebDav);
+  add(registry, "other-main", PlatformKind::Other);
   add(registry, "local-main", PlatformKind::Local);
   add(registry, "netease-main", PlatformKind::NetEase,
       HealthState::Unavailable);
@@ -112,7 +112,7 @@ TEST(LibraryOrderResolverTest, NoNumbersUsesHealthThenLocalThenRegistration) {
       registry, std::make_shared<LibraryPriorityTable>());
 
   EXPECT_EQ(order->order("stream"),
-            std::vector<std::string>({"local-main", "local-b", "webdav-main",
+            std::vector<std::string>({"local-main", "local-b", "other-main",
                                       "netease-main"}));
 }
 

@@ -13,8 +13,6 @@ namespace repo {
 
 struct Track {
   int id = 0;
-  int root_id = 0;
-  std::string path;
   std::string title;
   std::vector<int> artist_ids;
   int album_id = 0;
@@ -26,12 +24,11 @@ struct Track {
   int channels = 0;
   std::string format;
   long long size_bytes = 0;
-  long long mtime = 0;
   std::string added_at;
   int play_count = 0;
   std::string last_played;
   int rating = 0;
-  // 云端实体库 entity 的全局实体 ID（schema 11）；未回填时为空。
+  // 云端实体库 entity 的全局实体 ID（schema 11），非空。
   std::string entity_id;
 };
 
@@ -40,7 +37,6 @@ struct Album {
   std::string name;
   std::vector<int> artist_ids;
   int year = 0;
-  std::string cover_path;
   // 云端实体库 entity 的封面实体 ID（schema 11）；未回填时为空。
   std::string entity_id;
 };
@@ -51,40 +47,12 @@ struct Artist {
   std::string sort_name;
 };
 
-struct ScanRoot {
-  int id = 0;
-  std::string path;
-  std::string added_at;
-  std::string last_scan;
-  std::string user;
-  std::string pass;
-  std::string name;
-  std::string type;
-};
-
-class ScanRootRepo {
-public:
-  explicit ScanRootRepo(db::Session &session);
-  std::vector<ScanRoot> list();
-  std::optional<ScanRoot> byId(int id);
-  std::optional<ScanRoot> byName(const std::string &name);
-  int add(const std::string &path, const std::string &user = "",
-          const std::string &pass = "", const std::string &name = "",
-          const std::string &type = "");
-  void updateName(int id, const std::string &name);
-  bool remove(int id);
-
-private:
-  db::Session &pdb_;
-};
-
 class TrackRepo {
 public:
   explicit TrackRepo(db::Session &session);
   std::optional<Track> byId(int id);
   std::vector<Track> byAlbum(int album_id);
   std::vector<Track> byArtist(int artist_id, int limit);
-  std::vector<Track> byRootId(int root_id);
   std::vector<Track> recent(int after_id, int limit);
   std::vector<Track> byGenre(int genre_id, int limit);
   std::vector<Track> search(const std::string &query, int limit);

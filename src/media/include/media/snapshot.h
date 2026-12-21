@@ -35,19 +35,8 @@ struct CatalogSnapshot {
   std::unordered_map<int, int> artist_album_count;
   std::unordered_map<int, std::vector<GenreEntry>> track_genres;
 
-  // 兼容层构造 Jellyfin MediaSource.Path 时使用；属于传输细节，不进入领域模型。
-  std::unordered_map<int, std::string> track_paths;
   // 最近播放顺序（play_event.played_at DESC），元素为库内部 track ID。
   std::vector<int> recent_play_track_ids;
-};
-
-// 旧版 /api 响应需要的传输细节：路径、mtime、库内部 ID。
-// 不属于统一领域模型，只供兼容门面拼装 JSON。
-struct TrackTransport {
-  std::string path;
-  long long mtime = 0;
-  std::vector<int> artist_internal_ids;
-  int album_internal_id = 0;
 };
 } // namespace media_library
 

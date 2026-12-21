@@ -26,7 +26,6 @@
 #include "db/schema_pg.h"
 #include "db/session.h"
 #include "db/soci_session.h"
-#include "db/storage.h"
 #include "http/server.h"
 #include "http/util.h"
 #include "io/byte_io.h"

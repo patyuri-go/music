@@ -219,10 +219,24 @@ void arm_stream_watch(const std::shared_ptr<StreamRequestState> &state) {
   }
 }
 
+void merge_resolved_info(StreamInfo &info, const StreamInfo &resolved) {
+  if (info.mime_type.empty()) {
+    info.mime_type = resolved.mime_type;
+  }
+  if (info.size_bytes < 0) {
+    info.size_bytes = resolved.size_bytes;
+  }
+  info.seekable = info.seekable || resolved.seekable;
+  if (!info.etag.has_value() || info.etag->empty()) {
+    info.etag = resolved.etag;
+  }
+}
+
 // 把流按 Range 语义输出。返回要立即交给 Drogon 的响应 + 后续推送动作。
 Prepared prepare(const RequestPtr &req,
                  const std::shared_ptr<StreamRequestState> &state,
                  std::shared_ptr<IByteReader> stream,
+                 const StreamInfo &resolved_info,
                  const std::string &library_id, bool head_only, Protocol protocol,
                  int send_timeout_ms) {
   if (stream == nullptr) {
@@ -254,6 +268,7 @@ Prepared prepare(const RequestPtr &req,
   }
 
   StreamInfo info = metadata->info();
+  merge_resolved_info(info, resolved_info);
   // 远端流惰性连接：长度未知时先探测。这一步会阻塞，所以必须已经在
   // worker 线程上（serve_*_async 保证了这一点）。
   if (info.size_bytes < 0) {
@@ -266,6 +281,7 @@ Prepared prepare(const RequestPtr &req,
       return {error_response_for(protocol, prepared.error()), {}};
     }
     info = metadata->info();
+    merge_resolved_info(info, resolved_info);
   }
   if (ctx.stopped()) {
     stream->abort();
@@ -608,6 +624,7 @@ void serve_track_async(const RequestPtr &req,
           return {error_response_for(protocol, ctx.stop_error()), {}};
         }
         return prepare(req, state, std::move(sourced.value.stream),
+                       sourced.value.metadata,
                        std::move(sourced.origin.library_id), head_only,
                        protocol, send_timeout_ms());
       },
@@ -722,8 +739,8 @@ void serve_artwork_async(const RequestPtr &req,
 
         std::shared_ptr<IByteReader> stream(std::move(value.resolved.stream));
         Prepared prepared =
-            prepare(req, state, std::move(stream), info.library_id, head_only,
-                    protocol, send_timeout_ms());
+            prepare(req, state, std::move(stream), meta, info.library_id,
+                    head_only, protocol, send_timeout_ms());
         if (!etag.empty() && prepared.response) {
           prepared.response->addHeader("ETag", etag);
         }

@@ -41,7 +41,6 @@ struct ImageCacheConfig {
 // 音频与封面二进制统一由外部存储服务按实体 id 提供。
 struct LocalLibraryConfig {
   std::string id{"local-main"};
-  bool follow_symlinks{true};
   fs::path playlist_dir{"./playlists"};
   // 领域元数据缓存 TTL（毫秒）；<=0 关闭本地库的元数据缓存。
   int metadata_ttl_ms{600000};

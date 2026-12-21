@@ -157,7 +157,6 @@ musicd_component(db db
   ./src/db/src/soci_session.cpp
   ./src/db/src/schema.cpp
   ./src/db/src/schema_pg.cpp
-  ./src/db/src/storage.cpp
   ./src/db/src/database.cpp
 )
 target_link_libraries(db

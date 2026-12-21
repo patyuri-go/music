@@ -16,8 +16,6 @@ std::string_view platform_kind_name(PlatformKind kind) noexcept {
   switch (kind) {
   case PlatformKind::Local:
     return "local";
-  case PlatformKind::WebDav:
-    return "webdav";
   case PlatformKind::NetEase:
     return "netease";
   case PlatformKind::Lua:
@@ -31,9 +29,6 @@ std::string_view platform_kind_name(PlatformKind kind) noexcept {
 PlatformKind platform_kind_from(std::string_view text) noexcept {
   if (text == "local") {
     return PlatformKind::Local;
-  }
-  if (text == "webdav") {
-    return PlatformKind::WebDav;
   }
   if (text == "netease" || text == "cloudmusic") {
     return PlatformKind::NetEase;

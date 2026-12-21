@@ -10,7 +10,7 @@
 
 namespace schema {
 
-/// 当前 schema 版本（v10：新增跨库实体链接三张表）。
+/// 当前 schema 版本（v11：新增跨库实体链接三张表）。
 inline constexpr int kVersion = 11;
 
 /// 自检时生成 IN 列表语句的最大长度（P1 暂未使用，保留）。
@@ -23,10 +23,8 @@ inline constexpr std::size_t kMaxInList = 8;
 /// 表达式的 DDL。两条分支的语句数量与顺序一一对应。
 std::vector<std::string> createStatements(db::Dialect dialect);
 
-/// PostgreSQL 空库建库：执行 createStatements(Postgres)，再校验 schema_version。
-///
-/// PostgreSQL 不提供从旧版本升级的迁移路径（本项目只有 SQLite 有历史数据）：
-/// 无版本行则写入当前版本；版本低于 kVersion 或高于 kVersion 都拒绝启动。
+/// PostgreSQL 建库：执行 createStatements(Postgres)，再校验 schema_version。
+/// 只接受空库或版本号等于 kVersion 的库，不做旧版本迁移。
 void ensurePostgresSchema(db::Session &session);
 
 /// 运行期 SQL 的唯一事实来源。
@@ -89,8 +87,6 @@ std::string albumsSearchByName(db::Dialect dialect);
 std::string albumUpsert(db::Dialect dialect);
 inline constexpr const char *kAlbumByKey =
     "SELECT id FROM album WHERE name = ? AND artist_key = ?";
-inline constexpr const char *kAlbumUpdateCover =
-    "UPDATE album SET cover_path = ? WHERE id = ?";
 inline constexpr const char *kAlbumUpdateYear =
     "UPDATE album SET year = ? WHERE id = ?";
 inline constexpr const char *kAlbumUpdateName =
@@ -100,8 +96,8 @@ inline constexpr const char *kAlbumUpdateArtistKey =
 inline constexpr const char *kAlbumUpdateNameKey =
     "UPDATE album SET name = ?, artist_key = ? WHERE id = ?";
 inline constexpr const char *kAlbumInsertStrict =
-    "INSERT INTO album(name, year, cover_path, artist_key, entity_id) "
-    "VALUES (?, ?, NULL, ?, ?)";
+    "INSERT INTO album(name, year, artist_key, entity_id) "
+    "VALUES (?, ?, ?, ?)";
 inline constexpr const char *kAlbumUpdateEntity =
     "UPDATE album SET entity_id = ? WHERE id = ?";
 inline constexpr const char *kAlbumDelete = "DELETE FROM album WHERE id = ?";
@@ -128,7 +124,6 @@ inline constexpr const char *kTrackDelete = "DELETE FROM track WHERE id = ?";
 std::string trackById(db::Dialect dialect);
 std::string tracksByAlbum(db::Dialect dialect);
 std::string tracksByArtist(db::Dialect dialect);
-std::string trackInsert(db::Dialect dialect);
 std::string trackInsertWithEntity(db::Dialect dialect);
 inline constexpr const char *kTrackUpdateTitle =
     "UPDATE track SET title = ? WHERE id = ?";
@@ -144,28 +139,16 @@ inline constexpr const char *kTrackIdsByAlbum =
     "SELECT id FROM track WHERE album_id = ? ORDER BY id";
 inline constexpr const char *kTrackIdsByArtist =
     "SELECT track_id FROM track_artist WHERE artist_id = ? ORDER BY track_id";
-inline constexpr const char *kTrackUpdate =
-    "UPDATE track SET title = ?, album_id = ?, disc_no = ?, "
-    "track_no = ?, duration_ms = ?, bitrate = ?, sample_rate = ?, "
-    "channels = ?, format = ?, size_bytes = ?, mtime = ? WHERE path = ?";
-inline constexpr const char *kTrackByPath =
-    "SELECT id, mtime, size_bytes, album_id FROM track WHERE path = ?";
-std::string trackByRootId(db::Dialect dialect);
-inline constexpr const char *kTrackPathsUnderRoot =
-    "SELECT id, path, title FROM track "
-    "WHERE root_id = ? AND path >= ? AND path < ?";
 inline constexpr const char *kTrackClearRating =
     "UPDATE track SET rating = 0 WHERE id = ?";
 std::string trackUpdateStats(db::Dialect dialect);
-inline constexpr const char *kTrackDeleteByPath =
-    "DELETE FROM track WHERE path = ?";
 inline constexpr const char *kTrackGenresByTrackId =
     "SELECT genre_id FROM track_genre WHERE track_id = ?";
 inline constexpr const char *kTrackUpdatePartial =
     "UPDATE track SET title = ?, album_id = ?, "
     "disc_no = ?, track_no = ?, duration_ms = ?, bitrate = ?, "
     "sample_rate = ?, channels = ?, format = ?, size_bytes = ?, "
-    "mtime = ?, rating = ? WHERE id = ?";
+    "rating = ? WHERE id = ?";
 std::string tracksRecent(db::Dialect dialect);
 std::string tracksByGenre(db::Dialect dialect);
 std::string searchByTitle(db::Dialect dialect);
@@ -196,28 +179,7 @@ inline constexpr const char *kGenreByName =
 std::string genreInsert(db::Dialect dialect);
 std::string trackGenreInsert(db::Dialect dialect);
 
-// scan_root
-// `user` 在 PostgreSQL 里是保留字，因此这里统一写成带双引号的标识符；
-// SQLite 同样接受双引号标识符，两边共用一份 SQL。
-inline constexpr const char *kScanRoots = "SELECT * FROM scan_root";
-inline constexpr const char *kScanRootInsert =
-    "INSERT INTO scan_root(path, \"user\", pass, name, type) "
-    "VALUES (?, ?, ?, ?, ?)";
-inline constexpr const char *kScanRootDelete =
-    "DELETE FROM scan_root WHERE id = ?";
-inline constexpr const char *kScanRootByPath =
-    "SELECT id FROM scan_root WHERE path = ?";
-inline constexpr const char *kScanRootById =
-    "SELECT * FROM scan_root WHERE id = ?";
-inline constexpr const char *kScanRootByName =
-    "SELECT * FROM scan_root WHERE name = ?";
-inline constexpr const char *kScanRootCredentials =
-    "SELECT path, \"user\", pass FROM scan_root WHERE \"user\" <> ''";
-std::string scanRootUpdateLastScan(db::Dialect dialect);
-inline constexpr const char *kScanRootUpdateName =
-    "UPDATE scan_root SET name = ? WHERE id = ?";
-
-// track_lyrics
+// track_artist (多对多)
 std::string trackLyricsUpsert(db::Dialect dialect);
 inline constexpr const char *kTrackLyricsDelete =
     "DELETE FROM track_lyrics WHERE track_id = ?";
@@ -237,7 +199,7 @@ inline constexpr const char *kSchemaVersion =
 
 } // namespace sql
 
-/// 建库 / 迁移到 kVersion（仅 SQLite 有历史数据，只对 SQLite 实现迁移）。
+/// 建库 / 校验 schema 版本（仅 SQLite 实现，不提供旧 schema 迁移）。
 void migrate(db::Session &session);
 
 } // namespace schema

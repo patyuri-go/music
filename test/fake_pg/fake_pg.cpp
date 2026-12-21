@@ -207,7 +207,6 @@ Result emptyCommand(const std::string &normalized) {
 // 在这里；run_integration.sh 用 test_fixture env 打印同样的 id。
 namespace fx {
 
-constexpr int kRootId = 1;
 constexpr int kAlbumOne = 2;
 constexpr int kAlbumNull = 3;
 constexpr int kTrackRole = 10;
@@ -306,17 +305,16 @@ struct AlbumRow {
   int id;
   std::string name;
   int year;
-  std::string cover_path;
   std::string artist_key;
   std::optional<std::string> entity_id;
 };
 
 inline const std::vector<AlbumRow> &albums() {
   static const std::vector<AlbumRow> rows = {
-      {kAlbumOne, fixture::kAlbumName, 2024, fixture::kAlbumCoverPath,
-       fixture::kAlbumArtistKey, fixture::kAlbumEntity},
-      {kAlbumNull, fixture::kAlbumNullName, 0, "",
-       fixture::kAlbumNullArtistKey, std::nullopt},
+      {kAlbumOne, fixture::kAlbumName, 2024, fixture::kAlbumArtistKey,
+       fixture::kAlbumEntity},
+      {kAlbumNull, fixture::kAlbumNullName, 0, fixture::kAlbumNullArtistKey,
+       std::nullopt},
   };
   return rows;
 }
@@ -332,8 +330,6 @@ inline const AlbumRow *album(int id) {
 
 struct TrackRow {
   int id;
-  int root_id;
-  std::string path;
   std::string title;
   int album_id;
   int disc_no;
@@ -344,7 +340,6 @@ struct TrackRow {
   int channels;
   std::string format;
   std::int64_t size_bytes;
-  std::int64_t mtime;
   std::string added_at;
   int play_count;
   std::optional<std::string> last_played;
@@ -354,26 +349,24 @@ struct TrackRow {
 
 inline const std::vector<TrackRow> &tracks() {
   static const std::vector<TrackRow> rows = {
-      {kTrackRole, kRootId, fixture::kTrackRolePath, fixture::kTrackRoleTitle,
-       kAlbumOne, 1, 1, fixture::kDurationMs, 1411200, 44100, 2,
-       fixture::kFormat, fixture::kSizeBytes, 0, kAddedAt, 0, std::nullopt, 0,
+      {kTrackRole, fixture::kTrackRoleTitle, kAlbumOne, 1, 1,
+       fixture::kDurationMs, 1411200, 44100, 2, fixture::kFormat,
+       fixture::kSizeBytes, kAddedAt, 0, std::nullopt, 0,
        fixture::kTrackRoleEntity},
-      {kTrackPlain, kRootId, fixture::kTrackPlainPath,
-       fixture::kTrackPlainTitle, kAlbumOne, 1, 2, fixture::kDurationMs,
-       1411200, 44100, 2, fixture::kFormat, fixture::kSizeBytes, 0, kAddedAt, 0,
-       std::nullopt, 0, fixture::kTrackPlainEntity},
-      {kTrackNull, kRootId, fixture::kTrackNullPath, fixture::kTrackNullTitle,
-       kAlbumOne, 1, 3, fixture::kDurationMs, 1411200, 44100, 2,
-       fixture::kFormat, fixture::kSizeBytes, 0, kAddedAt, 0, std::nullopt, 0,
-       std::nullopt},
-      {kTrackAlbumNull, kRootId, fixture::kTrackAlbumNullPath,
-       fixture::kTrackAlbumNullTitle, kAlbumNull, 1, 1, fixture::kDurationMs,
-       1411200, 44100, 2, fixture::kFormat, fixture::kSizeBytes, 0, kAddedAt, 0,
-       std::nullopt, 0, fixture::kTrackAlbumNullEntity},
-      {kTrackUnlinkedNull, kRootId, fixture::kTrackUnlinkedNullPath,
-       fixture::kTrackUnlinkedNullTitle, kAlbumOne, 1, 4, fixture::kDurationMs,
-       1411200, 44100, 2, fixture::kFormat, fixture::kSizeBytes, 0, kAddedAt, 0,
-       std::nullopt, 0, std::nullopt},
+      {kTrackPlain, fixture::kTrackPlainTitle, kAlbumOne, 1, 2,
+       fixture::kDurationMs, 1411200, 44100, 2, fixture::kFormat,
+       fixture::kSizeBytes, kAddedAt, 0, std::nullopt, 0,
+       fixture::kTrackPlainEntity},
+      {kTrackNull, fixture::kTrackNullTitle, kAlbumOne, 1, 3,
+       fixture::kDurationMs, 1411200, 44100, 2, fixture::kFormat,
+       fixture::kSizeBytes, kAddedAt, 0, std::nullopt, 0, std::nullopt},
+      {kTrackAlbumNull, fixture::kTrackAlbumNullTitle, kAlbumNull, 1, 1,
+       fixture::kDurationMs, 1411200, 44100, 2, fixture::kFormat,
+       fixture::kSizeBytes, kAddedAt, 0, std::nullopt, 0,
+       fixture::kTrackAlbumNullEntity},
+      {kTrackUnlinkedNull, fixture::kTrackUnlinkedNullTitle, kAlbumOne, 1, 4,
+       fixture::kDurationMs, 1411200, 44100, 2, fixture::kFormat,
+       fixture::kSizeBytes, kAddedAt, 0, std::nullopt, 0, std::nullopt},
   };
   return rows;
 }
@@ -381,15 +374,6 @@ inline const std::vector<TrackRow> &tracks() {
 inline const TrackRow *track(int id) {
   for (const auto &row : tracks()) {
     if (row.id == id) {
-      return &row;
-    }
-  }
-  return nullptr;
-}
-
-inline const TrackRow *track_by_path(const std::string &path) {
-  for (const auto &row : tracks()) {
-    if (row.path == path) {
       return &row;
     }
   }
@@ -453,22 +437,6 @@ Result resolve(const std::string &sql, const Params &params) {
     return Result{{{"version", kInt4}}, {{kSchemaVersion}}, "SELECT 1"};
   }
 
-  // ---- JsonPlaylistStore 旧歌单迁移的路径查询 ----
-  if (startsWith(norm, "SELECT ID, TITLE, ALBUM_ID, DURATION_MS FROM TRACK")) {
-    const std::vector<Column> columns = {{"id", kInt8},
-                                         {"title", kText},
-                                         {"album_id", kInt8},
-                                         {"duration_ms", kInt4}};
-    const fx::TrackRow *row = fx::track_by_path(param(params, 0));
-    if (row == nullptr) {
-      return Result{columns, {}, "SELECT 0"};
-    }
-    return single(columns,
-                  {to_text(static_cast<std::int64_t>(row->id)), row->title,
-                   to_text(static_cast<std::int64_t>(row->album_id)),
-                   to_text(row->duration_ms)},
-                  "SELECT 1");
-  }
   if (startsWith(norm, "SELECT NAME FROM ALBUM WHERE ID")) {
     const std::vector<Column> columns = {{"name", kText}};
     const fx::AlbumRow *row = fx::album(param_int(params, 0));
@@ -630,15 +598,15 @@ Result resolve(const std::string &sql, const Params &params) {
     }
     return Result{columns, rows, "SELECT " + std::to_string(rows.size())};
   }
-  if (startsWith(norm, "SELECT A.ID, A.NAME, A.YEAR, A.COVER_PATH FROM ALBUM")) {
+  if (startsWith(norm, "SELECT A.ID, A.NAME, A.YEAR, A.ENTITY_ID FROM ALBUM")) {
     const std::vector<Column> columns = {{"id", kInt8},
                                          {"name", kText},
                                          {"year", kInt4},
-                                         {"cover_path", kText}};
+                                         {"entity_id", kText}};
     std::vector<std::vector<std::string>> rows;
     for (const auto &album : fx::albums()) {
       rows.push_back({to_text(static_cast<std::int64_t>(album.id)), album.name,
-                      to_text(album.year), album.cover_path});
+                      to_text(album.year), album.entity_id.value_or("")});
     }
     return Result{columns, rows, "SELECT " + std::to_string(rows.size())};
   }
@@ -657,13 +625,12 @@ Result resolve(const std::string &sql, const Params &params) {
     return Result{columns, rows, "SELECT " + std::to_string(rows.size())};
   }
   if (startsWith(norm,
-                 "SELECT ID, ROOT_ID, PATH, TITLE, ALBUM_ID, DISC_NO, TRACK_NO")) {
+                 "SELECT ID, TITLE, ALBUM_ID, DISC_NO, TRACK_NO")) {
     const std::vector<Column> columns = {
-        {"id", kInt8},          {"root_id", kInt8},     {"path", kText},
-        {"title", kText},       {"album_id", kInt8},    {"disc_no", kInt4},
-        {"track_no", kInt4},    {"duration_ms", kInt4}, {"bitrate", kInt4},
-        {"sample_rate", kInt4}, {"channels", kInt4},    {"format", kText},
-        {"size_bytes", kInt8},  {"mtime", kInt8},       {"added_at", kText},
+        {"id", kInt8},          {"title", kText},       {"album_id", kInt8},
+        {"disc_no", kInt4},     {"track_no", kInt4},    {"duration_ms", kInt4},
+        {"bitrate", kInt4},     {"sample_rate", kInt4}, {"channels", kInt4},
+        {"format", kText},      {"size_bytes", kInt8},  {"added_at", kText},
         {"play_count", kInt4},  {"last_played", kText}, {"rating", kInt4}};
     std::vector<fx::TrackRow> sorted = fx::tracks();
     std::stable_sort(sorted.begin(), sorted.end(),
@@ -676,14 +643,12 @@ Result resolve(const std::string &sql, const Params &params) {
     std::vector<std::vector<std::string>> rows;
     for (const auto &track : sorted) {
       rows.push_back({
-          to_text(static_cast<std::int64_t>(track.id)),
-          to_text(static_cast<std::int64_t>(track.root_id)), track.path,
-          track.title,
+          to_text(static_cast<std::int64_t>(track.id)), track.title,
           to_text(static_cast<std::int64_t>(track.album_id)),
           to_text(track.disc_no), to_text(track.track_no),
           to_text(track.duration_ms), to_text(track.bitrate),
           to_text(track.sample_rate), to_text(track.channels), track.format,
-          to_text(track.size_bytes), to_text(track.mtime), track.added_at,
+          to_text(track.size_bytes), track.added_at,
           to_text(track.play_count), track.last_played.value_or(""),
           to_text(track.rating)});
     }
@@ -694,50 +659,46 @@ Result resolve(const std::string &sql, const Params &params) {
     return Result{{{"id", kInt8}}, {}, "SELECT 0"};
   }
 
-  // ---- 封面 / 歌词 / 实体链接 ----
-  if (startsWith(norm, "SELECT COVER_PATH, ENTITY_ID FROM ALBUM WHERE ID")) {
-    const std::vector<Column> columns = {{"cover_path", kText},
-                                         {"entity_id", kText}};
+  // ---- 按实体 id 解析封面来源 ----
+  if (startsWith(norm, "SELECT ENTITY_ID FROM ALBUM WHERE ID")) {
+    const std::vector<Column> columns = {{"entity_id", kText}};
     const fx::AlbumRow *row = fx::album(param_int(params, 0));
     if (row == nullptr) {
       return Result{columns, {}, "SELECT 0"};
     }
-    return single(columns, {row->cover_path, row->entity_id.value_or("")},
-                  "SELECT 1");
+    return single(columns, {row->entity_id.value_or("")}, "SELECT 1");
   }
-  if (startsWith(norm, "SELECT AL.COVER_PATH, AL.ENTITY_ID FROM TRACK T JOIN "
-                       "ALBUM AL ON AL.ID = T.ALBUM_ID WHERE T.ID")) {
-    // 曲目封面：沿 track.album_id 找到它所属的专辑。
-    const std::vector<Column> columns = {{"cover_path", kText},
-                                         {"entity_id", kText}};
+  if (startsWith(norm, "SELECT AL.ENTITY_ID FROM TRACK T JOIN ALBUM AL ON "
+                       "AL.ID = T.ALBUM_ID WHERE T.ID")) {
+    const std::vector<Column> columns = {{"entity_id", kText}};
     const fx::TrackRow *track = fx::track(param_int(params, 0));
     if (track == nullptr) {
       return Result{columns, {}, "SELECT 0"};
     }
-    const fx::AlbumRow *row = fx::album(track->album_id);
-    if (row == nullptr) {
+    const fx::AlbumRow *album = fx::album(track->album_id);
+    if (album == nullptr) {
       return Result{columns, {}, "SELECT 0"};
     }
-    return single(columns, {row->cover_path, row->entity_id.value_or("")},
-                  "SELECT 1");
+    return single(columns, {album->entity_id.value_or("")}, "SELECT 1");
   }
-  if (startsWith(norm, "SELECT AL.COVER_PATH, AL.ENTITY_ID FROM ALBUM AL JOIN "
-                       "ALBUM_ARTIST AA")) {
-    const std::vector<Column> columns = {{"cover_path", kText},
-                                         {"entity_id", kText}};
-    // 只有专辑一的 4 位艺术家挂了专辑；其余艺术家没有封面。
+  if (startsWith(norm, "SELECT AL.ENTITY_ID FROM ALBUM AL JOIN ALBUM_ARTIST "
+                       "AA ON AA.ALBUM_ID = AL.ID WHERE AA.ARTIST_ID")) {
+    const std::vector<Column> columns = {{"entity_id", kText}};
     const int artist_id = param_int(params, 0);
-    const fx::AlbumRow *row = nullptr;
-    if (artist_id >= fx::kRoleArtistBase &&
-        artist_id < fx::kRoleArtistBase + 4) {
-      row = fx::album(fx::kAlbumOne);
+    for (const auto &album : fx::albums()) {
+      if (!album.entity_id.has_value() || album.entity_id->empty()) {
+        continue;
+      }
+      const auto &album_artists = fx::album_artist_ids(album.id);
+      if (std::find(album_artists.begin(), album_artists.end(), artist_id) !=
+          album_artists.end()) {
+        return single(columns, {*album.entity_id}, "SELECT 1");
+      }
     }
-    if (row == nullptr || row->cover_path.empty()) {
-      return Result{columns, {}, "SELECT 0"};
-    }
-    return single(columns, {row->cover_path, row->entity_id.value_or("")},
-                  "SELECT 1");
+    return Result{columns, {}, "SELECT 0"};
   }
+
+  // ---- 封面 / 歌词 / 实体链接 ----
   if (startsWith(norm, "SELECT TEXT, SYNCED FROM TRACK_LYRICS WHERE TRACK_ID")) {
     const std::vector<Column> columns = {{"text", kText}, {"synced", kInt4}};
     const int track_id = param_int(params, 0);
@@ -828,14 +789,13 @@ Result resolve(const std::string &sql, const Params &params) {
     return Result{columns, {{"local-main"}, {"netease-main"}}, "SELECT 2"};
   }
 
-  // ---- 单条曲目路径：get_track / build_track / track_transport ----
+  // ---- 单条曲目 / 专辑曲目：get_track / build_track ----
   if (startsWith(norm, "SELECT T.*, (SELECT STRING_AGG")) {
     const std::vector<Column> columns = {
-        {"id", kInt8},          {"root_id", kInt8},     {"path", kText},
-        {"title", kText},       {"album_id", kInt8},    {"disc_no", kInt4},
-        {"track_no", kInt4},    {"duration_ms", kInt4}, {"bitrate", kInt4},
-        {"sample_rate", kInt4}, {"channels", kInt4},    {"format", kText},
-        {"size_bytes", kInt8},  {"mtime", kInt8},       {"added_at", kText},
+        {"id", kInt8},          {"title", kText},       {"album_id", kInt8},
+        {"disc_no", kInt4},     {"track_no", kInt4},    {"duration_ms", kInt4},
+        {"bitrate", kInt4},     {"sample_rate", kInt4}, {"channels", kInt4},
+        {"format", kText},      {"size_bytes", kInt8},  {"added_at", kText},
         {"play_count", kInt4},  {"last_played", kText}, {"rating", kInt4},
         {"entity_id", kText},   {"artist_ids", kText}};
     // 同一个 SELECT 前缀被两处复用：
@@ -866,41 +826,18 @@ Result resolve(const std::string &sql, const Params &params) {
         }
         artist_ids += to_text(static_cast<std::int64_t>(artist_id));
       }
-      out.push_back({to_text(static_cast<std::int64_t>(row->id)),
-                     to_text(static_cast<std::int64_t>(row->root_id)),
-                     row->path, row->title,
+      out.push_back({to_text(static_cast<std::int64_t>(row->id)), row->title,
                      to_text(static_cast<std::int64_t>(row->album_id)),
                      to_text(row->disc_no), to_text(row->track_no),
                      to_text(row->duration_ms), to_text(row->bitrate),
                      to_text(row->sample_rate), to_text(row->channels),
-                     row->format, to_text(row->size_bytes),
-                     to_text(row->mtime), row->added_at,
+                     row->format, to_text(row->size_bytes), row->added_at,
                      to_text(row->play_count), row->last_played.value_or(""),
                      to_text(row->rating), row->entity_id.value_or(""),
                      artist_ids});
     }
     return Result{columns, std::move(out),
                   "SELECT " + std::to_string(out.size())};
-  }
-  if (startsWith(norm, "SELECT PATH FROM TRACK WHERE ID")) {
-    const std::vector<Column> columns = {{"path", kText}};
-    const fx::TrackRow *row = fx::track(param_int(params, 0));
-    if (row == nullptr) {
-      return Result{columns, {}, "SELECT 0"};
-    }
-    return single(columns, {row->path}, "SELECT 1");
-  }
-  if (startsWith(norm, "SELECT PATH, MTIME, ALBUM_ID FROM TRACK WHERE ID")) {
-    const std::vector<Column> columns = {
-        {"path", kText}, {"mtime", kInt8}, {"album_id", kInt8}};
-    const fx::TrackRow *row = fx::track(param_int(params, 0));
-    if (row == nullptr) {
-      return Result{columns, {}, "SELECT 0"};
-    }
-    return single(columns,
-                  {row->path, to_text(row->mtime),
-                   to_text(static_cast<std::int64_t>(row->album_id))},
-                  "SELECT 1");
   }
   if (startsWith(norm, "SELECT ARTIST_ID FROM TRACK_ARTIST WHERE TRACK_ID")) {
     const std::vector<Column> columns = {{"artist_id", kInt8}};
@@ -936,8 +873,7 @@ Result resolve(const std::string &sql, const Params &params) {
   if (startsWith(norm, "SELECT A.*, (SELECT STRING_AGG")) {
     const std::vector<Column> columns = {
         {"id", kInt8},        {"name", kText},      {"year", kInt4},
-        {"cover_path", kText}, {"artist_key", kText}, {"entity_id", kText},
-        {"artist_ids", kText}};
+        {"artist_key", kText}, {"entity_id", kText}, {"artist_ids", kText}};
     const fx::AlbumRow *row = fx::album(param_int(params, 0));
     if (row == nullptr) {
       return Result{columns, {}, "SELECT 0"};
@@ -951,7 +887,7 @@ Result resolve(const std::string &sql, const Params &params) {
     }
     return single(columns,
                   {to_text(static_cast<std::int64_t>(row->id)), row->name,
-                   to_text(row->year), row->cover_path, row->artist_key,
+                   to_text(row->year), row->artist_key,
                    row->entity_id.value_or(""), artist_ids},
                   "SELECT 1");
   }

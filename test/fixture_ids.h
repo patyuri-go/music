@@ -14,16 +14,13 @@
 namespace fixture {
 
 inline const std::string kPrefix = "__fixture__";
-inline const std::string kRootPath = "/tmp/opencode/musicd-fixture-root";
 
 // ---- 专辑 ----
 inline const std::string kAlbumName = "__fixture__ Album One";
 inline const std::string kAlbumArtistKey = "__fixture__albumone";
 inline const std::string kAlbumEntity = "aaaaaaaa-0000-4000-8000-000000000001";
-inline const std::string kAlbumCoverPath =
-    "/tmp/opencode/musicd-fixture-root/cover.jpg";
 
-// 封面实体为 NULL 的专辑：封面请求必须 404，而不是回退到路径。
+// 封面实体为 NULL 的专辑：封面请求必须 404。
 inline const std::string kAlbumNullName = "__fixture__ Album No Entity";
 inline const std::string kAlbumNullArtistKey = "__fixture__albumnull";
 inline const std::string kAlbumNullEntity; // empty => NULL
@@ -38,33 +35,23 @@ inline const std::vector<std::string> kPlainArtists = {
 
 // ---- 曲目 ----
 inline const std::string kTrackRoleTitle = "__fixture__ Track Role";
-inline const std::string kTrackRolePath =
-    "/tmp/opencode/musicd-fixture-root/track-role.wav";
 inline const std::string kTrackRoleEntity = "11111111-0000-4000-8000-000000000001";
 
 inline const std::string kTrackPlainTitle = "__fixture__ Track Plain";
-inline const std::string kTrackPlainPath =
-    "/tmp/opencode/musicd-fixture-root/track-plain.wav";
 inline const std::string kTrackPlainEntity =
     "22222222-0000-4000-8000-000000000002";
 
 // 本地没有实体、但连到网易云的多来源链接上（跨库取流的主用例）。
 inline const std::string kTrackNullTitle = "__fixture__ Track No Entity";
-inline const std::string kTrackNullPath =
-    "/tmp/opencode/musicd-fixture-root/track-null.wav";
-inline const std::string kTrackNullEntity; // empty => NULL
+inline const std::string kTrackNullEntity; // empty => no local entity
 
 // 本地没有实体、也没有任何链接的曲目：流请求必须 404。
 inline const std::string kTrackUnlinkedNullTitle =
     "__fixture__ Track Unlinked Null";
-inline const std::string kTrackUnlinkedNullPath =
-    "/tmp/opencode/musicd-fixture-root/track-unlinked-null.wav";
-inline const std::string kTrackUnlinkedNullEntity; // empty => NULL
+inline const std::string kTrackUnlinkedNullEntity; // empty => no local entity
 
 // 属于「无封面实体」专辑的曲目，用于专辑封面 404 场景。
 inline const std::string kTrackAlbumNullTitle = "__fixture__ Track Album Null";
-inline const std::string kTrackAlbumNullPath =
-    "/tmp/opencode/musicd-fixture-root/track-album-null.wav";
 inline const std::string kTrackAlbumNullEntity =
     "44444444-0000-4000-8000-000000000004";
 
@@ -76,9 +63,8 @@ inline const std::string kFormat = "wav";
 inline const std::string kSyncedLyrics = "[00:01.50]第一行\n[00:02.50]第二行\n";
 
 // ---- 假 PG 夹具的固定内部 id ----
-// fake_pg 按这些 id 返回数据；test_fixture env 按同样的值导出环境变量，
+// 由 fake_pg 按这些 id 返回数据，test_fixture env 按同样的值导出环境变量，
 // 两者必须保持一致，否则集成测试取到的 id 与假库里的行对不上。
-inline constexpr std::int64_t kFixedRootId = 1;
 inline constexpr std::int64_t kFixedAlbumId = 2;
 inline constexpr std::int64_t kFixedAlbumNullId = 3;
 inline constexpr std::int64_t kFixedRoleArtistBaseId = 4;  // 4,5,6,7
@@ -90,7 +76,6 @@ inline constexpr std::int64_t kFixedTrackAlbumNullId = 13;
 inline constexpr std::int64_t kFixedTrackUnlinkedNullId = 14;
 
 // ---- test_fixture 输出的环境变量名 ----
-inline const char *kEnvRootPath = "FIXTURE_ROOT_PATH";
 inline const char *kEnvAlbumId = "FIXTURE_ALBUM_ID";
 inline const char *kEnvAlbumRef = "FIXTURE_ALBUM_REF";
 inline const char *kEnvAlbumEntity = "FIXTURE_ALBUM_ENTITY";

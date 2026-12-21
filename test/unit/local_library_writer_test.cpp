@@ -297,27 +297,15 @@ TEST_F(LocalLibraryWriterTest, CreateArtistsAlbumsTracksPreservesOrder) {
   EXPECT_TRUE(second.artists.empty());
   EXPECT_FALSE(second.album.has_value());
 
-  // 隐藏合成 root 与合成 path。
-  const auto root = session_->query(
-      "SELECT name, type FROM scan_root WHERE path = ?",
-      {std::string("https://musicd.invalid/local-library-writer")});
-  ASSERT_EQ(root.rows.size(), 1u);
-  EXPECT_EQ(std::get<std::string>(root.rows[0][0].value),
-            "__local_library_writer__");
-  EXPECT_EQ(std::get<std::string>(root.rows[0][1].value), "library_writer");
-  EXPECT_EQ(count_rows("scan_root"), 1);
+  // 写入曲目只保存 storage 实体 id，不再生成虚拟扫描根与路径。
+  const auto entity_ids =
+      session_->query("SELECT entity_id FROM track ORDER BY id", {});
+  ASSERT_EQ(entity_ids.rows.size(), 2u);
+  EXPECT_EQ(std::get<std::string>(entity_ids.rows[0][0].value), kUuidA);
+  EXPECT_EQ(std::get<std::string>(entity_ids.rows[1][0].value), kUuidB);
 
-  const auto paths =
-      session_->query("SELECT path FROM track ORDER BY id", {});
-  ASSERT_EQ(paths.rows.size(), 2u);
-  EXPECT_EQ(std::get<std::string>(paths.rows[0][0].value),
-            std::string("__local_library_writer__/") + kUuidA);
-  EXPECT_EQ(std::get<std::string>(paths.rows[1][0].value),
-            std::string("__local_library_writer__/") + kUuidB);
-
-  // 再次创建复用同一隐藏 root。
+  // 再次创建。
   make_track(kUuidC, "Third");
-  EXPECT_EQ(count_rows("scan_root"), 1);
 }
 
 TEST_F(LocalLibraryWriterTest, UpdateTracksAlbumsArtists) {
@@ -496,7 +484,6 @@ TEST_F(LocalLibraryWriterTest, AllOrNothingRollbackOnConflict) {
   ASSERT_FALSE(tracks.ok());
   EXPECT_EQ(tracks.error().code, ErrorCode::Conflict);
   EXPECT_EQ(count_rows("track"), 0);
-  EXPECT_EQ(count_rows("scan_root"), 0);
 
   // 已存在 storage UUID 冲突：整批回滚。
   const Track track =

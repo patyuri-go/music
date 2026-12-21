@@ -324,26 +324,6 @@ std::string local_library_id() {
   return {};
 }
 
-std::string playlistTrackPath(const media_library::TrackRef &ref) {
-  // 全局歌单只存引用；原生 API 的 path 字段按本地库曲目 id 回查一次。
-  if (ref.library_id != local_library_id() ||
-      ref.entity_type != media_library::EntityType::Track) {
-    return {};
-  }
-  std::int64_t id = 0;
-  try {
-    id = std::stoll(ref.entity_id);
-  } catch (...) {
-    return {};
-  }
-  const auto rows =
-      db::mainSession().query("SELECT path FROM track WHERE id = ?", {id});
-  if (rows.rows.empty()) {
-    return {};
-  }
-  return textAt(rows.rows.front(), 0);
-}
-
 Json::Value playlistDetailJson(const media_library::Playlist &p) {
   media_library::PlaylistSummary summary;
   summary.ref = p.ref;
@@ -357,7 +337,6 @@ Json::Value playlistDetailJson(const media_library::Playlist &p) {
   Json::Value songs(Json::arrayValue);
   for (const media_library::Track &track : p.tracks) {
     Json::Value sw;
-    sw["path"] = playlistTrackPath(track.ref);
     sw["album"] = track.album.has_value() ? track.album->title : "";
     sw["album_artist"] = joinAlbumArtistNames(track.album_artists);
     sw["matched"] = !track.ref.entity_id.empty();
@@ -1023,12 +1002,6 @@ int main(int argc, char *argv[]) {
                        {static_cast<std::int64_t>(body["year"].asInt64()),
                         static_cast<std::int64_t>(target)});
           }
-          if (body.isMember("cover_path")) {
-            // 仅记录外部写入方给出的路径，本进程不再读取它。
-            const std::string cover_value = body["cover_path"].asString();
-            db.execute(schema::sql::kAlbumUpdateCover,
-                       {cover_value, static_cast<std::int64_t>(target)});
-          }
 
           Json::Value out;
           out["status"] = "ok";
@@ -1196,26 +1169,13 @@ int main(int argc, char *argv[]) {
         }
         std::vector<media_library::TrackRef> tracks;
         media_library::TrackRef track;
-        if (json.isMember("trackId")) {
-          track.library_id = local_library_id();
-          track.entity_type = media_library::EntityType::Track;
-          track.entity_id =
-              std::to_string(json["trackId"].asInt64());
-        } else if (json.isMember("path")) {
-          const auto rows = db::mainSession().query(
-              "SELECT id FROM track WHERE path = ?",
-              {json["path"].asString()});
-          if (rows.rows.empty()) {
-            return jsonResponse(
-                400, "{\"erro\":true,\"reason\":\"track path not found\"}");
-          }
-          track.library_id = local_library_id();
-          track.entity_type = media_library::EntityType::Track;
-          track.entity_id = std::to_string(intAt(rows.rows.front(), 0));
-        } else {
+        if (!json.isMember("trackId")) {
           return jsonResponse(
-              400, "{\"erro\":true,\"reason\":\"missing path or trackId\"}");
+              400, "{\"erro\":true,\"reason\":\"missing trackId\"}");
         }
+        track.library_id = local_library_id();
+        track.entity_type = media_library::EntityType::Track;
+        track.entity_id = std::to_string(json["trackId"].asInt64());
         tracks.push_back(std::move(track));
 
         media_library::PlaylistRef ref;
@@ -1453,9 +1413,6 @@ int main(int argc, char *argv[]) {
         }
         if (json.isMember("size_bytes")) {
           t.size_bytes = json["size_bytes"].asInt64();
-        }
-        if (json.isMember("mtime")) {
-          t.mtime = json["mtime"].asInt64();
         }
         if (json.isMember("rating")) {
           t.rating = json["rating"].asInt64();

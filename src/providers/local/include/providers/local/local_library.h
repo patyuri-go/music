@@ -149,10 +149,6 @@ public:
   // 返回领域模型，不暴露数据库行结构。
   CatalogSnapshot snapshot();
 
-  // 旧版 /api 响应需要的传输细节（路径、mtime、内部 ID）。
-  // 只供兼容门面拼装 JSON；领域模型不携带这些字段。
-  std::optional<TrackTransport> track_transport(int internal_id) const;
-
 private:
   Track build_track(const repo::Track &row);
   Album build_album(const repo::Album &row);
@@ -170,7 +166,6 @@ private:
   // 写路径辅助。
   Error make_error(ErrorCode code, std::string message) const;
   Error map_db_error(const db::Error &error, const char *context) const;
-  int ensure_writer_root();
   std::string writer_artist_key(const std::vector<int> &artist_ids) const;
   void invalidate_entity(const char *ns, const SourceRef &ref);
   void invalidate_track(int id);

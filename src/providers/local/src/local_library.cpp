@@ -132,11 +132,6 @@ std::string text_at(const db::Row &row, std::size_t index) {
   return {};
 }
 
-constexpr const char *kWriterRootName = "__local_library_writer__";
-constexpr const char *kWriterRootPath =
-    "https://musicd.invalid/local-library-writer";
-constexpr const char *kWriterRootType = "library_writer";
-
 std::string trim_copy(std::string text) {
   const auto not_space = [](unsigned char c) { return !std::isspace(c); };
   const auto begin = std::find_if(text.begin(), text.end(), not_space);
@@ -1380,33 +1375,29 @@ CatalogSnapshot LocalLibrary::snapshot() {
 
   {
     const auto result = db().query(
-        "SELECT id, root_id, path, title, album_id, disc_no, track_no, "
-        "duration_ms, bitrate, sample_rate, channels, format, size_bytes, "
-        "mtime, "
-        "added_at, play_count, last_played, rating FROM track "
+        "SELECT id, title, album_id, disc_no, track_no, duration_ms, bitrate, "
+        "sample_rate, channels, format, size_bytes, added_at, play_count, "
+        "last_played, rating FROM track "
         "ORDER BY album_id, disc_no, track_no, id");
     for (const auto &source : result.rows) {
       repo::Track row;
       row.id = static_cast<int>(int_at(source, 0));
-      row.root_id = static_cast<int>(int_at(source, 1));
-      row.path = is_null_at(source, 2) ? std::string() : text_at(source, 2);
-      row.title = is_null_at(source, 3) ? std::string() : text_at(source, 3);
-      row.album_id = static_cast<int>(int_at(source, 4));
-      row.disc_no = static_cast<int>(int_at(source, 5));
-      row.track_no = static_cast<int>(int_at(source, 6));
-      row.duration_ms = static_cast<int>(int_at(source, 7));
-      row.bitrate = static_cast<int>(int_at(source, 8));
-      row.sample_rate = static_cast<int>(int_at(source, 9));
-      row.channels = static_cast<int>(int_at(source, 10));
-      row.format = is_null_at(source, 11) ? std::string() : text_at(source, 11);
-      row.size_bytes = int_at(source, 12);
-      row.mtime = int_at(source, 13);
+      row.title = is_null_at(source, 1) ? std::string() : text_at(source, 1);
+      row.album_id = static_cast<int>(int_at(source, 2));
+      row.disc_no = static_cast<int>(int_at(source, 3));
+      row.track_no = static_cast<int>(int_at(source, 4));
+      row.duration_ms = static_cast<int>(int_at(source, 5));
+      row.bitrate = static_cast<int>(int_at(source, 6));
+      row.sample_rate = static_cast<int>(int_at(source, 7));
+      row.channels = static_cast<int>(int_at(source, 8));
+      row.format = is_null_at(source, 9) ? std::string() : text_at(source, 9);
+      row.size_bytes = int_at(source, 10);
       row.added_at =
-          is_null_at(source, 14) ? std::string() : text_at(source, 14);
-      row.play_count = static_cast<int>(int_at(source, 15));
+          is_null_at(source, 11) ? std::string() : text_at(source, 11);
+      row.play_count = static_cast<int>(int_at(source, 12));
       row.last_played =
-          is_null_at(source, 16) ? std::string() : text_at(source, 16);
-      row.rating = static_cast<int>(int_at(source, 17));
+          is_null_at(source, 13) ? std::string() : text_at(source, 13);
+      row.rating = static_cast<int>(int_at(source, 14));
 
       const auto tracks_it = track_artist_ids.find(row.id);
       if (tracks_it != track_artist_ids.end()) {
@@ -1481,7 +1472,6 @@ CatalogSnapshot LocalLibrary::snapshot() {
       }
 
       track.lyrics_available = lyrics_tracks.count(row.id) != 0;
-      out.track_paths[row.id] = row.path;
       out.track_internal_ids.push_back(row.id);
       out.tracks.push_back(std::move(track));
     }
@@ -1497,34 +1487,6 @@ CatalogSnapshot LocalLibrary::snapshot() {
   }
 
   return out;
-}
-
-std::optional<TrackTransport>
-LocalLibrary::track_transport(int internal_id) const {
-  TrackTransport transport;
-  {
-    const auto result =
-        db().query("SELECT path, mtime, album_id FROM track WHERE id = ?",
-                   {static_cast<std::int64_t>(internal_id)});
-    if (!result.rows.empty()) {
-      const auto &row = result.rows.front();
-      transport.path = is_null_at(row, 0) ? std::string() : text_at(row, 0);
-      transport.mtime = int_at(row, 1);
-      transport.album_internal_id = static_cast<int>(int_at(row, 2));
-    } else {
-      return std::nullopt;
-    }
-  }
-  {
-    const auto result =
-        db().query("SELECT artist_id FROM track_artist WHERE track_id = ? "
-                   "ORDER BY position",
-                   {static_cast<std::int64_t>(internal_id)});
-    for (const auto &row : result.rows) {
-      transport.artist_internal_ids.push_back(static_cast<int>(int_at(row, 0)));
-    }
-  }
-  return transport;
 }
 
 // ---------------------------------------------------------------------------
@@ -1637,16 +1599,6 @@ Error LocalLibrary::map_db_error(const db::Error &error,
   return out;
 }
 
-int LocalLibrary::ensure_writer_root() {
-  repo::ScanRootRepo roots(db());
-  const int id = roots.add(kWriterRootPath, "", "", kWriterRootName,
-                           kWriterRootType);
-  if (id <= 0) {
-    throw db::Error(db::ErrorKind::Internal, "writer scan root was not created");
-  }
-  return id;
-}
-
 std::string
 LocalLibrary::writer_artist_key(const std::vector<int> &artist_ids) const {
   repo::ArtistRepo artists(db());
@@ -1752,7 +1704,6 @@ LocalLibrary::create_tracks(const std::vector<TrackCreate> &inputs,
   std::vector<int> created_ids;
   try {
     db::Transaction txn(db(), db::TransactionMode::Immediate);
-    const int root_id = ensure_writer_root();
     repo::ArtistRepo artists(db());
     repo::AlbumRepo albums(db());
     for (const TrackCreate &input : inputs) {
@@ -1777,12 +1728,10 @@ LocalLibrary::create_tracks(const std::vector<TrackCreate> &inputs,
               make_error(ErrorCode::NotFound, "artist not found"));
         }
       }
-      const std::string path =
-          std::string(kWriterRootName) + "/" + storage_id;
       const int disc_no = input.disc_no.value_or(1);
       const db::Value track_no = nullable_int(input.track_no);
       db().execute(schema::sql::trackInsertWithEntity(db().dialect()),
-                   {static_cast<std::int64_t>(root_id), path, input.title,
+                   {input.title,
                     album_id > 0 ? db::Value{static_cast<std::int64_t>(album_id)}
                                  : db::Value{db::Null{}},
                     static_cast<std::int64_t>(disc_no), track_no,
@@ -1790,7 +1739,6 @@ LocalLibrary::create_tracks(const std::vector<TrackCreate> &inputs,
                     static_cast<std::int64_t>(0),
                     static_cast<std::int64_t>(0),
                     static_cast<std::int64_t>(0), std::string(),
-                    static_cast<std::int64_t>(0),
                     static_cast<std::int64_t>(0), storage_id});
       const int track_id = static_cast<int>(db().lastInsertId());
       for (std::size_t i = 0; i < input.artists.size(); ++i) {

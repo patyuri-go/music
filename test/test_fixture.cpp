@@ -47,12 +47,12 @@ std::int64_t queryId(db::Session &session, const std::string &sql,
 }
 
 void cleanup(db::Session &session) {
-  // 先删歌单（playlist_track 级联）；再删扫描根（track 及其从属表级联）；
+  // 先删歌单（playlist_track 级联），再删曲目（从属表级联），
   // 最后删专辑与艺术家。全部按 __fixture__ 前缀限定。
   session.execute("DELETE FROM playlist WHERE name LIKE ?",
                   {std::string(fixture::kPrefix) + "%"});
-  session.execute("DELETE FROM scan_root WHERE path = ?",
-                  {fixture::kRootPath});
+  session.execute("DELETE FROM track WHERE title LIKE ?",
+                  {std::string(fixture::kPrefix) + "%"});
   session.execute("DELETE FROM album WHERE name LIKE ?",
                   {std::string(fixture::kPrefix) + "%"});
   session.execute("DELETE FROM artist WHERE name LIKE ?",
@@ -67,33 +67,30 @@ std::int64_t ensureArtist(db::Session &session, const std::string &name) {
 
 std::int64_t insertAlbum(db::Session &session, const std::string &name,
                          const std::string &artist_key,
-                         const std::string &cover_path,
                          const std::string &entity_id) {
   Value entity = entity_id.empty() ? Value(db::Null{}) : Value(entity_id);
-  Value cover = cover_path.empty() ? Value(db::Null{}) : Value(cover_path);
   session.execute(
-      "INSERT INTO album(name, artist_key, year, cover_path, entity_id) "
-      "VALUES (?, ?, ?, ?, ?)",
-      {name, artist_key, static_cast<std::int64_t>(2024), cover, entity});
+      "INSERT INTO album(name, artist_key, year, entity_id) "
+      "VALUES (?, ?, ?, ?)",
+      {name, artist_key, static_cast<std::int64_t>(2024), entity});
   return queryId(session, schema::sql::kAlbumByKey, {name, artist_key});
 }
 
-std::int64_t insertTrack(db::Session &session, std::int64_t root_id,
-                         const std::string &path, const std::string &title,
+std::int64_t insertTrack(db::Session &session, const std::string &title,
                          std::int64_t album_id, std::int64_t track_no,
                          const std::string &entity_id) {
-  Value entity = entity_id.empty() ? Value(db::Null{}) : Value(entity_id);
+  // track.entity_id NOT NULL：无本地实体用空字符串表示。
   const std::string sql =
-      "INSERT INTO track(root_id, path, title, album_id, disc_no, track_no, "
-      "duration_ms, bitrate, sample_rate, channels, format, size_bytes, mtime, "
-      "added_at, play_count, last_played, rating, entity_id) "
-      "VALUES (?, ?, ?, ?, 1, ?, ?, 1411200, 44100, 2, ?, ?, 0, " +
+      "INSERT INTO track(title, album_id, disc_no, track_no, duration_ms, "
+      "bitrate, sample_rate, channels, format, size_bytes, added_at, "
+      "play_count, last_played, rating, entity_id) "
+      "VALUES (?, ?, 1, ?, ?, 1411200, 44100, 2, ?, ?, 0, " +
       schema::sql::nowExpr(session.dialect()) + ", 0, NULL, 0, ?)";
   session.execute(sql,
-                  {root_id, path, title, album_id,
-                   static_cast<std::int64_t>(track_no), fixture::kDurationMs,
-                   fixture::kFormat, fixture::kSizeBytes, entity});
-  return queryId(session, schema::sql::kTrackByPath, {path});
+                  {title, album_id, static_cast<std::int64_t>(track_no),
+                   fixture::kDurationMs, fixture::kFormat,
+                   fixture::kSizeBytes, entity_id});
+  return static_cast<std::int64_t>(session.lastInsertId());
 }
 
 void linkTrackArtist(db::Session &session, std::int64_t track_id,
@@ -125,19 +122,12 @@ void printEnv(const char *key, std::int64_t value) {
 void seed(db::Session &session) {
   cleanup(session);
 
-  session.execute(schema::sql::kScanRootInsert,
-                  {fixture::kRootPath, std::string(), std::string(),
-                   fixture::kPrefix + "root", std::string("local")});
-  const std::int64_t root_id =
-      queryId(session, schema::sql::kScanRootByPath, {fixture::kRootPath});
-
   const std::int64_t album_id =
       insertAlbum(session, fixture::kAlbumName, fixture::kAlbumArtistKey,
-                  fixture::kAlbumCoverPath, fixture::kAlbumEntity);
+                  fixture::kAlbumEntity);
   const std::int64_t album_null_id =
       insertAlbum(session, fixture::kAlbumNullName,
-                  fixture::kAlbumNullArtistKey, std::string(),
-                  fixture::kAlbumNullEntity);
+                  fixture::kAlbumNullArtistKey, fixture::kAlbumNullEntity);
 
   // 角色串里的 4 个名字（原先由扫描器解析，现在直接建关系）。
   std::vector<std::int64_t> role_artist_ids;
@@ -154,8 +144,7 @@ void seed(db::Session &session) {
   }
 
   const std::int64_t track_role =
-      insertTrack(session, root_id, fixture::kTrackRolePath,
-                  fixture::kTrackRoleTitle, album_id, 1,
+      insertTrack(session, fixture::kTrackRoleTitle, album_id, 1,
                   fixture::kTrackRoleEntity);
   for (std::size_t i = 0; i < role_artist_ids.size(); ++i) {
     linkTrackArtist(session, track_role, role_artist_ids[i],
@@ -164,8 +153,7 @@ void seed(db::Session &session) {
   setLyrics(session, track_role, fixture::kSyncedLyrics, true);
 
   const std::int64_t track_plain =
-      insertTrack(session, root_id, fixture::kTrackPlainPath,
-                  fixture::kTrackPlainTitle, album_id, 2,
+      insertTrack(session, fixture::kTrackPlainTitle, album_id, 2,
                   fixture::kTrackPlainEntity);
   for (std::size_t i = 0; i < plain_artist_ids.size(); ++i) {
     linkTrackArtist(session, track_plain, plain_artist_ids[i],
@@ -173,20 +161,16 @@ void seed(db::Session &session) {
   }
 
   const std::int64_t track_null =
-      insertTrack(session, root_id, fixture::kTrackNullPath,
-                  fixture::kTrackNullTitle, album_id, 3,
+      insertTrack(session, fixture::kTrackNullTitle, album_id, 3,
                   fixture::kTrackNullEntity);
 
-  insertTrack(session, root_id, fixture::kTrackAlbumNullPath,
-              fixture::kTrackAlbumNullTitle, album_null_id, 1,
+  insertTrack(session, fixture::kTrackAlbumNullTitle, album_null_id, 1,
               fixture::kTrackAlbumNullEntity);
 
   const std::int64_t track_unlinked_null =
-      insertTrack(session, root_id, fixture::kTrackUnlinkedNullPath,
-                  fixture::kTrackUnlinkedNullTitle, album_id, 4,
+      insertTrack(session, fixture::kTrackUnlinkedNullTitle, album_id, 4,
                   fixture::kTrackUnlinkedNullEntity);
 
-  printEnv(fixture::kEnvRootPath, fixture::kRootPath);
   printEnv(fixture::kEnvAlbumId, album_id);
   printEnv(fixture::kEnvAlbumRef,
            "local-main:album:" + std::to_string(album_id));
@@ -213,7 +197,6 @@ void seed(db::Session &session) {
 // 假 PG 模式：不连库，只导出与 fake_pg 内置夹具一致的固定 id。
 // 数值来自 fixture_ids.h，fake_pg 必须按同一组值返回行。
 void printFixedEnv() {
-  printEnv(fixture::kEnvRootPath, fixture::kRootPath);
   printEnv(fixture::kEnvAlbumId, fixture::kFixedAlbumId);
   printEnv(fixture::kEnvAlbumRef,
            "local-main:album:" + std::to_string(fixture::kFixedAlbumId));
