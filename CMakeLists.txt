@@ -179,13 +179,14 @@ target_link_libraries(storage
 
 musicd_component(media media
   ./src/media/src/metadata.cpp
+  ./src/media/src/stream_metadata.cpp
   ./src/media/src/source_ref.cpp
   ./src/media/src/lyrics_ttml.cpp
   ./src/media/src/amll_ttml.cpp
   ./src/media/src/library_priority.cpp
 )
 target_link_libraries(media
-  PUBLIC musicd::core musicd::io
+  PUBLIC musicd::core musicd::io TagLib::tag
   PRIVATE pugixml::pugixml JsonCpp::JsonCpp
 )
 
@@ -356,6 +357,24 @@ target_link_libraries(plugin_web
   PRIVATE unofficial::lua::lua JsonCpp::JsonCpp
 )
 
+# 存储扩展：向插件注入 host.storage.open。
+musicd_component(plugin_storage plugin/storage
+  ./src/plugin/storage/src/storage_module.cpp
+)
+target_link_libraries(plugin_storage
+  PUBLIC musicd::plugin musicd::storage sol2::sol2
+  PRIVATE unofficial::lua::lua
+)
+
+# 元数据扩展：向插件注入 host.metadata.scan。
+musicd_component(plugin_metadata plugin/metadata
+  ./src/plugin/metadata/src/metadata_module.cpp
+)
+target_link_libraries(plugin_metadata
+  PUBLIC musicd::plugin musicd::media sol2::sol2
+  PRIVATE unofficial::lua::lua
+)
+
 musicd_component(streaming streaming
   ./src/streaming/src/stream_http.cpp
   ./src/streaming/src/stream_plan.cpp
@@ -424,6 +443,8 @@ target_link_libraries(musicd PRIVATE
   musicd::plugin_settings
   musicd::plugin_crypto
   musicd::plugin_web
+  musicd::plugin_storage
+  musicd::plugin_metadata
   Drogon::Drogon
   JsonCpp::JsonCpp
   SOCI::SOCI

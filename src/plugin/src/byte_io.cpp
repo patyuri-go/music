@@ -171,6 +171,7 @@ struct ReaderState : std::enable_shared_from_this<ReaderState> {
   std::shared_ptr<ByteScope> scope;
   std::shared_ptr<PluginExecutor> executor;
   ByteIoSubmit submit;
+  ByteIoErrorMapper map_error;
   std::unique_ptr<io::IByteReader> reader;
 
   std::mutex mutex;
@@ -454,6 +455,21 @@ std::shared_ptr<WriterState> writer_at(lua_State *L, int index) {
   return userdata_shared<WriterState>(L, index, kWriterMeta);
 }
 
+Error map_reader_error(const std::shared_ptr<ReaderState> &state,
+                       Error error) {
+  if (!state || !state->map_error) {
+    return error;
+  }
+  try {
+    return state->map_error(error);
+  } catch (const std::exception &exc) {
+    return Error::make(ErrorCode::Internal,
+                       std::string("映射字节流错误失败: ") + exc.what());
+  } catch (...) {
+    return Error::make(ErrorCode::Internal, "映射字节流错误失败");
+  }
+}
+
 int push_stream_info(lua_State *L, const io::StreamInfo &info) {
   sol::state_view view(L);
   sol::table table = view.create_table(0, 4);
@@ -543,7 +559,8 @@ int lua_reader_read(lua_State *L) {
           outcome.data.assign(
               reinterpret_cast<const char *>(buffer.data()), got);
         } else {
-          outcome.error = io::to_error(result.error());
+          outcome.error =
+              map_reader_error(state, io::to_error(result.error()));
           failed = true;
         }
       } catch (const std::exception &error) {
@@ -565,7 +582,10 @@ int lua_reader_read(lua_State *L) {
 
   if (!submit_op(executor, submit, std::move(task))) {
     clear_reader_active(state, op.get(), false);
-    return reject(L, ErrorCode::RateLimited, "未完成的字节操作过多", true);
+    Error limited =
+        Error::make(ErrorCode::RateLimited, "未完成的字节操作过多");
+    limited.retryable = true;
+    return push_error(L, map_reader_error(state, std::move(limited)));
   }
   if (executor) {
     executor->track(op);
@@ -659,7 +679,7 @@ int lua_reader_prepare(lua_State *L) {
       lua_pushboolean(L, 1);
       return 1;
     }
-    return push_error(L, status.error());
+    return push_error(L, map_reader_error(state, status.error()));
   } catch (const std::exception &error) {
     return reject(L, ErrorCode::Internal, error.what());
   } catch (...) {
@@ -705,7 +725,7 @@ int lua_reader_seek(lua_State *L) {
       lua_pushboolean(L, 1);
       return 1;
     }
-    return push_error(L, io::to_error(result.error()));
+    return push_error(L, map_reader_error(state, io::to_error(result.error())));
   } catch (const std::exception &error) {
     return reject(L, ErrorCode::Internal, error.what());
   } catch (...) {
@@ -1132,13 +1152,15 @@ int lua_bytes_writer(lua_State *L) {
 sol::object wrap_byte_reader(sol::state_view view,
                              std::shared_ptr<PluginExecutor> executor,
                              std::unique_ptr<io::IByteReader> reader,
-                             ByteIoSubmit submit) {
+                             ByteIoSubmit submit,
+                             ByteIoErrorMapper map_error) {
   ensure_metatables(view);
   auto scope = get_or_create_scope(view, executor);
   auto state = std::make_shared<ReaderState>();
   state->scope = scope;
   state->executor = std::move(executor);
   state->submit = std::move(submit);
+  state->map_error = std::move(map_error);
   state->reader = std::move(reader);
   track_reader(scope, state);
 
@@ -1203,6 +1225,73 @@ take_byte_reader(const sol::object &handle) {
   if (!state->reader) {
     return Result<std::unique_ptr<io::IByteReader>>::failure(
         Error::make(ErrorCode::InvalidRequest, "字节 reader 已失效"));
+  }
+  state->transferred = true;
+  return Result<std::unique_ptr<io::IByteReader>>::success(
+      std::move(state->reader));
+}
+
+Result<std::unique_ptr<io::IByteReader>>
+take_scannable_byte_reader(const sol::object &handle) {
+  if (!handle.valid() || handle.get_type() != sol::type::userdata) {
+    return Result<std::unique_ptr<io::IByteReader>>::failure(
+        Error::make(ErrorCode::InvalidRequest, "不是字节 reader 句柄"));
+  }
+  lua_State *L = handle.lua_state();
+  sol::stack::push(L, handle);
+  void *memory = luaL_testudata(L, -1, kReaderMeta);
+  if (memory == nullptr) {
+    lua_pop(L, 1);
+    return Result<std::unique_ptr<io::IByteReader>>::failure(
+        Error::make(ErrorCode::InvalidRequest, "不是字节 reader 句柄"));
+  }
+  auto state = *static_cast<std::shared_ptr<ReaderState> *>(memory);
+  lua_pop(L, 1);
+  if (!state) {
+    return Result<std::unique_ptr<io::IByteReader>>::failure(
+        Error::make(ErrorCode::InvalidRequest, "无效的字节 reader 句柄"));
+  }
+  std::lock_guard<std::mutex> lock(state->mutex);
+  if (state->transferred) {
+    return Result<std::unique_ptr<io::IByteReader>>::failure(
+        Error::make(ErrorCode::InvalidRequest, "字节句柄已转移给 C++"));
+  }
+  if (state->closed) {
+    return Result<std::unique_ptr<io::IByteReader>>::failure(
+        Error::make(ErrorCode::InvalidRequest, "字节 reader 已关闭"));
+  }
+  if (state->failed) {
+    return Result<std::unique_ptr<io::IByteReader>>::failure(
+        Error::make(ErrorCode::InvalidRequest, "字节 reader 已失败"));
+  }
+  if (state->active || state->in_flight > 0) {
+    return Result<std::unique_ptr<io::IByteReader>>::failure(
+        Error::make(ErrorCode::Conflict, "字节 reader 仍有未完成操作"));
+  }
+  if (!state->reader) {
+    return Result<std::unique_ptr<io::IByteReader>>::failure(
+        Error::make(ErrorCode::InvalidRequest, "字节 reader 已失效"));
+  }
+  if (io::as_stream_metadata(state->reader.get()) == nullptr ||
+      io::as_seekable(state->reader.get()) == nullptr) {
+    return Result<std::unique_ptr<io::IByteReader>>::failure(
+        Error::make(ErrorCode::Unsupported,
+                    "字节流不支持元数据扫描所需的 seek/长度能力"));
+  }
+  try {
+    const io::StreamInfo info =
+        io::as_stream_metadata(state->reader.get())->info();
+    if (!info.seekable) {
+      return Result<std::unique_ptr<io::IByteReader>>::failure(
+          Error::make(ErrorCode::Unsupported, "字节流不可 seek"));
+    }
+  } catch (const std::exception &error) {
+    return Result<std::unique_ptr<io::IByteReader>>::failure(
+        Error::make(ErrorCode::Internal,
+                    std::string("读取字节流元信息失败: ") + error.what()));
+  } catch (...) {
+    return Result<std::unique_ptr<io::IByteReader>>::failure(
+        Error::make(ErrorCode::Internal, "读取字节流元信息失败"));
   }
   state->transferred = true;
   return Result<std::unique_ptr<io::IByteReader>>::success(

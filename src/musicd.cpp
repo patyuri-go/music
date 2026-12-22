@@ -25,8 +25,10 @@
 #include "plugin/crypto/crypto_module.h"
 #include "plugin/http/http_module.h"
 #include "plugin/media/media_library_module.h"
+#include "plugin/metadata/metadata_module.h"
 #include "plugin/plugin_host.h"
 #include "plugin/settings/settings_module.h"
+#include "plugin/storage/storage_module.h"
 #include "plugin/web/web_module.h"
 
 
@@ -592,6 +594,7 @@ int main(int argc, char *argv[]) {
   storage_options.timeout_ms = local_options.storage_timeout_ms;
   auto storage_reader =
       std::make_shared<storage::HttpStorageReader>(storage_options);
+  std::shared_ptr<storage::IStorageReader> plugin_storage = storage_reader;
   std::cout << "[boot] storage=" << storage_options.scheme << "://"
             << storage_options.host << ":" << storage_options.port
             << " timeout_ms=" << storage_options.timeout_ms << std::endl;
@@ -672,6 +675,10 @@ int main(int argc, char *argv[]) {
             std::make_shared<musicd::plugin::SettingsModule>());
         plugin_options.modules.push_back(
             std::make_shared<musicd::plugin::CryptoModule>());
+        plugin_options.modules.push_back(
+            std::make_shared<musicd::plugin::StorageModule>(plugin_storage));
+        plugin_options.modules.push_back(
+            std::make_shared<musicd::plugin::MetadataModule>());
         auto web = std::make_shared<musicd::plugin::WebModule>(
             musicd::plugin::WebModule::Options{
                 static_cast<std::size_t>(cfg.plugin_api_pool.workers),

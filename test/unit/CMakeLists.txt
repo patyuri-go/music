@@ -58,6 +58,8 @@ add_executable(unit_tests
   ./plugin_web_module_test.cpp
   ./plugin_startup_integration_test.cpp
   ./lua_enums_test.cpp
+  ./plugin/storage/storage_module_test.cpp
+  ./plugin/metadata/metadata_module_test.cpp
 )
 
 target_include_directories(unit_tests PRIVATE
@@ -65,6 +67,11 @@ target_include_directories(unit_tests PRIVATE
   ${PROJECT_SOURCE_DIR}/src/net/src
   ${PROJECT_SOURCE_DIR}/src/http/src
   ${PROJECT_SOURCE_DIR}/src/plugin/web/src
+  ${CMAKE_CURRENT_SOURCE_DIR}/plugin
+)
+
+target_compile_definitions(unit_tests PRIVATE
+  MUSICD_TEST_AUDIO_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/plugin/fixtures/audio"
 )
 
 target_link_libraries(unit_tests PRIVATE
@@ -91,6 +98,8 @@ target_link_libraries(unit_tests PRIVATE
   musicd::plugin_settings
   musicd::plugin_crypto
   musicd::plugin_web
+  musicd::plugin_storage
+  musicd::plugin_metadata
   unofficial::lua::lua
   GTest::gtest_main
   Drogon::Drogon
