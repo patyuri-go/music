@@ -24,6 +24,7 @@
 #include "db/schema.h"
 #include "plugin/crypto/crypto_module.h"
 #include "plugin/http/http_module.h"
+#include "plugin/library/library_module.h"
 #include "plugin/media/media_library_module.h"
 #include "plugin/metadata/metadata_module.h"
 #include "plugin/plugin_host.h"
@@ -664,11 +665,17 @@ int main(int argc, char *argv[]) {
         for (const config::LibraryConfig &library : libraries) {
           reserved_library_ids.push_back(library.id);
         }
+        // 库注册表在 registry 被 move 之前复制一份：host.library 读的是同一个
+        // 注册表，插件因此能列出主程序装配的库，而不只是自己发布的库。
+        auto library_registry = registry;
         plugin_options.modules.push_back(
             std::make_shared<musicd::plugin::MediaLibraryModule>(
                 std::move(registry), priority_table,
                 std::move(reserved_library_ids),
                 media_library::cache_library_ptr()));
+        plugin_options.modules.push_back(
+            std::make_shared<musicd::plugin::LibraryRegistryModule>(
+                std::move(library_registry)));
         plugin_options.modules.push_back(
             std::make_shared<musicd::plugin::HttpModule>());
         plugin_options.modules.push_back(

@@ -376,6 +376,15 @@ target_link_libraries(plugin_metadata
   PRIVATE unofficial::lua::lua
 )
 
+# 库注册表扩展：向插件注入 host.library（列库、打开库、写原语与搜索）。
+musicd_component(plugin_library plugin/library
+  ./src/plugin/library/src/library_module.cpp
+)
+target_link_libraries(plugin_library
+  PUBLIC musicd::plugin musicd::media sol2::sol2
+  PRIVATE unofficial::lua::lua
+)
+
 musicd_component(streaming streaming
   ./src/streaming/src/stream_http.cpp
   ./src/streaming/src/stream_plan.cpp
@@ -446,6 +455,7 @@ target_link_libraries(musicd PRIVATE
   musicd::plugin_web
   musicd::plugin_storage
   musicd::plugin_metadata
+  musicd::plugin_library
   Drogon::Drogon
   JsonCpp::JsonCpp
   SOCI::SOCI
