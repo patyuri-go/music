@@ -1670,6 +1670,26 @@ LocalLibrary::create_tracks(const std::vector<TrackCreate> &inputs,
       return R::failure(make_error(ErrorCode::InvalidRequest,
                                    "disc_no must be positive"));
     }
+    if (input.duration_ms < 0) {
+      return R::failure(make_error(ErrorCode::InvalidRequest,
+                                   "duration_ms must be non-negative"));
+    }
+    if (input.bitrate < 0) {
+      return R::failure(
+          make_error(ErrorCode::InvalidRequest, "bitrate must be non-negative"));
+    }
+    if (input.sample_rate < 0) {
+      return R::failure(make_error(ErrorCode::InvalidRequest,
+                                   "sample_rate must be non-negative"));
+    }
+    if (input.channels < 0) {
+      return R::failure(make_error(ErrorCode::InvalidRequest,
+                                   "channels must be non-negative"));
+    }
+    if (input.size_bytes < 0) {
+      return R::failure(make_error(ErrorCode::InvalidRequest,
+                                   "size_bytes must be non-negative"));
+    }
     std::unordered_set<int> seen_artists;
     for (const ArtistRef &artist : input.artists) {
       const auto id =
@@ -1735,11 +1755,11 @@ LocalLibrary::create_tracks(const std::vector<TrackCreate> &inputs,
                     album_id > 0 ? db::Value{static_cast<std::int64_t>(album_id)}
                                  : db::Value{db::Null{}},
                     static_cast<std::int64_t>(disc_no), track_no,
-                    static_cast<std::int64_t>(0),
-                    static_cast<std::int64_t>(0),
-                    static_cast<std::int64_t>(0),
-                    static_cast<std::int64_t>(0), std::string(),
-                    static_cast<std::int64_t>(0), storage_id});
+                    static_cast<std::int64_t>(input.duration_ms),
+                    static_cast<std::int64_t>(input.bitrate),
+                    static_cast<std::int64_t>(input.sample_rate),
+                    static_cast<std::int64_t>(input.channels), input.format,
+                    static_cast<std::int64_t>(input.size_bytes), storage_id});
       const int track_id = static_cast<int>(db().lastInsertId());
       for (std::size_t i = 0; i < input.artists.size(); ++i) {
         const int artist_id = *internal_id_of(input.artists[i]);

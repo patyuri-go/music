@@ -301,6 +301,10 @@ template <typename T> struct Patch {
 };
 
 // 创建曲目：storage_entity_id 与 title 必填；storage_entity_id 创建后不可改。
+//
+// 音频技术信息与扫描结果一致直接落库：duration_ms/bitrate(kbps)/sample_rate/
+// channels/format/size_bytes。C++ 侧缺省为 0/空串以保持兼容；插件层（host.library）
+// 要求调用方必须提供这些字段。
 struct TrackCreate {
   std::string storage_entity_id;
   std::string title;
@@ -308,6 +312,12 @@ struct TrackCreate {
   std::optional<int> disc_no;
   std::vector<ArtistRef> artists;
   std::optional<AlbumRef> album;
+  std::int64_t duration_ms = 0;
+  int bitrate = 0;
+  int sample_rate = 0;
+  int channels = 0;
+  std::string format;
+  std::int64_t size_bytes = 0;
 };
 
 struct TrackPatch {
