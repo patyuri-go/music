@@ -62,6 +62,7 @@ add_executable(unit_tests
   ./lua_enums_test.cpp
   ./plugin/storage/storage_module_test.cpp
   ./plugin/metadata/metadata_module_test.cpp
+  ./plugin/library/library_registry_module_test.cpp
 )
 
 target_include_directories(unit_tests PRIVATE
@@ -102,6 +103,7 @@ target_link_libraries(unit_tests PRIVATE
   musicd::plugin_web
   musicd::plugin_storage
   musicd::plugin_metadata
+  musicd::plugin_library
   unofficial::lua::lua
   GTest::gtest_main
   Drogon::Drogon
