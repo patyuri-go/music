@@ -56,6 +56,8 @@ add_executable(unit_tests
   ./plugin_settings_module_test.cpp
   ./plugin_crypto_module_test.cpp
   ./plugin_web_module_test.cpp
+  ./plugin/web/http_adapter_test.cpp
+  ./plugin/web/http_adapter_route_test.cpp
   ./plugin_startup_integration_test.cpp
   ./lua_enums_test.cpp
   ./plugin/storage/storage_module_test.cpp

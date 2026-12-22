@@ -4,6 +4,7 @@
 #include "action_pool.h"
 #include "core/json_util.h"
 #include "http/server.h"
+#include "http_adapter.h"
 #include "plugin/json_convert.h"
 #include "protocol/error.h"
 #include "static_handler.h"
@@ -136,152 +137,6 @@ bool path_within(const std::filesystem::path &root,
     }
   }
   return c != candidate.end();
-}
-
-// ---------------------------------------------------------------------------
-// Drogon 适配层
-
-struct AdapterState {
-  std::shared_ptr<RequestCancel> cancel;
-  std::weak_ptr<trantor::TcpConnection> connection;
-  trantor::EventLoop *loop = nullptr;
-  trantor::TimerId timer = 0;
-  std::mutex mutex;
-  bool done = false;
-  std::function<void(const http_server::ResponsePtr &)> callback;
-};
-
-http_server::ResponsePtr to_drogon(const WebModule::HttpResponse &response) {
-  auto out = drogon::HttpResponse::newHttpResponse();
-  out->setStatusCode(static_cast<drogon::HttpStatusCode>(response.status));
-  out->setContentTypeString(response.content_type);
-  out->setBody(response.body);
-  for (const auto &header : response.headers) {
-    out->addHeader(header.first, header.second);
-  }
-  return out;
-}
-
-// 恰好一次：先置 done，再撤销 timer，最后在锁外回调。
-// 断连时 response 为空：连接已经没了，不再调用业务 callback。
-void finish_http(const std::shared_ptr<AdapterState> &state,
-                 http_server::ResponsePtr response) {
-  std::function<void(const http_server::ResponsePtr &)> callback;
-  trantor::EventLoop *loop = nullptr;
-  trantor::TimerId timer = 0;
-  {
-    std::lock_guard<std::mutex> lock(state->mutex);
-    if (state->done) {
-      return;
-    }
-    state->done = true;
-    callback = std::move(state->callback);
-    loop = state->loop;
-    state->loop = nullptr;
-    timer = state->timer;
-    state->timer = 0;
-  }
-  if (loop != nullptr && timer != 0) {
-    loop->invalidateTimer(timer);
-  }
-  if (callback && response) {
-    callback(std::move(response));
-  }
-}
-
-void arm_disconnect_timer(const std::shared_ptr<AdapterState> &state) {
-  auto connection = state->connection.lock();
-  if (!connection) {
-    return;
-  }
-  trantor::EventLoop *loop = connection->getLoop();
-  if (loop == nullptr) {
-    return;
-  }
-
-  const std::weak_ptr<AdapterState> weak = state;
-  const trantor::TimerId id = loop->runEvery(0.05, [weak]() {
-    auto current = weak.lock();
-    if (!current) {
-      return;
-    }
-    {
-      std::lock_guard<std::mutex> lock(current->mutex);
-      if (current->done) {
-        return;
-      }
-    }
-    auto connection = current->connection.lock();
-    if (!connection || !connection->connected()) {
-      current->cancel->cancel(StopReason::ClientGone);
-      finish_http(current, nullptr);
-      return;
-    }
-    if (current->cancel->expired()) {
-      current->cancel->cancel(StopReason::Deadline);
-    }
-    if (!current->cancel->should_stop()) {
-      return;
-    }
-    if (current->cancel->reason() == StopReason::Deadline) {
-      finish_http(current,
-                  to_drogon(detail::make_error_response(
-                      ErrorCode::Timeout, "request deadline exceeded")));
-    } else {
-      finish_http(current, nullptr);
-    }
-  });
-
-  // timer 可能已经触发并完成，此时立即撤销。
-  {
-    std::lock_guard<std::mutex> lock(state->mutex);
-    if (state->done) {
-      loop->invalidateTimer(id);
-      return;
-    }
-    state->loop = loop;
-    state->timer = id;
-  }
-}
-
-using Dispatch =
-    std::function<void(WebModule::HttpRequest, std::shared_ptr<RequestCancel>,
-                       WebModule::Responder)>;
-
-void handle_adapter_request(
-    const Dispatch &dispatch, int timeout_ms,
-    const http_server::RequestPtr &req,
-    std::function<void(const http_server::ResponsePtr &)> callback,
-    std::string tail) {
-  std::shared_ptr<RequestCancel> cancel;
-  if (timeout_ms > 0) {
-    cancel = std::make_shared<RequestCancel>(monotonic_ms() + timeout_ms);
-  } else {
-    cancel = std::make_shared<RequestCancel>();
-  }
-
-  auto state = std::make_shared<AdapterState>();
-  state->cancel = cancel;
-  state->callback = std::move(callback);
-  if (req) {
-    state->connection = req->getConnectionPtr();
-  }
-  arm_disconnect_timer(state);
-
-  WebModule::HttpRequest request;
-  request.method = req ? std::string(req->methodString()) : std::string("GET");
-  request.path = "/plugins/" + tail;
-  request.body = req ? std::string(req->body()) : std::string();
-
-  std::weak_ptr<AdapterState> weak_state = state;
-  dispatch(std::move(request), std::move(cancel),
-           [weak_state](WebModule::HttpResponse response) {
-             auto current = weak_state.lock();
-             if (!current) {
-               return;
-             }
-             finish_http(current, to_drogon(response));
-           });
 }
 
 } // namespace
@@ -810,9 +665,9 @@ void WebModule::mount_http(int port) {
 
   const int timeout_ms = impl->options.timeout_ms;
   const std::weak_ptr<Impl> weak = impl;
-  const Dispatch dispatch = [weak](HttpRequest request,
-                                   std::shared_ptr<RequestCancel> cancel,
-                                   Responder responder) {
+  const detail::AdapterDispatch dispatch =
+      [weak](HttpRequest request, std::shared_ptr<RequestCancel> cancel,
+             Responder responder) {
     auto impl = weak.lock();
     if (!impl) {
       responder(
@@ -834,8 +689,8 @@ void WebModule::mount_http(int port) {
             const http_server::RequestPtr &req,
             std::function<void(const http_server::ResponsePtr &)> callback,
             std::string tail) {
-          handle_adapter_request(dispatch, timeout_ms, req, std::move(callback),
-                                 std::move(tail));
+          detail::handle_adapter_request(
+              dispatch, timeout_ms, req, std::move(callback), std::move(tail));
         });
   }
 }

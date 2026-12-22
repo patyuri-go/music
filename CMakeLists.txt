@@ -348,6 +348,7 @@ target_link_libraries(plugin_crypto
 # 在 /plugins/<plugin_id>/ 下提供独立静态页面与 POST JSON action。
 musicd_component(plugin_web plugin/web
   ./src/plugin/web/src/web_module.cpp
+  ./src/plugin/web/src/http_adapter.cpp
   ./src/plugin/web/src/static_handler.cpp
   ./src/plugin/web/src/action_handler.cpp
   ./src/plugin/web/src/action_pool.cpp
