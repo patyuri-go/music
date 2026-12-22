@@ -187,7 +187,8 @@ TEST(PluginWebModuleTest, StaticServingAndBoundaries) {
   ASSERT_TRUE(head.has_value());
   EXPECT_EQ(head->status, 200);
   EXPECT_TRUE(head->body.empty());
-  EXPECT_EQ(head->headers.count("Content-Length"), 1u);
+  // Content-Length 由 HTTP 适配层的 Drogon 响应统一生成，模块层不重复写入。
+  EXPECT_EQ(head->headers.count("Content-Length"), 0u);
 
   auto css = send(*fixture.web, "GET", "/plugins/demo-id/style.css");
   ASSERT_TRUE(css.has_value());

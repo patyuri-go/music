@@ -64,6 +64,13 @@ public:
   // - 未就绪：登记为当前等待对象并挂起协程（内部 lua_yield，不返回）。
   virtual int await(std::shared_ptr<PluginAwaitable> awaitable) = 0;
 
+  // 在 runner 线程上创建独立后台 Lua 协程，立即入队并返回取消句柄。
+  // 只允许在当前插件运行期协程（action/后台协程/媒体回调）内调用。
+  // origin 用于在调用方 Lua 状态中创建返回的取消句柄。
+  virtual bool spawn_background(
+      sol::state_view origin, sol::object fn, sol::object &handle,
+      std::string &error_code, std::string &error_message) = 0;
+
   // 在 runner 线程上以独立协程调用一个 Lua 函数，并同步等待调用结束。
   // 回调内可以正常使用 await()，多个 call_lua 调用可交错挂起。
   //

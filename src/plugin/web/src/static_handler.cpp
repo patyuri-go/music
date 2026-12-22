@@ -207,7 +207,7 @@ WebModule::HttpResponse serve_static(const fs::path &root,
   WebModule::HttpResponse response;
   response.status = 200;
   response.content_type = mimeType(candidate);
-  response.headers["Content-Length"] = std::to_string(body.size());
+  // Content-Length 由 HTTP 层（Drogon）统一生成，避免重复响应头。
   if (!head) {
     response.body = std::move(body);
   }

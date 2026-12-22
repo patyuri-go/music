@@ -17,9 +17,11 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iostream>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -481,6 +483,33 @@ bool wait_for_awaitable(const std::shared_ptr<CallLuaModule> &module,
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
   return false;
+}
+
+std::string invoke_string_command(
+    const std::shared_ptr<CallState> &state, const std::string &command,
+    musicd::plugin::LuaCallStatus *out_status = nullptr,
+    std::string *out_error = nullptr) {
+  std::string value;
+  std::string error;
+  const auto status = invoke_callback(
+      state,
+      [&](sol::state_view lua) { sol::stack::push(lua, command); }, 1,
+      [&](sol::state_view lua, int count, std::string &read_error) {
+        if (count < 1) {
+          read_error = "expected at least 1 result";
+          return false;
+        }
+        value = sol::stack::get<std::string>(lua.lua_state(), 1);
+        return true;
+      },
+      {}, error);
+  if (out_status) {
+    *out_status = status;
+  }
+  if (out_error) {
+    *out_error = error;
+  }
+  return value;
 }
 
 } // namespace
@@ -1516,4 +1545,309 @@ end)
       [](sol::state_view, int, std::string &) { return true; }, {}, push_error);
   EXPECT_EQ(push_status, musicd::plugin::LuaCallStatus::Error);
   EXPECT_EQ(push_error, "Lua 回调不可用");
+}
+
+
+TEST(PluginHostTest, SetupSpawnBackgroundIsRejected) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", R"(
+    local co, err = host.coroutine.spawn(function() end)
+    if co ~= nil then return false, "spawn should fail in setup" end
+    if type(err) ~= "table" then return false, "error should be a table" end
+    if err.code ~= "invalid_state" then
+      return false, "unexpected code: " .. tostring(err.code)
+    end
+    _G.setup_coroutine_checked = true
+  )");
+
+  PluginHost host(options_for(tree));
+  auto result = host.load_all();
+  ASSERT_TRUE(result.ok()) << (result.ok() ? "" : result.error().message);
+  EXPECT_EQ(result.value().plugins.size(), 1u);
+}
+
+TEST(PluginHostTest, BackgroundCoroutineRunsWithoutDeadlineAndCanSpawnNested) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", R"(
+    host.set_callback(function(command)
+      if command == "spawn" then
+        local co, err = host.coroutine.spawn(function(ctx)
+          if ctx.deadline_ms ~= nil then
+            _G.bg_status = "bad-deadline"
+            return
+          end
+          if ctx.cancelled() then
+            _G.bg_status = "unexpected-cancelled"
+            return
+          end
+          _G.bg_status = "ran"
+        end)
+        if co == nil then
+          return "spawn-error:" .. tostring(err and err.code)
+        end
+        return "spawned"
+      elseif command == "nested" then
+        _G.bg_nested = "pending"
+        local outer, outer_err = host.coroutine.spawn(function(ctx)
+          local inner, inner_err = host.coroutine.spawn(function(ctx2)
+            if ctx2.deadline_ms ~= nil then
+              _G.bg_nested = "bad-deadline"
+              return
+            end
+            _G.bg_nested = "nested-ok"
+          end)
+          if inner == nil then
+            _G.bg_nested = "inner-error:" ..
+                tostring(inner_err and inner_err.code)
+          end
+        end)
+        if outer == nil then
+          return "outer-error:" .. tostring(outer_err and outer_err.code)
+        end
+        return "nested-spawned"
+      elseif command == "read" then
+        return _G.bg_status or "pending"
+      elseif command == "read_nested" then
+        return _G.bg_nested or "pending"
+      end
+      return "unknown"
+    end)
+  )");
+  auto module = std::make_shared<CallLuaModule>();
+  PluginHost host(options_for(tree, {module}));
+  auto loaded = host.load_all();
+  ASSERT_TRUE(loaded.ok()) << (loaded.ok() ? "" : loaded.error().message);
+  auto state = module->state_for("demo-id");
+  ASSERT_NE(state, nullptr);
+
+  EXPECT_EQ(invoke_string_command(state, "spawn"), "spawned");
+  EXPECT_EQ(invoke_string_command(state, "read"), "ran");
+  EXPECT_EQ(invoke_string_command(state, "nested"), "nested-spawned");
+  EXPECT_EQ(invoke_string_command(state, "read_nested"), "nested-ok");
+  host.close();
+}
+
+TEST(PluginHostTest, BackgroundCoroutineCancelBeforeStartDoesNotRun) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", R"(
+    host.set_callback(function(command)
+      if command == "spawn" then
+        local co = host.coroutine.spawn(function()
+          _G.bg_ran = "yes"
+        end)
+        if co == nil then return "spawn-error" end
+        co:cancel()
+        co:cancel()
+        return "cancelled"
+      elseif command == "read" then
+        return tostring(_G.bg_ran)
+      end
+      return "unknown"
+    end)
+  )");
+  auto module = std::make_shared<CallLuaModule>();
+  PluginHost host(options_for(tree, {module}));
+  auto loaded = host.load_all();
+  ASSERT_TRUE(loaded.ok()) << (loaded.ok() ? "" : loaded.error().message);
+  auto state = module->state_for("demo-id");
+  ASSERT_NE(state, nullptr);
+
+  EXPECT_EQ(invoke_string_command(state, "spawn"), "cancelled");
+  EXPECT_EQ(invoke_string_command(state, "read"), "nil");
+  host.close();
+}
+
+TEST(PluginHostTest, BackgroundCoroutineCancelWaitingWakesAndIsIdempotent) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", R"(
+    host.set_callback(function(command)
+      if command == "spawn" then
+        _G.bg_cancel_state = "pending"
+        _G.bg_cancel_handle = host.coroutine.spawn(function(ctx)
+          local value, err = host.wait_on_slot()
+          if ctx.cancelled() and value == nil and err == "cancelled" then
+            _G.bg_cancel_state = "cancelled"
+          else
+            _G.bg_cancel_state = "unexpected:" .. tostring(value) .. ":" ..
+                tostring(err) .. ":" .. tostring(ctx.cancelled())
+          end
+        end)
+        if _G.bg_cancel_handle == nil then return "spawn-error" end
+        return "spawned"
+      elseif command == "cancel" then
+        local ok1, err1 = pcall(function()
+          _G.bg_cancel_handle:cancel()
+        end)
+        local ok2, err2 = pcall(function()
+          _G.bg_cancel_handle:cancel()
+        end)
+        if not ok1 or not ok2 then
+          return "cancel-error:" .. tostring(err1) .. ":" .. tostring(err2)
+        end
+        return "cancelled"
+      elseif command == "state" then
+        return _G.bg_cancel_state or "missing"
+      end
+      return "unknown"
+    end)
+  )");
+  auto module = std::make_shared<CallLuaModule>();
+  PluginHost host(options_for(tree, {module}));
+  auto loaded = host.load_all();
+  ASSERT_TRUE(loaded.ok()) << (loaded.ok() ? "" : loaded.error().message);
+  auto state = module->state_for("demo-id");
+  ASSERT_NE(state, nullptr);
+
+  EXPECT_EQ(invoke_string_command(state, "spawn"), "spawned");
+  ASSERT_TRUE(wait_for_awaitable(module, "demo-id", 0));
+  EXPECT_EQ(invoke_string_command(state, "cancel"), "cancelled");
+
+  std::string result = "pending";
+  for (int i = 0; i < 100 && result != "cancelled"; ++i) {
+    result = invoke_string_command(state, "state");
+  }
+  EXPECT_EQ(result, "cancelled");
+
+  auto awaitable = module->awaitable_for("demo-id", 0);
+  ASSERT_NE(awaitable, nullptr);
+  EXPECT_TRUE(awaitable->cancelled());
+  EXPECT_EQ(awaitable->cancels(), 1);
+  host.close();
+}
+
+TEST(PluginHostTest, BackgroundCoroutineLimitIs32) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", R"(
+    host.set_callback(function()
+      local created = 0
+      for i = 1, 32 do
+        local co = host.coroutine.spawn(function()
+          host.wait_on_slot()
+        end)
+        if co ~= nil then created = created + 1 end
+      end
+      local extra, err = host.coroutine.spawn(function() end)
+      return created, tostring(extra == nil),
+             tostring(err and err.code),
+             tostring(err and err.retryable),
+             tostring(err and err.message)
+    end)
+  )");
+  auto module = std::make_shared<CallLuaModule>();
+  PluginHost host(options_for(tree, {module}));
+  auto loaded = host.load_all();
+  ASSERT_TRUE(loaded.ok()) << (loaded.ok() ? "" : loaded.error().message);
+  auto state = module->state_for("demo-id");
+  ASSERT_NE(state, nullptr);
+
+  std::int64_t created = -1;
+  std::string extra_nil;
+  std::string code;
+  std::string retryable;
+  std::string message;
+  std::string error;
+  const auto status = invoke_callback(
+      state, {}, 0,
+      [&](sol::state_view lua, int count, std::string &read_error) {
+        if (count < 5) {
+          read_error = "expected at least 5 results";
+          return false;
+        }
+        auto L = lua.lua_state();
+        created = sol::stack::get<std::int64_t>(L, 1);
+        extra_nil = sol::stack::get<std::string>(L, 2);
+        code = sol::stack::get<std::string>(L, 3);
+        retryable = sol::stack::get<std::string>(L, 4);
+        message = sol::stack::get<std::string>(L, 5);
+        return true;
+      },
+      {}, error);
+  host.close();
+
+  EXPECT_EQ(status, musicd::plugin::LuaCallStatus::Ok) << error;
+  EXPECT_EQ(created, 32);
+  EXPECT_EQ(extra_nil, "true");
+  EXPECT_EQ(code, "provider_unavailable");
+  EXPECT_EQ(retryable, "true");
+  EXPECT_NE(message.find("上限 32"), std::string::npos) << message;
+}
+
+TEST(PluginHostTest, BackgroundCoroutineUnhandledErrorIsLogged) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", R"(
+    host.set_callback(function(command)
+      if command == "spawn" then
+        local co, err = host.coroutine.spawn(function()
+          error("background boom marker")
+        end)
+        if co == nil then
+          return "spawn-error:" .. tostring(err and err.code)
+        end
+        return "spawned"
+      elseif command == "after" then
+        return "after"
+      end
+      return "unknown"
+    end)
+  )");
+  auto module = std::make_shared<CallLuaModule>();
+  PluginHost host(options_for(tree, {module}));
+  auto loaded = host.load_all();
+  ASSERT_TRUE(loaded.ok()) << (loaded.ok() ? "" : loaded.error().message);
+  auto state = module->state_for("demo-id");
+  ASSERT_NE(state, nullptr);
+
+  std::ostringstream captured;
+  auto *old_buffer = std::cerr.rdbuf(captured.rdbuf());
+  musicd::plugin::LuaCallStatus spawn_status =
+      musicd::plugin::LuaCallStatus::Ok;
+  musicd::plugin::LuaCallStatus after_status =
+      musicd::plugin::LuaCallStatus::Ok;
+  std::string spawn_error;
+  std::string after_error;
+  const std::string spawned = invoke_string_command(
+      state, "spawn", &spawn_status, &spawn_error);
+  const std::string after = invoke_string_command(
+      state, "after", &after_status, &after_error);
+  std::cerr.rdbuf(old_buffer);
+  const std::string log_text = captured.str();
+  host.close();
+
+  EXPECT_EQ(spawn_status, musicd::plugin::LuaCallStatus::Ok) << spawn_error;
+  EXPECT_EQ(after_status, musicd::plugin::LuaCallStatus::Ok) << after_error;
+  EXPECT_EQ(spawned, "spawned");
+  EXPECT_EQ(after, "after");
+  EXPECT_NE(log_text.find("[plugin:demo-id] [error] 后台协程异常:"),
+            std::string::npos) << log_text;
+  EXPECT_NE(log_text.find("background boom marker"), std::string::npos)
+      << log_text;
+}
+
+TEST(PluginHostTest, PluginCloseCancelsBackgroundCoroutines) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", R"(
+    host.set_callback(function(command)
+      if command == "spawn" then
+        local co = host.coroutine.spawn(function(ctx)
+          host.wait_on_slot()
+        end)
+        if co == nil then return "spawn-error" end
+        return "spawned"
+      end
+      return "unknown"
+    end)
+  )");
+  auto module = std::make_shared<CallLuaModule>();
+  PluginHost host(options_for(tree, {module}));
+  auto loaded = host.load_all();
+  ASSERT_TRUE(loaded.ok()) << (loaded.ok() ? "" : loaded.error().message);
+  auto state = module->state_for("demo-id");
+  ASSERT_NE(state, nullptr);
+
+  EXPECT_EQ(invoke_string_command(state, "spawn"), "spawned");
+  ASSERT_TRUE(wait_for_awaitable(module, "demo-id", 0));
+  auto awaitable = module->awaitable_for("demo-id", 0);
+  ASSERT_NE(awaitable, nullptr);
+  host.close();
+  EXPECT_TRUE(awaitable->cancelled());
 }

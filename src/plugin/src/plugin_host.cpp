@@ -489,7 +489,39 @@ sol::table create_host_table(sol::state_view view, const std::string &plugin_id,
     return out;
   };
   host["json"] = json;
-  inject_byte_io(view, std::move(executor), host);
+
+  sol::table coroutine = view.create_table();
+  coroutine["spawn"] = [executor](sol::this_state ts,
+                                  sol::variadic_args args)
+      -> sol::variadic_results {
+    lua_State *state = ts.lua_state();
+    sol::state_view lua_view(state);
+    sol::variadic_results out;
+    if (args.size() != 1) {
+      out.push_back(sol::object(state, sol::lua_nil));
+      out.push_back(
+          sol::make_object(state, "host.coroutine.spawn 需要一个函数参数"));
+      return out;
+    }
+    sol::object handle;
+    std::string code;
+    std::string message;
+    if (!executor->spawn_background(lua_view, args[0], handle, code,
+                                    message)) {
+      sol::table error = lua_view.create_table(0, 3);
+      error["code"] = code;
+      error["message"] = message;
+      error["retryable"] = code == "provider_unavailable";
+      out.push_back(sol::object(state, sol::lua_nil));
+      out.push_back(error);
+      return out;
+    }
+    out.push_back(handle);
+    return out;
+  };
+  host["coroutine"] = coroutine;
+
+  inject_byte_io(view, executor, host);
 
   // core 枚举由宿主直接注入；media 枚举由 MediaLibraryModule::install 合并。
   sol::stack::push(view, host);
@@ -516,6 +548,11 @@ struct LuaCall {
   bool done = false;
   LuaCallStatus status = LuaCallStatus::Error;
   std::string error;
+};
+
+// 后台协程的取消标记与句柄共享；cancel() 可重复调用。
+struct BackgroundToken {
+  std::atomic<bool> cancelled{false};
 };
 
 // runner 线程与其它线程共享的状态。扩展模块只通过 Executor 投递任务，
@@ -577,6 +614,10 @@ public:
   void track(std::shared_ptr<PluginAwaitable> awaitable) override;
 
   void bind_coroutine_cleanup(std::function<void()> cleanup) override;
+
+  bool spawn_background(sol::state_view origin, sol::object fn,
+                        sol::object &handle, std::string &error_code,
+                        std::string &error_message) override;
 
   int await(std::shared_ptr<PluginAwaitable> awaitable) override;
 
@@ -676,9 +717,11 @@ private:
     bool done = false;
     bool failed = false;
     bool queued = false;
+    bool background = false;
     int initial_args = 0;
     int result_count = 0;
     std::string error;
+    std::shared_ptr<BackgroundToken> background_token;
     std::shared_ptr<PluginAwaitable> waiting;
     std::vector<std::shared_ptr<PluginAwaitable>> tracked;
     std::vector<std::function<void()>> cleanups;
@@ -724,6 +767,96 @@ private:
     current_->cleanups.push_back(std::move(cleanup));
   }
 
+  bool in_runtime_coroutine() const noexcept {
+    return current_ != nullptr && !current_->done &&
+           (current_->lua_call != nullptr || current_->background);
+  }
+
+  std::size_t active_background_count() const noexcept {
+    std::size_t count = 0;
+    for (const auto &call : coroutines_) {
+      if (call && call->background && !call->done) {
+        ++count;
+      }
+    }
+    return count;
+  }
+
+  // Executor::spawn_background 的落点。只允许 runner 线程调用。
+  bool spawn_background(sol::state_view origin, sol::object fn,
+                        sol::object &handle, std::string &error_code,
+                        std::string &error_message) {
+    if (!in_runtime_coroutine()) {
+      error_code = "invalid_state";
+      error_message = "host.coroutine.spawn 只能在插件运行期调用";
+      return false;
+    }
+    if (fn.get_type() != sol::type::function) {
+      error_code = "invalid_request";
+      error_message = "host.coroutine.spawn 需要一个函数参数";
+      return false;
+    }
+    if (active_background_count() >= 32) {
+      error_code = "provider_unavailable";
+      error_message = "后台协程数量已达上限 32";
+      return false;
+    }
+
+    auto token = std::make_shared<BackgroundToken>();
+    Coroutine *call = new_coroutine();
+    call->background = true;
+    call->background_token = token;
+
+    sol::state_view co_view(call->co);
+    sol::table ctx = co_view.create_table();
+    ctx.set_function("cancelled", [token]() {
+      return token->cancelled.load(std::memory_order_acquire);
+    });
+    sol::stack::push(call->co, fn);
+    sol::stack::push(call->co, ctx);
+    call->initial_args = 1;
+
+    sol::table cancel_handle = origin.create_table();
+    auto state = executor_state_;
+    cancel_handle.set_function("cancel",
+                               [state, token](sol::variadic_args) {
+      token->cancelled.store(true, std::memory_order_release);
+      Runner *runner =
+          state->runner.load(std::memory_order_acquire);
+      if (runner != nullptr) {
+        runner->cancel_background(token);
+      }
+    });
+    handle = cancel_handle;
+    call->queued = true;
+    runnable_.push_back(call);
+    return true;
+  }
+
+  void cancel_background(const std::shared_ptr<BackgroundToken> &token) {
+    if (!token) {
+      return;
+    }
+    token->cancelled.store(true, std::memory_order_release);
+    for (auto &owned : coroutines_) {
+      Coroutine &call = *owned;
+      if (!call.background || call.background_token != token || call.done) {
+        continue;
+      }
+      if (!call.started) {
+        call.done = true;
+        call.queued = false;
+        finish_coroutine(call);
+        continue;
+      }
+      cancel_waiting(call);
+      if (call.waiting && call.waiting->ready() && !call.queued) {
+        call.queued = true;
+        runnable_.push_back(&call);
+      }
+    }
+  }
+
   // Executor::await 的落点。只允许 runner 线程、当前调用的 Lua C 函数内调用。
   // luaL_error 需要长跳回当前 Lua 调用栈，lua_yield 是协程调度原语，
   // sol2 没有等价封装，保留原始调用。
@@ -740,6 +873,13 @@ private:
     }
     if (current_->waiting) {
       return luaL_error(current_->co, "同一协程只能有一个正在等待的对象");
+    }
+    if (current_->background && current_->background_token &&
+        current_->background_token->cancelled.load(
+            std::memory_order_acquire)) {
+      current_->tracked.push_back(std::move(awaitable));
+      current_->tracked.back()->cancel();
+      return luaL_error(current_->co, "后台协程已取消");
     }
     // 被动取消：已经等待完成一次后，调用方若已放弃，不再挂起新的等待。
     // 正在等待的那一次仍会收到真实结果，脚本有机会检查 ctx.cancelled()。
@@ -893,6 +1033,13 @@ private:
     }
 
     if (call.done) {
+      if (call.background && call.failed &&
+          !(call.background_token &&
+            call.background_token->cancelled.load(
+                std::memory_order_acquire))) {
+        std::cerr << "[plugin:" << spec_.id
+                  << "] [error] 后台协程异常: " << call.error << "\n";
+      }
       finish_coroutine(call);
       if (call.lua_call) {
         finalize_call(call);
@@ -984,7 +1131,7 @@ private:
         resume_coroutine(*next);
         continue;
       }
-      if (active_calls_.empty()) {
+      if (active_calls_.empty() && active_background_count() == 0) {
         return true;
       }
       if (command_pending()) {
@@ -1000,8 +1147,9 @@ private:
               !executor_state_->inbox.empty()) {
             return true;
           }
-          for (Coroutine *call : active_calls_) {
-            if (call->waiting && call->waiting->ready()) {
+          for (const auto &call : coroutines_) {
+            if (call && !call->done && call->waiting &&
+                call->waiting->ready()) {
               return true;
             }
           }
@@ -1017,6 +1165,27 @@ private:
   bool command_pending() const {
     std::lock_guard<std::mutex> lock(executor_state_->mutex);
     return command_ != Command::None;
+  }
+
+  // 关闭时强制取消所有后台协程，不再恢复执行。
+  void stop_background_coroutines() noexcept {
+    for (auto &owned : coroutines_) {
+      Coroutine &call = *owned;
+      if (!call.background || call.done) {
+        continue;
+      }
+      if (call.background_token) {
+        call.background_token->cancelled.store(true,
+                                               std::memory_order_release);
+      }
+      cancel_waiting(call);
+      if (call.co != nullptr) {
+        lua_settop(call.co, 0);
+      }
+      call.done = true;
+      call.queued = false;
+      finish_coroutine(call);
+    }
   }
 
   // 关闭前排空所有活动调用：取消等待、清栈并让调用线程拿到 Stopped。
@@ -1392,6 +1561,7 @@ private:
     // 因此只关 alive，finished 留到 cleanup_lua。
     executor_state_->alive.store(false, std::memory_order_relaxed);
     stop_active_calls();
+    stop_background_coroutines();
     run_close_script();
     {
       // ctx 持有 sol2 引用，必须在 cleanup_lua 关闭 lua_State 前销毁。
@@ -1532,6 +1702,19 @@ void Executor::bind_coroutine_cleanup(std::function<void()> cleanup) {
     return;
   }
   runner->bind_coroutine_cleanup(std::move(cleanup));
+}
+
+bool Executor::spawn_background(sol::state_view origin, sol::object fn,
+                                sol::object &handle, std::string &error_code,
+                                std::string &error_message) {
+  Runner *runner = state_->runner.load(std::memory_order_acquire);
+  if (runner == nullptr) {
+    error_code = "invalid_state";
+    error_message = "插件已关闭";
+    return false;
+  }
+  return runner->spawn_background(origin, fn, handle, error_code,
+                                  error_message);
 }
 
 int Executor::await(std::shared_ptr<PluginAwaitable> awaitable) {
