@@ -10,7 +10,7 @@
 #include "io/byte_io.h"
 #include "media/metadata.h"
 #include "media/source_ref.h"
-#include "providers/netease/lyric_parser.h"
+#include "media/lyric_parser.h"
 
 #include <algorithm>
 #include <cctype>
@@ -30,7 +30,7 @@
 namespace media_library {
 namespace {
 
-// 搜索游标就是聚合流里的十进制偏移，与网易云库同一约定；空/非法一律当 0。
+// 搜索游标就是聚合流里的十进制偏移；空/非法一律当 0。
 int search_offset(const std::optional<std::string> &cursor) {
   if (!cursor.has_value() || cursor->empty()) {
     return 0;

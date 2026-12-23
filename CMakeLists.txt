@@ -184,6 +184,7 @@ musicd_component(media media
   ./src/media/src/lyrics_ttml.cpp
   ./src/media/src/amll_ttml.cpp
   ./src/media/src/library_priority.cpp
+  ./src/media/src/lyric_parser.cpp
 )
 target_link_libraries(media
   PUBLIC musicd::core musicd::io TagLib::tag
