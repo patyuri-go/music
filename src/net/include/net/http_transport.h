@@ -36,7 +36,7 @@ using CancelHook = musicd::CancelHook;
 
 // 一次性请求的 seam：只抽象 request，不抽象流式 GET。
 //
-// 存在的理由是可替换、需要 fake：网易云客户端测试可以注入一个返回固定
+// 存在的理由是可替换、需要 fake：传输注入测试可以注入一个返回固定
 // 响应的实现，而不必起本地 HTTP 服务。`openStream` 是具体传输实现，
 // 没有 fake 需求，因此不虚拟化。
 class HttpTransport {

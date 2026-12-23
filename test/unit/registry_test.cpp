@@ -81,7 +81,7 @@ TEST(RegistryTest, AddThenFindReturnsRegistration) {
 
   LibraryRegistration registration = registrationFor("lib-a");
   registration.display_name = "Library A";
-  registration.platform = PlatformKind::NetEase;
+  registration.platform = PlatformKind::Lua;
   registration.enabled = false;
   ASSERT_TRUE(registry->add(library, registration).ok());
 
@@ -89,7 +89,7 @@ TEST(RegistryTest, AddThenFindReturnsRegistration) {
   ASSERT_TRUE(found.has_value());
   EXPECT_EQ(found->library_id, "lib-a");
   EXPECT_EQ(found->display_name, "Library A");
-  EXPECT_EQ(found->platform, PlatformKind::NetEase);
+  EXPECT_EQ(found->platform, PlatformKind::Lua);
   EXPECT_FALSE(found->enabled);
 }
 

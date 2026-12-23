@@ -41,9 +41,7 @@ std::string base_config(const std::string &library_priority,
   return R"({
   "libraries": [
     {"type": "local", "id": "local-main", "display_name": "本地音乐")" +
-         extra_local_fields + R"(},
-    {"type": "netease", "id": "netease-main", "display_name": "网易云",
-     "enabled": false}
+         extra_local_fields + R"(}
   ],
   "library_priority": )" +
          library_priority + "\n}\n";
@@ -63,7 +61,7 @@ TEST(ConfigPriorityTest, LoadsObjectFormat) {
   TempDir dir;
   const std::string file = load_text(
       dir, base_config(R"({
-        "metadata": {"local-main": 10, "netease-main": 20},
+        "metadata": {"local-main": 10},
         "search": {"local-main": 0}
       })"));
 
@@ -71,7 +69,6 @@ TEST(ConfigPriorityTest, LoadsObjectFormat) {
   ASSERT_EQ(loaded.library_priority.size(), 2u);
   ASSERT_EQ(loaded.library_priority.count("metadata"), 1u);
   EXPECT_EQ(loaded.library_priority.at("metadata").at("local-main"), 10);
-  EXPECT_EQ(loaded.library_priority.at("metadata").at("netease-main"), 20);
   EXPECT_EQ(loaded.library_priority.at("search").at("local-main"), 0);
 }
 
@@ -93,7 +90,7 @@ TEST(ConfigPriorityTest, IgnoresLegacyLibraryPriorityField) {
                        R"(, "priority": 99)"));
 
   const config::Config &loaded = config::load(file);
-  ASSERT_EQ(loaded.libraries.size(), 2u);
+  ASSERT_EQ(loaded.libraries.size(), 1u);
   EXPECT_EQ(loaded.library_priority.at("metadata").at("local-main"), 10);
 }
 
@@ -136,12 +133,25 @@ TEST(ConfigPriorityTest, RejectsMissingLibraryReference) {
   EXPECT_THROW(config::load(file), std::runtime_error);
 }
 
-TEST(ConfigPriorityTest, AllowsReferenceToDisabledLibrary) {
+TEST(ConfigPriorityTest, IgnoresPriorityReferenceToIgnoredLibraryType) {
   TempDir dir;
-  const std::string file = load_text(
-      dir, base_config(R"({"lyrics": {"netease-main": 5}})"));
+  const std::string file = load_text(dir, R"({
+  "libraries": [
+    {"type": "local", "id": "local-main", "display_name": "本地音乐"},
+    {"type": "legacy", "id": "legacy-main", "display_name": "Legacy",
+     "enabled": true}
+  ],
+  "library_priority": {
+    "metadata": {"local-main": 10, "legacy-main": 5},
+    "lyrics": {"legacy-main": 5}
+  }
+})");
 
   const config::Config &loaded = config::load(file);
-  EXPECT_EQ(loaded.library_priority.at("lyrics").at("netease-main"), 5);
-  EXPECT_FALSE(loaded.libraries[1].enabled);
+  ASSERT_EQ(loaded.libraries.size(), 1u);
+  EXPECT_EQ(loaded.libraries[0].id, "local-main");
+  ASSERT_EQ(loaded.library_priority.size(), 1u);
+  ASSERT_EQ(loaded.library_priority.count("metadata"), 1u);
+  ASSERT_EQ(loaded.library_priority.at("metadata").size(), 1u);
+  EXPECT_EQ(loaded.library_priority.at("metadata").at("local-main"), 10);
 }

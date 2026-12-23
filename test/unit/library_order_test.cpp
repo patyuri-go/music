@@ -55,40 +55,40 @@ void add(const std::shared_ptr<LibraryRegistry> &registry, const std::string &id
 TEST(LibraryOrderResolverTest, UsesExplicitNumbersAscending) {
   auto registry = make_library_registry();
   add(registry, "local-main", PlatformKind::Local);
-  add(registry, "netease-main", PlatformKind::NetEase);
+  add(registry, "remote-main", PlatformKind::Other);
   add(registry, "plugin-a", PlatformKind::Lua);
 
   auto priorities = std::make_shared<LibraryPriorityTable>();
   priorities->replace_config(
-      {{"metadata", {{"plugin-a", 5}, {"netease-main", 10}}}});
+      {{"metadata", {{"plugin-a", 5}, {"remote-main", 10}}}});
   auto order = make_library_order_resolver(registry, priorities);
 
   EXPECT_EQ(order->order("metadata"),
-            std::vector<std::string>({"plugin-a", "netease-main",
+            std::vector<std::string>({"plugin-a", "remote-main",
                                       "local-main"}));
 }
 
 TEST(LibraryOrderResolverTest, SameNumberFallsBackToBuiltinOrder) {
   auto registry = make_library_registry();
   add(registry, "local-main", PlatformKind::Local);
-  add(registry, "netease-main", PlatformKind::NetEase);
+  add(registry, "remote-main", PlatformKind::Other);
   add(registry, "plugin-a", PlatformKind::Lua);
 
   auto priorities = std::make_shared<LibraryPriorityTable>();
   priorities->replace_config(
       {{"metadata",
-        {{"local-main", 5}, {"netease-main", 5}, {"plugin-a", 5}}}});
+        {{"local-main", 5}, {"remote-main", 5}, {"plugin-a", 5}}}});
   auto order = make_library_order_resolver(registry, priorities);
 
   EXPECT_EQ(order->order("metadata"),
-            std::vector<std::string>({"local-main", "netease-main",
+            std::vector<std::string>({"local-main", "remote-main",
                                       "plugin-a"}));
 }
 
 TEST(LibraryOrderResolverTest, UnsetLibrariesFollowNumberedOnes) {
   auto registry = make_library_registry();
   add(registry, "local-main", PlatformKind::Local);
-  add(registry, "netease-main", PlatformKind::NetEase);
+  add(registry, "remote-main", PlatformKind::Other);
   add(registry, "plugin-a", PlatformKind::Lua);
 
   auto priorities = std::make_shared<LibraryPriorityTable>();
@@ -97,14 +97,14 @@ TEST(LibraryOrderResolverTest, UnsetLibrariesFollowNumberedOnes) {
 
   EXPECT_EQ(order->order("metadata"),
             std::vector<std::string>({"plugin-a", "local-main",
-                                      "netease-main"}));
+                                      "remote-main"}));
 }
 
 TEST(LibraryOrderResolverTest, NoNumbersUsesHealthThenLocalThenRegistration) {
   auto registry = make_library_registry();
   add(registry, "other-main", PlatformKind::Other);
   add(registry, "local-main", PlatformKind::Local);
-  add(registry, "netease-main", PlatformKind::NetEase,
+  add(registry, "remote-main", PlatformKind::Other,
       HealthState::Unavailable);
   add(registry, "local-b", PlatformKind::Local);
 
@@ -113,31 +113,31 @@ TEST(LibraryOrderResolverTest, NoNumbersUsesHealthThenLocalThenRegistration) {
 
   EXPECT_EQ(order->order("stream"),
             std::vector<std::string>({"local-main", "local-b", "other-main",
-                                      "netease-main"}));
+                                      "remote-main"}));
 }
 
 TEST(LibraryOrderResolverTest, SearchTiersGroupSameNumber) {
   auto registry = make_library_registry();
   add(registry, "local-main", PlatformKind::Local);
-  add(registry, "netease-main", PlatformKind::NetEase);
+  add(registry, "remote-main", PlatformKind::Other);
   add(registry, "plugin-a", PlatformKind::Lua);
 
   auto priorities = std::make_shared<LibraryPriorityTable>();
   priorities->replace_config(
-      {{"search", {{"local-main", 10}, {"netease-main", 10},
+      {{"search", {{"local-main", 10}, {"remote-main", 10},
                    {"plugin-a", 20}}}});
   auto order = make_library_order_resolver(registry, priorities);
 
   const std::vector<std::vector<std::string>> tiers = order->search_tiers();
   ASSERT_EQ(tiers.size(), 2u);
-  EXPECT_EQ(tiers[0], std::vector<std::string>({"local-main", "netease-main"}));
+  EXPECT_EQ(tiers[0], std::vector<std::string>({"local-main", "remote-main"}));
   EXPECT_EQ(tiers[1], std::vector<std::string>({"plugin-a"}));
 }
 
 TEST(LibraryOrderResolverTest, SearchUnsetEachGetsOwnTierAfterNumbered) {
   auto registry = make_library_registry();
   add(registry, "local-main", PlatformKind::Local);
-  add(registry, "netease-main", PlatformKind::NetEase);
+  add(registry, "remote-main", PlatformKind::Other);
   add(registry, "plugin-a", PlatformKind::Lua);
 
   auto priorities = std::make_shared<LibraryPriorityTable>();
@@ -148,13 +148,13 @@ TEST(LibraryOrderResolverTest, SearchUnsetEachGetsOwnTierAfterNumbered) {
   ASSERT_EQ(tiers.size(), 3u);
   EXPECT_EQ(tiers[0], std::vector<std::string>({"plugin-a"}));
   EXPECT_EQ(tiers[1], std::vector<std::string>({"local-main"}));
-  EXPECT_EQ(tiers[2], std::vector<std::string>({"netease-main"}));
+  EXPECT_EQ(tiers[2], std::vector<std::string>({"remote-main"}));
 }
 
 TEST(LibraryOrderResolverTest, SearchWithoutNumbersUsesFallbackTiers) {
   auto registry = make_library_registry();
   add(registry, "local-main", PlatformKind::Local);
-  add(registry, "netease-main", PlatformKind::NetEase);
+  add(registry, "remote-main", PlatformKind::Other);
 
   auto order = make_library_order_resolver(
       registry, std::make_shared<LibraryPriorityTable>());
@@ -162,7 +162,7 @@ TEST(LibraryOrderResolverTest, SearchWithoutNumbersUsesFallbackTiers) {
   const std::vector<std::vector<std::string>> tiers = order->search_tiers();
   ASSERT_EQ(tiers.size(), 2u);
   EXPECT_EQ(tiers[0], std::vector<std::string>({"local-main"}));
-  EXPECT_EQ(tiers[1], std::vector<std::string>({"netease-main"}));
+  EXPECT_EQ(tiers[1], std::vector<std::string>({"remote-main"}));
 }
 
 TEST(ConfigPriorityRuntimeTest, SuccessfulApplySyncsRuntimeTable) {

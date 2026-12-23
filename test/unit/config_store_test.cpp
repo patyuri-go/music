@@ -31,29 +31,20 @@ config::LibraryConfig make_local(std::string id = "local-main",
                                std::move(options)};
 }
 
-config::LibraryConfig make_netease(std::string id = "netease-main",
-                                   std::string display_name = "网易云音乐",
-                                   bool enabled = true) {
-  config::NeteaseConfig options;
-  options.id = id;
-  options.enabled = enabled;
-  return config::LibraryConfig{std::string("netease"), std::move(id),
-                               std::move(display_name), enabled,
-                               std::move(options)};
-}
-
 config::Config base_config() {
   config::Config config;
   config.libraries = {make_local()};
   return config;
 }
 
-config::Config two_library_config() {
-  config::Config config = base_config();
-  config.libraries.push_back(make_netease());
-  config.library_priority = {
-      {"metadata", {{"local-main", 10}, {"netease-main", 20}}}};
-  return config;
+config::LibraryConfig make_unknown(std::string type = "legacy",
+                                   std::string id = "legacy-main",
+                                   bool enabled = true) {
+  config::LocalLibraryConfig options;
+  options.id = id;
+  return config::LibraryConfig{std::move(type), std::move(id),
+                               std::string("Legacy"), enabled,
+                               std::move(options)};
 }
 
 } // namespace
@@ -116,10 +107,29 @@ TEST(ConfigStoreTest, InvalidPlaylistConfigDoesNotChangeStore) {
   EXPECT_EQ(store.playlist->playlist_cache().workers, 2u);
 }
 
-TEST(ConfigStoreTest, LibrariesApplyPrunesPriority) {
-  auto store = config::make_config_store(two_library_config());
+TEST(ConfigStoreTest, UnknownLibraryTypesAreIgnoredOnConstruction) {
+  config::Config initial = base_config();
+  initial.libraries.push_back(make_unknown());
+  initial.library_priority = {
+      {"metadata", {{"local-main", 10}, {"legacy-main", 20}}},
+      {"lyrics", {{"legacy-main", 5}}}};
 
-  config::LibrariesConfig next = {make_local("local-main")};
+  auto store = config::make_config_store(std::move(initial));
+  auto snapshot = store.reader->snapshot();
+  ASSERT_EQ(snapshot->libraries.size(), 1u);
+  EXPECT_EQ(snapshot->libraries[0].id, "local-main");
+  ASSERT_EQ(snapshot->library_priority.size(), 1u);
+  ASSERT_EQ(snapshot->library_priority.count("metadata"), 1u);
+  ASSERT_EQ(snapshot->library_priority.at("metadata").size(), 1u);
+  EXPECT_EQ(snapshot->library_priority.at("metadata").at("local-main"), 10);
+}
+
+TEST(ConfigStoreTest, LibrariesApplyPrunesPriority) {
+  config::Config initial = base_config();
+  initial.library_priority = {{"metadata", {{"local-main", 10}}}};
+  auto store = config::make_config_store(std::move(initial));
+
+  config::LibrariesConfig next = {make_local("local-main"), make_unknown()};
   ASSERT_TRUE(store.libraries->apply(next).ok());
 
   auto snapshot = store.reader->snapshot();
@@ -130,8 +140,23 @@ TEST(ConfigStoreTest, LibrariesApplyPrunesPriority) {
   EXPECT_EQ(snapshot->library_priority.at("metadata").at("local-main"), 10);
 }
 
+TEST(ConfigStoreTest, LibrariesApplyPrunesRemovedLibraryPriority) {
+  config::Config initial = base_config();
+  initial.library_priority = {{"metadata", {{"local-main", 10}}}};
+  auto store = config::make_config_store(std::move(initial));
+
+  config::LibrariesConfig next = {make_local("local-main", "本地音乐 2")};
+  ASSERT_TRUE(store.libraries->apply(next).ok());
+
+  auto snapshot = store.reader->snapshot();
+  ASSERT_EQ(snapshot->libraries.size(), 1u);
+  EXPECT_EQ(snapshot->library_priority.at("metadata").at("local-main"), 10);
+}
+
 TEST(ConfigStoreTest, PriorityRejectsUnknownLibrary) {
-  auto store = config::make_config_store(two_library_config());
+  config::Config initial = base_config();
+  initial.library_priority = {{"metadata", {{"local-main", 10}}}};
+  auto store = config::make_config_store(std::move(initial));
 
   config::LibraryPriorityMap next = {{"stream", {{"missing", 5}}}};
   auto status = store.priority->apply(next);
@@ -139,11 +164,11 @@ TEST(ConfigStoreTest, PriorityRejectsUnknownLibrary) {
   ASSERT_FALSE(status.ok());
   EXPECT_EQ(status.error().code, musicd::ErrorCode::InvalidRequest);
   ASSERT_EQ(store.priority->library_priority().size(), 1u);
-  ASSERT_EQ(store.priority->library_priority().at("metadata").size(), 2u);
+  ASSERT_EQ(store.priority->library_priority().at("metadata").size(), 1u);
 }
 
 TEST(ConfigStoreTest, PriorityRejectsUnknownAspectAndOutOfRange) {
-  auto store = config::make_config_store(two_library_config());
+  auto store = config::make_config_store(base_config());
 
   auto status = store.priority->apply({{"bogus", {{"local-main", 1}}}});
   ASSERT_FALSE(status.ok());
@@ -160,24 +185,26 @@ TEST(ConfigStoreTest, PriorityRejectsUnknownAspectAndOutOfRange) {
 }
 
 TEST(ConfigStoreTest, PriorityApplyReplacesOnlyPriority) {
-  auto store = config::make_config_store(two_library_config());
+  config::Config initial = base_config();
+  initial.library_priority = {{"metadata", {{"local-main", 10}}}};
+  auto store = config::make_config_store(std::move(initial));
   auto before = store.reader->snapshot();
 
-  config::LibraryPriorityMap next = {{"stream", {{"netease-main", 30}}}};
+  config::LibraryPriorityMap next = {{"stream", {{"local-main", 30}}}};
   ASSERT_TRUE(store.priority->apply(next).ok());
 
   auto after = store.reader->snapshot();
   ASSERT_EQ(after->library_priority.size(), 1u);
   ASSERT_EQ(after->library_priority.count("stream"), 1u);
-  EXPECT_EQ(after->library_priority.at("stream").at("netease-main"), 30);
-  EXPECT_EQ(after->libraries.size(), 2u);
+  EXPECT_EQ(after->library_priority.at("stream").at("local-main"), 30);
+  EXPECT_EQ(after->libraries.size(), 1u);
   ASSERT_EQ(before->library_priority.count("metadata"), 1u);
 }
 
 TEST(ConfigStoreTest, ObserverReceivesSuccessfulApplyOnly) {
   std::vector<config::LibraryPriorityMap> observed;
   auto store = config::make_config_store(
-      two_library_config(), nullptr,
+      base_config(), nullptr,
       [&observed](const config::Config &next) {
         observed.push_back(next.library_priority);
       });
@@ -192,6 +219,23 @@ TEST(ConfigStoreTest, ObserverReceivesSuccessfulApplyOnly) {
                    ->apply({{"search", {{"ghost", 1}}}})
                    .ok());
   EXPECT_EQ(observed.size(), 1u);
+}
+
+TEST(ConfigStoreTest, WholeConfigApplyFiltersUnknownLibraryTypes) {
+  auto store = config::make_config_store(base_config());
+
+  config::Config next = base_config();
+  next.libraries.push_back(make_unknown());
+  next.library_priority = {
+      {"metadata", {{"local-main", 10}, {"legacy-main", 20}}}};
+
+  ASSERT_TRUE(store.writer->apply(std::move(next)).ok());
+  auto after = store.reader->snapshot();
+  ASSERT_EQ(after->libraries.size(), 1u);
+  EXPECT_EQ(after->libraries[0].id, "local-main");
+  ASSERT_EQ(after->library_priority.size(), 1u);
+  ASSERT_EQ(after->library_priority.at("metadata").size(), 1u);
+  EXPECT_EQ(after->library_priority.at("metadata").at("local-main"), 10);
 }
 
 TEST(ConfigStoreTest, WholeConfigApplyReplacesSectionsAndKeepsOldSnapshot) {
@@ -260,100 +304,4 @@ TEST(ConfigStoreTest, ConcurrentSnapshotAndApply) {
     reader.join();
   }
   EXPECT_FALSE(failed.load());
-}
-
-namespace {
-
-class RecordingPersister final : public config::IConfigPersister {
-public:
-  musicd::Status save(std::shared_ptr<const config::Config> config) override {
-    ++calls;
-    last = std::move(config);
-    return musicd::Status::success();
-  }
-
-  int calls = 0;
-  std::shared_ptr<const config::Config> last;
-};
-
-} // namespace
-
-TEST(NeteaseConfigTest, GetTargetsEnabledLibrary) {
-  auto store = config::make_config_store(two_library_config());
-
-  auto result = store.netease->get();
-  ASSERT_TRUE(result.ok());
-  EXPECT_EQ(result.value().id, "netease-main");
-  EXPECT_TRUE(result.value().enabled);
-  EXPECT_NE(result.value().options_json.find("\"type\":\"netease\""),
-            std::string::npos);
-}
-
-TEST(NeteaseConfigTest, GetAndSaveReturnNotFoundWithoutEnabledLibrary) {
-  auto store = config::make_config_store(base_config());
-
-  auto got = store.netease->get();
-  ASSERT_FALSE(got.ok());
-  EXPECT_EQ(got.error().code, musicd::ErrorCode::NotFound);
-
-  auto saved = store.netease->save();
-  ASSERT_FALSE(saved.ok());
-  EXPECT_EQ(saved.error().code, musicd::ErrorCode::NotFound);
-}
-
-TEST(NeteaseConfigTest, SaveWithoutPersisterIsUnsupported) {
-  auto store = config::make_config_store(two_library_config());
-  auto saved = store.netease->save();
-  ASSERT_FALSE(saved.ok());
-  EXPECT_EQ(saved.error().code, musicd::ErrorCode::Unsupported);
-}
-
-TEST(NeteaseConfigTest, UpdateChangesCookieAndRegeneratesOptionsJson) {
-  auto persister = std::make_shared<RecordingPersister>();
-  auto store = config::make_config_store(two_library_config(), persister);
-
-  auto changed = store.netease->update(
-      [](config::NeteaseConfig &config) { config.cookie = "MUSIC_U=abc"; });
-  ASSERT_TRUE(changed.ok());
-  EXPECT_TRUE(changed.value());
-  EXPECT_EQ(store.netease->get().value().cookie, "MUSIC_U=abc");
-  EXPECT_NE(store.netease->get().value().options_json.find(
-                "\"cookie\":\"MUSIC_U=abc\""),
-            std::string::npos);
-
-  ASSERT_TRUE(store.netease->save().ok());
-  ASSERT_EQ(persister->calls, 1);
-  ASSERT_NE(persister->last, nullptr);
-  const auto &snapshot = *persister->last;
-  ASSERT_EQ(snapshot.libraries.size(), 2u);
-  const auto &netease = std::get<config::NeteaseConfig>(
-      snapshot.libraries[1].options);
-  EXPECT_EQ(netease.cookie, "MUSIC_U=abc");
-  EXPECT_NE(netease.options_json.find("\"cookie\":\"MUSIC_U=abc\""),
-            std::string::npos);
-}
-
-TEST(NeteaseConfigTest, UpdateWithoutChangeReturnsFalseAndDoesNotSave) {
-  auto persister = std::make_shared<RecordingPersister>();
-  auto store = config::make_config_store(two_library_config(), persister);
-
-  auto changed = store.netease->update([](config::NeteaseConfig &) {});
-  ASSERT_TRUE(changed.ok());
-  EXPECT_FALSE(changed.value());
-  EXPECT_EQ(persister->calls, 0);
-}
-
-TEST(NeteaseConfigTest, UpdateRejectsIdentityChanges) {
-  auto store = config::make_config_store(two_library_config());
-
-  auto changed = store.netease->update(
-      [](config::NeteaseConfig &config) { config.id = "other"; });
-  ASSERT_FALSE(changed.ok());
-  EXPECT_EQ(changed.error().code, musicd::ErrorCode::InvalidRequest);
-
-  changed = store.netease->update(
-      [](config::NeteaseConfig &config) { config.enabled = false; });
-  ASSERT_FALSE(changed.ok());
-  EXPECT_EQ(changed.error().code, musicd::ErrorCode::InvalidRequest);
-  EXPECT_TRUE(store.netease->get().value().enabled);
 }

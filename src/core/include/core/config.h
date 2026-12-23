@@ -8,7 +8,6 @@
 #include <map>
 #include <string>
 #include <string_view>
-#include <variant>
 #include <vector>
 
 namespace config {
@@ -54,34 +53,6 @@ struct LocalLibraryConfig {
   int storage_timeout_ms{5000};
 };
 
-// 网易云音乐（经 api-enhanced 适配）。
-// cookie 是明文凭据：只在这里与请求头发送路径上存在，绝不进日志/错误/响应。
-// id 目前必须是 netease-main：实体引用由 api-enhanced 的常量生成。
-struct NeteaseConfig {
-  std::string id{"netease-main"};
-  bool enabled{false};
-  std::string api_base{"http://127.0.0.1:3000"};
-  std::string cookie;
-  // standard | higher | exhigh | lossless | hires
-  std::string default_level{"exhigh"};
-  // 网易云用户 id，用于列出「我的歌单」；留空则 list_playlists 返回 InvalidRequest。
-  std::string uid;
-  int timeout_ms{8000};
-  // 领域元数据缓存 TTL（毫秒）；<=0 关闭该库的元数据缓存。
-  int metadata_ttl_ms{600000};
-  // 媒体库工厂使用的有效配置块 JSON（已合并环境变量/命令行覆盖）。
-  std::string options_json;
-  // 同时在飞的 HTTP 请求数上限。注意它同时被两层使用：
-  //   * 库级准入（注册表按库操作计数）；
-  //   * 传输层闸门（按真实 HTTP 请求计数）。
-  int max_concurrency{4};
-  // 同一库任意两次 HTTP 请求「发起时刻」的最小间隔；0 表示不限。
-  // 只作用于真实请求：领域元数据缓存命中不会占间隔。
-  int min_request_interval_ms{0};
-  // 可选：透传 realIP，规避地域风控。
-  std::string real_ip;
-};
-
 // Subsonic / Navidrome 兼容门面（供第三方客户端使用）。
 // 独立端口运行，与 Jellyfin 门面平行；不做账号校验。
 struct SubsonicConfig {
@@ -102,8 +73,8 @@ struct SubsonicConfig {
 using LibraryPriorityMap =
     std::map<std::string, std::map<std::string, std::int32_t>>;
 
-// 单个媒体库的配置。type 决定 options 的活动成员：
-// "local" -> LocalLibraryConfig，"netease" -> NeteaseConfig。
+// 单个媒体库的配置。type 决定 options 的语义：
+// "local" -> LocalLibraryConfig；未知 type 在加载/应用时被静默忽略。
 // id 在整份配置内唯一；enabled=false 表示保留配置但不参与运行。
 struct LibraryConfig {
   std::string type;
@@ -111,7 +82,7 @@ struct LibraryConfig {
   // 必填非空；用于界面与日志展示。
   std::string display_name;
   bool enabled{true};
-  std::variant<LocalLibraryConfig, NeteaseConfig> options;
+  LocalLibraryConfig options;
 };
 
 using LibrariesConfig = std::vector<LibraryConfig>;

@@ -4,14 +4,13 @@
 # 每个用例自己的临时目录与临时 SQLite 文件。
 # 后续新增模块测试时，把源文件加到 unit_tests 即可，CTest 会自动发现用例。
 
-# jsoncpp 是网易云客户端的直接依赖；生产构建通过 Drogon 传递拿到它，
+# jsoncpp 是多个模块的直接依赖；生产构建通过 Drogon 传递拿到它，
 # 测试是新的直接消费者，所以在这里显式声明。
 find_package(jsoncpp CONFIG REQUIRED)
 
 add_executable(unit_tests
   ./source_ref_test.cpp
   ./amll_ttml_test.cpp
-  ./netease_client_numeric_test.cpp
   ./json_util_test.cpp
   ./router_test.cpp
   ./registry_test.cpp
@@ -26,13 +25,9 @@ add_executable(unit_tests
   ./stream_cancel_test.cpp
   ./cache_library_test.cpp
   ./artwork_cache_test.cpp
-  ./netease_artwork_cache_test.cpp
-  ./netease_metadata_cache_test.cpp
   ./local_metadata_cache_test.cpp
   ./local_library_writer_test.cpp
   ./storage_reader_test.cpp
-  ./netease_live_test.cpp
-  ./http_transport_injection_test.cpp
   ./http_client_transport_error_test.cpp
   ./metadata_cache_test.cpp
   ./config_store_test.cpp
@@ -40,9 +35,6 @@ add_executable(unit_tests
   ./config_priority_test.cpp
   ./config_plugins_test.cpp
   ./library_order_test.cpp
-  ./cookie_test.cpp
-  ./netease_cookie_test.cpp
-  ./netease_playlist_write_test.cpp
   ./playlist_directory_write_test.cpp
   ./playlist_directory_batch_test.cpp
   ./track_batch_router_test.cpp
@@ -82,8 +74,6 @@ target_link_libraries(unit_tests PRIVATE
   musicd::runtime
   musicd::streaming
   musicd::providers_local
-  musicd::providers_netease
-  musicd::providers_netease_api
   musicd::playlist
   musicd::cache
   musicd::routing

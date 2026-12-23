@@ -77,7 +77,7 @@ int aggregate_error_rank(ErrorCode code) noexcept {
 // 把上游拉穿。
 constexpr int kMaxSearchLimit = 200;
 constexpr int kMaxSearchOffset = 100000;
-// 单次向来源请求的条数。网易云内部会把 limit clamp 到 100。
+// 单次向来源请求的条数。多数来源内部会把 limit clamp 到 100。
 constexpr int kSourcePageSize = 100;
 
 void hash_mix(std::uint64_t &state, std::string_view value) {
@@ -1073,8 +1073,8 @@ Result<AggregatedPage<SearchHit>> Router::search(const SearchQuery &query,
   std::map<std::string, SourceStatus> statuses;
   bool any_success = false;
   bool has_more = false;
-  // 聚合流按 ref 去重：上游深 offset 会重复返回前面的结果（网易云搜索
-  // 实测超过约 256 条后开始整页重复）。去重后的流才是稳定的聚合前缀。
+  // 聚合流按 ref 去重：上游深 offset 可能重复返回前面的结果。
+  // 去重后的流才是稳定的聚合前缀。
   std::unordered_set<std::string> seen_refs;
 
   int remaining_skip = skip;

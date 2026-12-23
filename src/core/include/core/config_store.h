@@ -11,7 +11,7 @@
 namespace config {
 
 // 配置持久化接口。save() 只负责把快照交给实现；磁盘错误由实现异步记录，
-// 不阻塞触发方。没有配置持久化器时，ConfigStore 返回 Unsupported。
+// 不阻塞触发方。
 class IConfigPersister {
 public:
   virtual ~IConfigPersister() = default;
@@ -76,10 +76,9 @@ public:
 //   - apply() 整份替换并先做全量校验，任一项非法返回 InvalidRequest 且
 //     当前配置保持不变；
 //   - 校验规则：
-//       type 非空且受支持（当前为 "local" / "netease"）；
-//       id 非空且在整份列表内唯一；
-//       至少一个库；
-//       端口 1..65535、TTL >= 0、workers/queue >= 1；
+//       type 非空；未知 type 条目静默忽略；
+//       保留的 "local" 条目至少一个；id 非空且在整份列表内唯一；
+//       display_name 非空；TTL >= 0；storage_host/port 合法；
 //   - apply() 只更新配置存储，不重建注册表、不改变运行中的库实例；
 //   - 所有方法线程安全。
 class ILibrariesConfig {
@@ -111,51 +110,27 @@ public:
   virtual musicd::Status apply(const LibraryPriorityMap &next) = 0;
 };
 
-// 网易云库配置的节级视图。目标始终是当前唯一启用的 netease 库；没有启用
-// 的网易云库时 get/update/save 统一返回 NotFound。
-//
-// 契约：
-//   - get() 返回当前配置副本；
-//   - update() 在锁内复制整份配置、应用回调、校验并原子替换。回调不得修改
-//     id / enabled，否则返回 InvalidRequest；返回 true 表示有字段真的变化；
-//   - update() 成功后同步重建该库的 options_json；
-//   - save() 通过注入的 IConfigPersister 持久化当前快照；未注入时返回
-//     Unsupported。save() 不自动调用，由需要持久化的调用方显式触发。
-class INeteaseConfig {
-public:
-  virtual ~INeteaseConfig() = default;
 
-  virtual musicd::Result<NeteaseConfig> get() const = 0;
-
-  virtual musicd::Result<bool>
-  update(std::function<void(NeteaseConfig &)> mutate) = 0;
-
-  virtual musicd::Status save() const = 0;
-};
-
-// 内存配置存储的接口束。六个指针指向同一个底层实现，共享同一份快照；
+// 内存配置存储的接口束。五个指针指向同一个底层实现，共享同一份快照；
 // 调用方按需取用，不要假设它们各自独立。
 //
-// 实现类型对调用方不可见。store 自身不读写 config::get()；持久化通过注入
-// 的 IConfigPersister 完成，适合作为运行期状态由组合根持有。
+// 实现类型对调用方不可见。store 自身不读写 config::get()；持久化由需要
+// 写盘的调用方通过 IConfigPersister 触发。
 struct ConfigStore {
   std::shared_ptr<IConfigReader> reader;
   std::shared_ptr<IConfigWriter> writer;
   std::shared_ptr<IPlaylistConfig> playlist;
   std::shared_ptr<ILibrariesConfig> libraries;
   std::shared_ptr<ILibraryPriorityConfig> priority;
-  std::shared_ptr<INeteaseConfig> netease;
 };
 
-// 配置变更观察回调：只在实际生效的 apply（含节级 apply / 网易云 update）
-// 成功后调用，失败不调用；初始构造不调用。回调在存储锁之外执行，可以安全
-// 地调用 snapshot()。
 using ConfigObserver = std::function<void(const Config &)>;
 
-// 创建内存配置存储。initial.libraries 必须非空，且 libraries /
-// library_priority / playlist_cache 三节必须通过校验；否则抛
-// std::invalid_argument。persister 可为空，此时 netease->save() 返回
-// Unsupported；observer 可为空，表示不观察配置变化。
+// 创建内存配置存储。initial.libraries 至少保留一个已知类型（local）库，
+// 且 libraries / library_priority / playlist_cache 三节必须通过校验；
+// 否则抛 std::invalid_argument。未知库类型会被静默忽略，指向已忽略库的
+// library_priority 条目会被丢弃。persister 参数保留兼容，当前不再使用；
+// observer 可为空，表示不观察配置变化。
 ConfigStore
 make_config_store(Config initial,
                   std::shared_ptr<IConfigPersister> persister = nullptr,

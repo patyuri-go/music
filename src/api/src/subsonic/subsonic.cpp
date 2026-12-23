@@ -63,8 +63,8 @@ constexpr const char *kServerVersion = "0.1.0";
 constexpr int kSearchDefaultCount = 20;
 constexpr int kSearchMaxCount = 100;
 constexpr int kSearchMaxOffset = 100000;
-// getAlbum/getArtist 要完整列表：本地库按 limit 截断，网易云歌手专辑
-// 内部 clamp 到 100 并给 next_cursor，所以这里用大 limit + 游标循环。
+// getAlbum/getArtist 要完整列表：本地库按 limit 截断，远端库可能按页
+// 返回并给出 next_cursor，所以这里用大 limit + 游标循环。
 constexpr int kFetchAllPageSize = 1000000;
 constexpr int kFetchAllMaxPages = 1000;
 
@@ -336,7 +336,7 @@ http_server::ResponsePtr handle_album(const http_server::RequestPtr &req) {
   Json::Value node = album_dto(album.value().value, true);
 
   // song[] 与 songCount / duration 都来自同一批 list_album_tracks。
-  // 本地库给大 limit 会一次返回全部；网易云若还有 next_cursor 就继续跟。
+  // 本地库给大 limit 会一次返回全部；远端库若还有 next_cursor 就继续跟。
   PageRequest page;
   page.limit = kFetchAllPageSize;
   Json::Value songs(Json::arrayValue);
@@ -486,7 +486,7 @@ http_server::ResponsePtr handle_artist_info2(const http_server::RequestPtr &req)
   }
 
   // 不做 Artist/AlbumArtist 转换：描述查询按原始引用类型选候选，
-  // 网易云两种引用都能取到同一位艺术家的简介。
+  // 不同引用类型都能取到同一位艺术家的简介。
   ArtistInfo info;
   media_library::Result<media_library::Sourced<ArtistInfo>> resolved =
       router->resolve_artist_info(*parsed, context_of(req));

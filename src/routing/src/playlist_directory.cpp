@@ -88,7 +88,7 @@ sourced_playlist_page(Page<Playlist> value, const std::string &library_id,
   return output;
 }
 
-// 可作为封面描述符的实体类型；歌单本身也可以（例如网易云歌单封面）。
+// 可作为封面描述符的实体类型；歌单本身也可以。
 bool can_own_artwork(EntityType type) noexcept {
   switch (type) {
   case EntityType::Track:

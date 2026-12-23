@@ -35,7 +35,7 @@ constexpr const char *kSample = R"TTML(<?xml version="1.0" encoding="UTF-8"?>
       <amll:meta key="musicName" value="夜に駆ける" />
       <amll:meta key="artists" value="YOASOBI" />
       <amll:meta key="album" value="THE BOOK" />
-      <amll:meta key="ncmMusicId" value="1409317966" />
+      <amll:meta key="remoteMusicId" value="1409317966" />
       <iTunesMetadata xmlns="http://music.apple.com/lyric-ttml-internal">
         <translations>
           <translation type="subtitle" xml:lang="zh-Hans">
@@ -95,7 +95,7 @@ void expectMetas(const amll::Document &doc) {
   EXPECT_EQ(doc.meta("musicName").value_or(""), "夜に駆ける");
   EXPECT_EQ(doc.meta("artists").value_or(""), "YOASOBI");
   EXPECT_EQ(doc.meta("album").value_or(""), "THE BOOK");
-  EXPECT_EQ(doc.meta("ncmMusicId").value_or(""), "1409317966");
+  EXPECT_EQ(doc.meta("remoteMusicId").value_or(""), "1409317966");
   EXPECT_FALSE(doc.meta("qqMusicId").has_value());
 }
 

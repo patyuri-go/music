@@ -19,7 +19,6 @@
 #include "streaming/stream_http.h"
 #include "streaming/stream_scheduler.h"
 #include "api/v1/v1.h"
-#include "providers/netease/api/ids.h"
 #include "media/metadata.h"
 #include "db/schema.h"
 #include "plugin/crypto/crypto_module.h"
@@ -556,8 +555,7 @@ int main(int argc, char *argv[]) {
     std::cerr << "[fatal] 配置缺少 local 媒体库" << std::endl;
     return 1;
   }
-  const auto &local_options =
-      std::get<config::LocalLibraryConfig>(local_library->options);
+  const auto &local_options = local_library->options;
 
   // 字节出口的运行时参数：音频/封面两个阻塞池 + 超时 + 上游水位。
   // 池必须在 app().run() 之前启动，否则入站请求找不到 worker。
@@ -587,7 +585,7 @@ int main(int argc, char *argv[]) {
             << " timeout_ms=" << cfg.http_api_pool.request_timeout_ms
             << std::endl;
 
-  // 本地库的字节来源：外部存储服务。其余库（网易云等）不走这条链路。
+  // 本地库的字节来源：外部存储服务。
   storage::Options storage_options;
   storage_options.host = local_options.storage_host;
   storage_options.port = local_options.storage_port;
@@ -601,7 +599,7 @@ int main(int argc, char *argv[]) {
             << " timeout_ms=" << storage_options.timeout_ms << std::endl;
 
   // 图片缓存的配置在这里汇总；实际 CacheLibrary 由 MediaRuntime 创建并
-  // 注入 LocalLibrary / NeteaseLibrary。
+  // 注入 LocalLibrary。
   media_library::CacheLibraryOptions cache_options;
   cache_options.enabled = cfg.image_cache.enabled;
   cache_options.directory = cfg.image_cache.dir;
@@ -622,7 +620,6 @@ int main(int argc, char *argv[]) {
   }
   media_library::MediaRuntimeOptions runtime_options =
       std::move(built).value();
-  runtime_options.netease_config = config_store.netease;
   runtime_options.storage = std::move(storage_reader);
   runtime_options.priorities = priority_table;
 

@@ -143,37 +143,16 @@ std::string serialize_library(const LibraryConfig &library, int indent) {
   fields.emplace_back("display_name", json_util::quote(library.display_name));
   fields.emplace_back("enabled", json_bool(library.enabled));
 
-  if (library.type == "local") {
-    const auto &options = std::get<LocalLibraryConfig>(library.options);
-    fields.emplace_back("playlist_dir", json_util::quote(
-                                            options.playlist_dir.string()));
-    fields.emplace_back("metadata_ttl_ms", json_int(options.metadata_ttl_ms));
-    fields.emplace_back("storage_host", json_util::quote(options.storage_host));
-    fields.emplace_back("storage_port", json_int(options.storage_port));
-    fields.emplace_back("storage_scheme",
-                        json_util::quote(options.storage_scheme));
-    fields.emplace_back("storage_timeout_ms",
-                        json_int(options.storage_timeout_ms));
-  } else {
-    const auto &options = std::get<NeteaseConfig>(library.options);
-    fields.emplace_back("api_base", json_util::quote(options.api_base));
-    if (!options.cookie.empty()) {
-      fields.emplace_back("cookie", json_util::quote(options.cookie));
-    }
-    fields.emplace_back("default_level",
-                        json_util::quote(options.default_level));
-    if (!options.uid.empty()) {
-      fields.emplace_back("uid", json_util::quote(options.uid));
-    }
-    fields.emplace_back("timeout_ms", json_int(options.timeout_ms));
-    fields.emplace_back("metadata_ttl_ms", json_int(options.metadata_ttl_ms));
-    fields.emplace_back("max_concurrency", json_int(options.max_concurrency));
-    fields.emplace_back("min_request_interval_ms",
-                        json_int(options.min_request_interval_ms));
-    if (!options.real_ip.empty()) {
-      fields.emplace_back("real_ip", json_util::quote(options.real_ip));
-    }
-  }
+  const auto &options = library.options;
+  fields.emplace_back("playlist_dir",
+                      json_util::quote(options.playlist_dir.string()));
+  fields.emplace_back("metadata_ttl_ms", json_int(options.metadata_ttl_ms));
+  fields.emplace_back("storage_host", json_util::quote(options.storage_host));
+  fields.emplace_back("storage_port", json_int(options.storage_port));
+  fields.emplace_back("storage_scheme",
+                      json_util::quote(options.storage_scheme));
+  fields.emplace_back("storage_timeout_ms",
+                      json_int(options.storage_timeout_ms));
   return object(indent, fields);
 }
 

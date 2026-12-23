@@ -17,7 +17,7 @@ namespace media_library {
 // 注册项里记录的平台种类。
 // Library::identity().platform 是平台自己声明的字符串；注册时做一次映射，
 // 之后所有判断只看这个枚举，避免路由层到处比较字符串。
-enum class PlatformKind { Local, NetEase, Lua, Other };
+enum class PlatformKind { Local, Lua, Other };
 
 std::string_view platform_kind_name(PlatformKind kind) noexcept;
 PlatformKind platform_kind_from(std::string_view text) noexcept;

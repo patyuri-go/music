@@ -17,9 +17,6 @@ namespace {
 Config g_config;
 bool g_loaded = false;
 
-// 网易云实体引用由 api-enhanced 的常量生成，库 id 不能改成别的值。
-constexpr const char *kNeteaseLibraryId = "netease-main";
-
 std::string envValue(const char *key) {
   const char *value = std::getenv(key);
   return value == nullptr ? std::string{} : std::string{value};
@@ -85,6 +82,32 @@ void check_library_id(const std::string &id, const std::string &what) {
   }
 }
 
+// 删掉优先级里指向被忽略库的 id；仅当某个 aspect 因此被清空时删除该
+// aspect，显式配置的空 aspect 保持原样。其他不存在的引用交给后续校验拒绝。
+void prune_ignored_priority(LibraryPriorityMap &priorities,
+                            const std::unordered_set<std::string> &ignored_ids) {
+  if (ignored_ids.empty()) {
+    return;
+  }
+  for (auto aspect = priorities.begin(); aspect != priorities.end();) {
+    auto &entries = aspect->second;
+    bool removed = false;
+    for (auto it = entries.begin(); it != entries.end();) {
+      if (ignored_ids.count(it->first) != 0) {
+        it = entries.erase(it);
+        removed = true;
+      } else {
+        ++it;
+      }
+    }
+    if (removed && entries.empty()) {
+      aspect = priorities.erase(aspect);
+    } else {
+      ++aspect;
+    }
+  }
+}
+
 // 组装工厂可解析的配置块。
 //
 // 不是配置文件里的字节原文：环境变量与命令行覆盖已经落在结构体上，这里把
@@ -102,30 +125,10 @@ std::string local_options_json(const LocalLibraryConfig &cfg) {
   return json_util::dump(json);
 }
 
-std::string netease_options_json(const NeteaseConfig &cfg) {
-  Json::Value json(Json::objectValue);
-  json["type"] = "netease";
-  json["id"] = cfg.id;
-  json["enabled"] = cfg.enabled;
-  json["api_base"] = cfg.api_base;
-  json["cookie"] = cfg.cookie;
-  json["default_level"] = cfg.default_level;
-  json["uid"] = cfg.uid;
-  json["timeout_ms"] = cfg.timeout_ms;
-  json["metadata_ttl_ms"] = cfg.metadata_ttl_ms;
-  json["max_concurrency"] = cfg.max_concurrency;
-  json["min_request_interval_ms"] = cfg.min_request_interval_ms;
-  json["real_ip"] = cfg.real_ip;
-  return json_util::dump(json);
-}
-
 } // namespace
 
 std::string library_options_json(const LibraryConfig &library) {
-  if (library.type == "local") {
-    return local_options_json(std::get<LocalLibraryConfig>(library.options));
-  }
-  return netease_options_json(std::get<NeteaseConfig>(library.options));
+  return local_options_json(library.options);
 }
 
 fs::path resolve_plugins_dir(const std::string &config_file,
@@ -167,7 +170,7 @@ const Config &get() {
 
 const Config &load(const std::string &file) {
   Config loaded;
-
+  std::unordered_set<std::string> ignored_library_ids;
 
   std::ifstream input(file);
   if (input.is_open()) {
@@ -384,21 +387,29 @@ const Config &load(const std::string &file) {
     loaded.libraries.clear();
     int local_count = 0;
     int enabled_count = 0;
-    int enabled_netease_count = 0;
     for (const auto &item : libs) {
       if (!item.isObject()) {
         throw std::runtime_error("libraries 的每一项必须是对象");
       }
       const std::string type =
           item.isMember("type") ? item["type"].asString() : std::string{};
+      if (type.empty()) {
+        throw std::runtime_error("libraries 项缺少 type");
+      }
+      // 未知类型（例如已移除的旧来源）静默忽略，不阻断启动。
+      if (type != "local") {
+        const std::string ignored_id =
+            item.isMember("id") ? item["id"].asString() : std::string{};
+        if (!ignored_id.empty()) {
+          ignored_library_ids.insert(ignored_id);
+        }
+        continue;
+      }
       const std::string id =
           item.isMember("id") ? item["id"].asString() : std::string{};
       const std::string display_name =
           item.isMember("display_name") ? item["display_name"].asString()
                                         : std::string{};
-      if (type.empty()) {
-        throw std::runtime_error("libraries 项缺少 type");
-      }
       if (id.empty()) {
         throw std::runtime_error("libraries 项缺少 id");
       }
@@ -416,85 +427,36 @@ const Config &load(const std::string &file) {
       // 旧字段 libraries[].priority 已废弃：忽略且不报错。
       if (library.enabled) {
         ++enabled_count;
-        if (type == "netease") {
-          ++enabled_netease_count;
-        }
       }
 
-      if (type == "local") {
-        ++local_count;
-        if (local_count > 1) {
-          throw std::runtime_error("libraries 只允许一个 type=local 的本地库");
-        }
-        LocalLibraryConfig options;
-        options.id = id;
-        if (item.isMember("storage_host")) {
-          options.storage_host = item["storage_host"].asString();
-        }
-        if (item.isMember("storage_port")) {
-          options.storage_port =
-              static_cast<int>(item["storage_port"].asInt64());
-        }
-        if (item.isMember("storage_scheme")) {
-          options.storage_scheme = item["storage_scheme"].asString();
-        }
-        if (item.isMember("storage_timeout_ms")) {
-          options.storage_timeout_ms =
-              static_cast<int>(item["storage_timeout_ms"].asInt64());
-        }
-        if (item.isMember("playlist_dir")) {
-          options.playlist_dir = item["playlist_dir"].asString();
-        }
-        if (item.isMember("metadata_ttl_ms")) {
-          options.metadata_ttl_ms =
-              static_cast<int>(item["metadata_ttl_ms"].asInt64());
-        }
-        library.options = std::move(options);
-      } else if (type == "netease") {
-        NeteaseConfig options;
-        options.id = id;
-        options.enabled = library.enabled;
-        if (item.isMember("api_base")) {
-          options.api_base = item["api_base"].asString();
-        }
-        if (item.isMember("cookie")) {
-          options.cookie = item["cookie"].asString();
-        }
-        if (item.isMember("default_level")) {
-          options.default_level = item["default_level"].asString();
-        }
-        if (item.isMember("uid")) {
-          const auto &uid = item["uid"];
-          if (uid.isNumeric()) {
-            options.uid = std::to_string(uid.asInt64());
-          } else if (uid.isString()) {
-            options.uid = uid.asString();
-          }
-        }
-        if (item.isMember("timeout_ms")) {
-          options.timeout_ms =
-              static_cast<int>(item["timeout_ms"].asInt64());
-        }
-        if (item.isMember("metadata_ttl_ms")) {
-          options.metadata_ttl_ms =
-              static_cast<int>(item["metadata_ttl_ms"].asInt64());
-        }
-        if (item.isMember("max_concurrency")) {
-          options.max_concurrency =
-              static_cast<int>(item["max_concurrency"].asInt64());
-        }
-        if (item.isMember("min_request_interval_ms")) {
-          options.min_request_interval_ms =
-              static_cast<int>(item["min_request_interval_ms"].asInt64());
-        }
-        if (item.isMember("real_ip")) {
-          options.real_ip = item["real_ip"].asString();
-        }
-        library.options = std::move(options);
-      } else {
-        throw std::runtime_error("libraries 存在未知 type: " + type +
-                                 "（只支持 local / netease）");
+      ++local_count;
+      if (local_count > 1) {
+        throw std::runtime_error("libraries 只允许一个 type=local 的本地库");
       }
+      LocalLibraryConfig options;
+      options.id = id;
+      if (item.isMember("storage_host")) {
+        options.storage_host = item["storage_host"].asString();
+      }
+      if (item.isMember("storage_port")) {
+        options.storage_port =
+            static_cast<int>(item["storage_port"].asInt64());
+      }
+      if (item.isMember("storage_scheme")) {
+        options.storage_scheme = item["storage_scheme"].asString();
+      }
+      if (item.isMember("storage_timeout_ms")) {
+        options.storage_timeout_ms =
+            static_cast<int>(item["storage_timeout_ms"].asInt64());
+      }
+      if (item.isMember("playlist_dir")) {
+        options.playlist_dir = item["playlist_dir"].asString();
+      }
+      if (item.isMember("metadata_ttl_ms")) {
+        options.metadata_ttl_ms =
+            static_cast<int>(item["metadata_ttl_ms"].asInt64());
+      }
+      library.options = std::move(options);
       loaded.libraries.push_back(std::move(library));
     }
     if (local_count != 1) {
@@ -502,9 +464,6 @@ const Config &load(const std::string &file) {
     }
     if (enabled_count == 0) {
       throw std::runtime_error("libraries 至少需要一个启用的库");
-    }
-    if (enabled_netease_count > 1) {
-      throw std::runtime_error("libraries 最多只能启用一个 netease 库");
     }
 
     // 方面优先级：{ "metadata": { "local-main": 10, ... }, ... }
@@ -555,6 +514,7 @@ const Config &load(const std::string &file) {
     }
   }
   // 文件不存在属正常情况：保留内置默认值，保证零配置可启动。
+  prune_ignored_priority(loaded.library_priority, ignored_library_ids);
 
   
   const std::string staticDir = envValue("MUSIC_STATIC_DIR");
@@ -636,7 +596,7 @@ const Config &load(const std::string &file) {
     if (library.type != "local") {
       continue;
     }
-    const auto &local = std::get<LocalLibraryConfig>(library.options);
+    const auto &local = library.options;
     const std::string what = "本地库(" + library.id + ")";
     check_library_id(local.id, what);
     if (local.metadata_ttl_ms < 0) {
@@ -756,49 +716,8 @@ const Config &load(const std::string &file) {
         "plugin_api_pool.timeout_ms 超出范围 (0-600000): " +
         std::to_string(loaded.plugin_api_pool.timeout_ms));
   }
-  for (const auto &library : loaded.libraries) {
-    if (library.type != "netease") {
-      continue;
-    }
-    const auto &netease = std::get<NeteaseConfig>(library.options);
-    const std::string what = "网易云库(" + library.id + ")";
-    if (netease.enabled && library.id != kNeteaseLibraryId) {
-      throw std::runtime_error(what + " 启用时 id 必须是 " + kNeteaseLibraryId);
-    }
-    if (netease.timeout_ms <= 0) {
-      throw std::runtime_error(what + " timeout_ms 必须为正数: " +
-                               std::to_string(netease.timeout_ms));
-    }
-    if (netease.metadata_ttl_ms < 0) {
-      throw std::runtime_error(what + " metadata_ttl_ms 不能为负数");
-    }
-    if (netease.max_concurrency < 1 || netease.max_concurrency > 64) {
-      throw std::runtime_error(what + " max_concurrency 超出范围 (1-64): " +
-                               std::to_string(netease.max_concurrency));
-    }
-    if (netease.min_request_interval_ms < 0) {
-      throw std::runtime_error(what + " min_request_interval_ms 不能为负数");
-    }
-    if (netease.min_request_interval_ms > 60000) {
-      throw std::runtime_error(
-          what + " min_request_interval_ms 超出范围 (0-60000): " +
-          std::to_string(netease.min_request_interval_ms));
-    }
-    if (netease.enabled && netease.api_base.empty()) {
-      throw std::runtime_error(what + " api_base 不能为空");
-    }
-    if (netease.enabled) {
-      const std::string &base = netease.api_base;
-      const bool http = base.rfind("http://", 0) == 0;
-      const bool https = base.rfind("https://", 0) == 0;
-      if (!http && !https) {
-        throw std::runtime_error(what + " api_base 必须是 http(s) URL: " + base);
-      }
-    }
-  }
-
   // 优先级：aspect 必须是已知值；library_ids 必须引用已配置的库，
-  // 允许引用 disabled 的库。
+  // 允许引用 disabled 的库。旧配置里指向被忽略库的条目已在解析后裁剪。
   {
     std::unordered_set<std::string> library_ids;
     for (const auto &library : loaded.libraries) {
@@ -821,16 +740,9 @@ const Config &load(const std::string &file) {
 
   // 工厂用的配置块在全部覆盖与校验之后生成，保证 options_json 是最终生效值。
   for (auto &library : loaded.libraries) {
-    if (library.type == "local") {
-      auto &options = std::get<LocalLibraryConfig>(library.options);
-      options.id = library.id;
-      options.options_json = library_options_json(library);
-    } else {
-      auto &options = std::get<NeteaseConfig>(library.options);
-      options.id = library.id;
-      options.enabled = library.enabled;
-      options.options_json = library_options_json(library);
-    }
+    auto &options = library.options;
+    options.id = library.id;
+    options.options_json = library_options_json(library);
   }
 
   g_config = loaded;

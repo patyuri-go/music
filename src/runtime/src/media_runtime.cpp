@@ -6,7 +6,6 @@
 #include "db/db.h"
 #include "playlist/playlist.h"
 #include "providers/local/local_library.h"
-#include "providers/netease/netease_library.h"
 #include "routing/playlist_directory.h"
 #include "routing/router.h"
 
@@ -89,49 +88,6 @@ create_local_library(const LibrarySpec &spec,
   }
 }
 
-Result<std::shared_ptr<Library>>
-create_netease_library(
-    const LibrarySpec &spec, std::shared_ptr<IMetadataCache> metadata_cache,
-    std::shared_ptr<config::INeteaseConfig> netease_config) {
-  const auto parsed = json_util::parse(spec.options_json);
-  if (!parsed.has_value() || !parsed->isObject()) {
-    return Result<std::shared_ptr<Library>>::failure(Error::make(
-        ErrorCode::InvalidRequest, "netease options_json is not a JSON object"));
-  }
-  const Json::Value &options = *parsed;
-
-  api_enhanced::NeteaseTransportOptions transport;
-  transport.api_base = json_util::string_or(
-      options, "api_base", transport.api_base);
-  transport.cookie = json_util::string_or(options, "cookie", {});
-  transport.timeout_ms = static_cast<int>(
-      json_util::int_or(options, "timeout_ms", transport.timeout_ms));
-  transport.max_concurrency = static_cast<int>(json_util::int_or(
-      options, "max_concurrency", transport.max_concurrency));
-  transport.min_request_interval_ms = static_cast<int>(json_util::int_or(
-      options, "min_request_interval_ms",
-      transport.min_request_interval_ms));
-  transport.real_ip = json_util::string_or(options, "real_ip", {});
-
-  api_enhanced::NeteaseClientOptions client;
-  client.netease_config = std::move(netease_config);
-  client.cookie = json_util::string_or(options, "cookie", {});
-  client.real_ip = json_util::string_or(options, "real_ip", {});
-  client.default_level = json_util::string_or(
-      options, "default_level", client.default_level);
-  client.metadata_ttl_ms = static_cast<int>(
-      json_util::int_or(options, "metadata_ttl_ms", client.metadata_ttl_ms));
-
-  const std::string uid = json_util::string_or(options, "uid", {});
-  auto created = make_netease_library(
-      spec.library_id, spec.display_name, transport, client, uid,
-      /*cache=*/nullptr, /*http=*/nullptr, std::move(metadata_cache));
-  if (!created.ok()) {
-    return Result<std::shared_ptr<Library>>::failure(created.error());
-  }
-  return Result<std::shared_ptr<Library>>::success(created.value());
-}
-
 } // namespace
 
 Result<MediaRuntimeOptions> build_media_runtime_options(
@@ -151,10 +107,12 @@ Result<MediaRuntimeOptions> build_media_runtime_options(
 
   std::size_t local_count = 0;
   std::size_t enabled_count = 0;
-  std::size_t enabled_netease_count = 0;
 
   for (std::size_t i = 0; i < libraries.size(); ++i) {
     const config::LibraryConfig &library = libraries[i];
+    if (library.type != "local") {
+      continue;
+    }
     const std::string where = "libraries[" + std::to_string(i) + "]";
 
     if (library.id.empty()) {
@@ -164,10 +122,7 @@ Result<MediaRuntimeOptions> build_media_runtime_options(
       return invalid(where + ".display_name 不能为空");
     }
 
-    if (library.type == "local") {
-      ++local_count;
-    }
-
+    ++local_count;
     if (!library.enabled) {
       continue;
     }
@@ -178,33 +133,8 @@ Result<MediaRuntimeOptions> build_media_runtime_options(
     setup.spec.library_id = library.id;
     setup.spec.display_name = library.display_name;
     setup.enabled = true;
-
-    if (library.type == "local") {
-      const auto *local =
-          std::get_if<config::LocalLibraryConfig>(&library.options);
-      if (local == nullptr) {
-        return invalid(where + ".options 与 type 不匹配");
-      }
-      setup.spec.platform = PlatformKind::Local;
-      setup.spec.options_json = local->options_json;
-    } else if (library.type == "netease") {
-      const auto *netease =
-          std::get_if<config::NeteaseConfig>(&library.options);
-      if (netease == nullptr) {
-        return invalid(where + ".options 与 type 不匹配");
-      }
-      if (library.id != "netease-main") {
-        return invalid(where +
-                       ": 启用的网易云库 id 必须是 netease-main");
-      }
-      ++enabled_netease_count;
-      setup.spec.platform = PlatformKind::NetEase;
-      setup.spec.options_json = netease->options_json;
-      setup.limits.max_concurrency = netease->max_concurrency;
-      setup.limits.default_timeout_ms = netease->timeout_ms;
-    } else {
-      return invalid(where + ".type 不支持: " + library.type);
-    }
+    setup.spec.platform = PlatformKind::Local;
+    setup.spec.options_json = library.options.options_json;
 
     options.libraries.push_back(std::move(setup));
   }
@@ -214,9 +144,6 @@ Result<MediaRuntimeOptions> build_media_runtime_options(
   }
   if (enabled_count == 0) {
     return invalid("至少需要一个启用的媒体库");
-  }
-  if (enabled_netease_count > 1) {
-    return invalid("最多只能启用一个网易云库");
   }
 
   return Result<MediaRuntimeOptions>::success(std::move(options));
@@ -255,17 +182,11 @@ MediaRuntime::MediaRuntime(const MediaRuntimeOptions &options) {
   next->registry = make_library_registry();
 
   const std::shared_ptr<IMetadataCache> metadata_cache = next->metadata_cache;
-  const std::shared_ptr<config::INeteaseConfig> netease_config =
-      options.netease_config;
   const std::shared_ptr<storage::IStorageReader> storage = options.storage;
   const std::map<PlatformKind, LibraryFactory> factories = {
       {PlatformKind::Local,
        [metadata_cache, storage](const LibrarySpec &spec) {
          return create_local_library(spec, metadata_cache, storage);
-       }},
-      {PlatformKind::NetEase,
-       [metadata_cache, netease_config](const LibrarySpec &spec) {
-         return create_netease_library(spec, metadata_cache, netease_config);
        }},
   };
 
@@ -309,14 +230,6 @@ MediaRuntime::MediaRuntime(const MediaRuntimeOptions &options) {
       registration.limits = setup.limits;
       registration.initial_health = setup.initial_health;
       registration.initial_health_reason = setup.initial_health_reason;
-
-      // 网易云工厂在创建时已完成登录探测；注册初始健康必须用探测结果，
-      // 否则未登录的库会先按 Ok 被路由到一次注定失败的请求上。
-      if (auto *netease = dynamic_cast<NeteaseLibrary *>(library.get())) {
-        const HealthSnapshot health = netease->health();
-        registration.initial_health = health.state;
-        registration.initial_health_reason = health.reason;
-      }
 
       const std::string library_id = registration.library_id;
       const Status added =

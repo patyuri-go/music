@@ -19,10 +19,6 @@
 #include <string>
 #include <vector>
 
-namespace config {
-class INeteaseConfig;
-}
-
 namespace media_library {
 
 // 一个待创建的库。组合根的注册路径只认这个结构，不认识具体库类型。
@@ -47,9 +43,9 @@ struct LibrarySetup {
   std::shared_ptr<Library> instance;
   bool enabled = true;
   LibraryLimits limits;
-  // 注册时的初始健康状态（未登录的网易云直接标 Unauthenticated）。
+  // 注册时的初始健康状态（未认证的库可直接标 Unauthenticated）。
   HealthState initial_health = HealthState::Ok;
-  // 初始健康的原因（如未登录 = AuthRequired）。
+  // 初始健康的原因（如未认证 = AuthRequired）。
   std::optional<ErrorCode> initial_health_reason;
 };
 
@@ -62,15 +58,12 @@ struct MediaRuntimeOptions {
   // 本地库的字节来源。为空时本地库只提供元数据，真正取字节返回
   // ProviderUnavailable。
   std::shared_ptr<storage::IStorageReader> storage;
-  // 网易云运行期配置接口。为空时客户端退回 options_json 里的 cookie，
-  // 方便测试和离线路由。
-  std::shared_ptr<config::INeteaseConfig> netease_config;
 };
 
 // 把配置层的媒体库清单转换为运行期装配参数。
 //
 // 只做纯转换，不创建库、不改注册表。libraries 必须已通过配置层校验：
-// 恰好一个 local、display_name 非空、启用 netease 只能是 netease-main。
+// 恰好一个 local、display_name 非空；非 local 的类型条目会被忽略。
 // 失败返回 InvalidRequest，调用方不得继续启动。
 Result<MediaRuntimeOptions> build_media_runtime_options(
     const config::LibrariesConfig &libraries, const CacheLibraryOptions &cache);

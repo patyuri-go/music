@@ -40,10 +40,7 @@ fs::path dirPath() {
     if (library.type != "local") {
       continue;
     }
-    if (const auto *local =
-            std::get_if<config::LocalLibraryConfig>(&library.options)) {
-      dir = local->playlist_dir;
-    }
+    dir = library.options.playlist_dir;
     break;
   }
   std::error_code ec;
@@ -55,7 +52,7 @@ fs::path filePath(const std::string &id) {
   return dirPath() / (id + ".json");
 }
 
-// 能作为封面描述符的实体类型。歌单本身也可以（例如网易云歌单封面）。
+// 能作为封面描述符的实体类型。歌单本身也可以。
 bool can_own_artwork(media_library::EntityType type) {
   switch (type) {
   case media_library::EntityType::Track:

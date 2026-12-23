@@ -358,16 +358,16 @@ TEST(RouterTest, NoLinkDegradesToSingleSource) {
 TEST(RouterTest, LinkOrderFollowsEffectiveOrder) {
   Env env;
   addLibrary(env.registry, "local-main");
-  addLibrary(env.registry, "netease-main");
+  addLibrary(env.registry, "remote-main");
   env.links->members = {trackRef("local-main", "10"),
-                        trackRef("netease-main", "n-10")};
-  env.links->order = {"netease-main", "local-main"};
+                        trackRef("remote-main", "n-10")};
+  env.links->order = {"remote-main", "local-main"};
   env.build();
 
   const TrackRef ref = trackRef("local-main", "10");
   const auto resolved = env.router->resolve(ref, Aspect::Stream, CallContext{});
   ASSERT_TRUE(resolved.ok());
-  EXPECT_EQ(resolved.value().library_id, "netease-main");
+  EXPECT_EQ(resolved.value().library_id, "remote-main");
   EXPECT_EQ(resolved.value().entity_id, "n-10");
 }
 
@@ -375,17 +375,17 @@ TEST(RouterTest, LinkOrderFollowsEffectiveOrder) {
 TEST(RouterTest, CandidatesFilterByEntityType) {
   Env env;
   addLibrary(env.registry, "local-main");
-  addLibrary(env.registry, "netease-main");
-  env.links->members = {trackRef("local-main", "10"), trackRef("netease-main", "n-10"),
-                        SourceRef{"netease-main", EntityType::Album, "b-1"}};
-  env.links->order = {"netease-main", "local-main"};
+  addLibrary(env.registry, "remote-main");
+  env.links->members = {trackRef("local-main", "10"), trackRef("remote-main", "n-10"),
+                        SourceRef{"remote-main", EntityType::Album, "b-1"}};
+  env.links->order = {"remote-main", "local-main"};
   env.build();
 
   const auto resolved =
       env.router->resolve(trackRef("local-main", "10"), Aspect::Stream, CallContext{});
   ASSERT_TRUE(resolved.ok());
   EXPECT_EQ(resolved.value().entity_type, EntityType::Track);
-  EXPECT_EQ(resolved.value().library_id, "netease-main");
+  EXPECT_EQ(resolved.value().library_id, "remote-main");
 }
 
 // 4. Stream 只接受 Track：拿 Album 引用取流时没有候选。
@@ -411,12 +411,12 @@ TEST(RouterTest, DisabledAndUnsupportedLibrariesAreFiltered) {
       [](const TrackRef &ref, StreamIntent intent) {
         return streamFor(ref, intent);
       };
-  addLibrary(env.registry, "netease-main", /*enabled=*/false);
+  addLibrary(env.registry, "remote-main", /*enabled=*/false);
   addLibrary(env.registry, "other-main", /*enabled=*/true, {CapabilityId::CatalogRead});
   env.links->members = {trackRef("local-main", "10"),
-                        trackRef("netease-main", "n-10"),
+                        trackRef("remote-main", "n-10"),
                         trackRef("other-main", "o-10")};
-  env.links->order = {"netease-main", "other-main", "local-main"};
+  env.links->order = {"remote-main", "other-main", "local-main"};
   env.build();
 
   const auto result =
@@ -433,7 +433,7 @@ TEST(RouterTest, DisabledAndUnsupportedLibrariesAreFiltered) {
 TEST(RouterTest, ProviderUnavailableFallsBackToNextCandidate) {
   Env env;
   const auto local = addLibrary(env.registry, "local-main");
-  const auto remote = addLibrary(env.registry, "netease-main");
+  const auto remote = addLibrary(env.registry, "remote-main");
   local->resolver().stream_handler =
       [](const TrackRef &, StreamIntent) {
         return streamFailWith(ErrorCode::ProviderUnavailable);
@@ -443,15 +443,15 @@ TEST(RouterTest, ProviderUnavailableFallsBackToNextCandidate) {
         return streamFor(ref, intent);
       };
   env.links->members = {trackRef("local-main", "10"),
-                        trackRef("netease-main", "n-10")};
-  env.links->order = {"local-main", "netease-main"};
+                        trackRef("remote-main", "n-10")};
+  env.links->order = {"local-main", "remote-main"};
   env.build();
 
   const auto result =
       env.router->resolve_playback(trackRef("local-main", "10"),
                                    StreamIntent::OpenStream, CallContext{});
   ASSERT_TRUE(result.ok());
-  EXPECT_EQ(result.value().source.library_id, "netease-main");
+  EXPECT_EQ(result.value().source.library_id, "remote-main");
   EXPECT_TRUE(result.value().substituted);
   ASSERT_EQ(result.value().attempts.size(), 2u);
   EXPECT_FALSE(result.value().attempts[0].ok);
@@ -467,7 +467,7 @@ TEST(RouterTest, ProviderUnavailableFallsBackToNextCandidate) {
 TEST(RouterTest, PermissionDeniedDoesNotFallBack) {
   Env env;
   const auto local = addLibrary(env.registry, "local-main");
-  const auto remote = addLibrary(env.registry, "netease-main");
+  const auto remote = addLibrary(env.registry, "remote-main");
   local->resolver().stream_handler =
       [](const TrackRef &, StreamIntent) {
         return streamFailWith(ErrorCode::PermissionDenied);
@@ -477,8 +477,8 @@ TEST(RouterTest, PermissionDeniedDoesNotFallBack) {
         return streamFor(ref, intent);
       };
   env.links->members = {trackRef("local-main", "10"),
-                        trackRef("netease-main", "n-10")};
-  env.links->order = {"local-main", "netease-main"};
+                        trackRef("remote-main", "n-10")};
+  env.links->order = {"local-main", "remote-main"};
   env.build();
 
   const auto result =
@@ -493,7 +493,7 @@ TEST(RouterTest, PermissionDeniedDoesNotFallBack) {
 TEST(RouterTest, NotFoundFallsBackToNextCandidate) {
   Env env;
   const auto local = addLibrary(env.registry, "local-main");
-  const auto remote = addLibrary(env.registry, "netease-main");
+  const auto remote = addLibrary(env.registry, "remote-main");
   local->resolver().stream_handler =
       [](const TrackRef &, StreamIntent) {
         return streamFailWith(ErrorCode::NotFound);
@@ -503,15 +503,15 @@ TEST(RouterTest, NotFoundFallsBackToNextCandidate) {
         return streamFor(ref, intent);
       };
   env.links->members = {trackRef("local-main", "10"),
-                        trackRef("netease-main", "n-10")};
-  env.links->order = {"local-main", "netease-main"};
+                        trackRef("remote-main", "n-10")};
+  env.links->order = {"local-main", "remote-main"};
   env.build();
 
   const auto result =
       env.router->resolve_playback(trackRef("local-main", "10"),
                                    StreamIntent::OpenStream, CallContext{});
   ASSERT_TRUE(result.ok());
-  EXPECT_EQ(result.value().source.library_id, "netease-main");
+  EXPECT_EQ(result.value().source.library_id, "remote-main");
   EXPECT_TRUE(result.value().substituted);
   ASSERT_EQ(result.value().attempts.size(), 2u);
 }
@@ -538,7 +538,7 @@ TEST(RouterTest, EmptyCandidatesReportUnsupportedWithContext) {
 TEST(RouterTest, OrderOfReflectsLinkOverrides) {
   Env env;
   addLibrary(env.registry, "local-main");
-  addLibrary(env.registry, "netease-main");
+  addLibrary(env.registry, "remote-main");
   env.build();
 
   const TrackRef ref = trackRef("local-main", "10");
@@ -548,12 +548,12 @@ TEST(RouterTest, OrderOfReflectsLinkOverrides) {
   EXPECT_EQ(single.front(), "local-main");
 
   env.links->has_link = true;
-  env.links->members = {ref, trackRef("netease-main", "n-10")};
-  env.links->order = {"netease-main", "local-main"};
+  env.links->members = {ref, trackRef("remote-main", "n-10")};
+  env.links->order = {"remote-main", "local-main"};
   const std::vector<std::string> linked =
       env.router->order_of(ref, Aspect::Stream);
   ASSERT_EQ(linked.size(), 2u);
-  EXPECT_EQ(linked[0], "netease-main");
+  EXPECT_EQ(linked[0], "remote-main");
   EXPECT_EQ(linked[1], "local-main");
 }
 
@@ -640,7 +640,7 @@ TEST(RouterTest, StreamOpenReturnsPreparedStream) {
 TEST(RouterTest, StreamOpenProbeFailureFallsBackToNextCandidate) {
   Env env;
   const auto local = addLibrary(env.registry, "local-main");
-  const auto remote = addLibrary(env.registry, "netease-main");
+  const auto remote = addLibrary(env.registry, "remote-main");
   local->resolver().stream_handler = [](const TrackRef &, StreamIntent) {
     return streamFailWith(ErrorCode::ProviderUnavailable);
   };
@@ -648,14 +648,14 @@ TEST(RouterTest, StreamOpenProbeFailureFallsBackToNextCandidate) {
     return streamFor(ref, intent);
   };
   env.links->members = {trackRef("local-main", "10"),
-                        trackRef("netease-main", "n-10")};
-  env.links->order = {"local-main", "netease-main"};
+                        trackRef("remote-main", "n-10")};
+  env.links->order = {"local-main", "remote-main"};
   env.build();
 
   const auto result = env.router->resolve_playback(
       trackRef("local-main", "10"), StreamIntent::OpenStream, CallContext{});
   ASSERT_TRUE(result.ok()) << result.error().message;
-  EXPECT_EQ(result.value().source.library_id, "netease-main");
+  EXPECT_EQ(result.value().source.library_id, "remote-main");
   EXPECT_TRUE(result.value().substituted);
   ASSERT_EQ(result.value().attempts.size(), 2u);
   EXPECT_FALSE(result.value().attempts[0].ok);
@@ -760,7 +760,7 @@ TEST(RouterTest, ArtworkSizeSurvivesCandidateSubstitution) {
   const auto local =
       addLibrary(env.registry, "local-main", true, {CapabilityId::ArtworkRead});
   const auto remote =
-      addLibrary(env.registry, "netease-main", true, {CapabilityId::ArtworkRead});
+      addLibrary(env.registry, "remote-main", true, {CapabilityId::ArtworkRead});
   local->artwork_bytes().handler = [](const ArtworkRef &, StreamIntent) {
     return artworkStreamFailWith(ErrorCode::NotFound);
   };
@@ -771,9 +771,9 @@ TEST(RouterTest, ArtworkSizeSurvivesCandidateSubstitution) {
     return artworkStreamFor(ref.owner, intent);
   };
   const SourceRef owner{"local-main", EntityType::Album, "2"};
-  const SourceRef remote_owner{"netease-main", EntityType::Album, "b-2"};
+  const SourceRef remote_owner{"remote-main", EntityType::Album, "b-2"};
   env.links->members = {owner, remote_owner};
-  env.links->order = {"local-main", "netease-main"};
+  env.links->order = {"local-main", "remote-main"};
   env.build();
 
   ArtworkRef request{owner};
@@ -800,7 +800,7 @@ TEST(RouterTest, ArtworkStreamNotFoundFallsBackToNextCandidate) {
   const auto local =
       addLibrary(env.registry, "local-main", true, {CapabilityId::ArtworkRead});
   const auto remote =
-      addLibrary(env.registry, "netease-main", true, {CapabilityId::ArtworkRead});
+      addLibrary(env.registry, "remote-main", true, {CapabilityId::ArtworkRead});
   local->artwork_bytes().handler = [](const ArtworkRef &, StreamIntent) {
     return artworkStreamFailWith(ErrorCode::NotFound);
   };
@@ -808,15 +808,15 @@ TEST(RouterTest, ArtworkStreamNotFoundFallsBackToNextCandidate) {
     return artworkStreamFor(ref.owner, intent, "image/jpeg", 4321);
   };
   const SourceRef owner{"local-main", EntityType::Album, "2"};
-  const SourceRef remote_owner{"netease-main", EntityType::Album, "b-2"};
+  const SourceRef remote_owner{"remote-main", EntityType::Album, "b-2"};
   env.links->members = {owner, remote_owner};
-  env.links->order = {"local-main", "netease-main"};
+  env.links->order = {"local-main", "remote-main"};
   env.build();
 
   const auto result = env.router->resolve_artwork_source(
       ArtworkRef{owner}, StreamIntent::OpenStream, CallContext{});
   ASSERT_TRUE(result.ok()) << result.error().message;
-  EXPECT_EQ(result.value().source.library_id, "netease-main");
+  EXPECT_EQ(result.value().source.library_id, "remote-main");
   EXPECT_TRUE(result.value().substituted);
   ASSERT_EQ(result.value().attempts.size(), 2u);
   EXPECT_EQ(result.value().attempts[0].library_id, "local-main");
@@ -837,7 +837,7 @@ TEST(RouterTest, ArtworkBytesUnavailableFallsBackToNextCandidate) {
   const auto local =
       addLibrary(env.registry, "local-main", true, {CapabilityId::ArtworkRead});
   const auto remote =
-      addLibrary(env.registry, "netease-main", true, {CapabilityId::ArtworkRead});
+      addLibrary(env.registry, "remote-main", true, {CapabilityId::ArtworkRead});
   local->artwork_bytes().handler = [](const ArtworkRef &, StreamIntent) {
     return artworkStreamFailWith(ErrorCode::ProviderUnavailable);
   };
@@ -845,15 +845,15 @@ TEST(RouterTest, ArtworkBytesUnavailableFallsBackToNextCandidate) {
     return artworkStreamFor(ref.owner, intent, "image/jpeg", 10);
   };
   const SourceRef owner{"local-main", EntityType::Album, "2"};
-  const SourceRef remote_owner{"netease-main", EntityType::Album, "b-2"};
+  const SourceRef remote_owner{"remote-main", EntityType::Album, "b-2"};
   env.links->members = {owner, remote_owner};
-  env.links->order = {"local-main", "netease-main"};
+  env.links->order = {"local-main", "remote-main"};
   env.build();
 
   const auto result = env.router->resolve_artwork_source(
       ArtworkRef{owner}, StreamIntent::OpenStream, CallContext{});
   ASSERT_TRUE(result.ok()) << result.error().message;
-  EXPECT_EQ(result.value().source.library_id, "netease-main");
+  EXPECT_EQ(result.value().source.library_id, "remote-main");
   EXPECT_TRUE(result.value().substituted);
   ASSERT_EQ(result.value().attempts.size(), 2u);
   ASSERT_TRUE(result.value().attempts[0].error.has_value());
@@ -871,20 +871,20 @@ TEST(RouterTest, MissingArtworkCapabilityFallsBackAsProviderUnavailable) {
   addLibrary(env.registry, "local-main", true, {CapabilityId::ArtworkRead},
              /*with_artwork=*/false);
   const auto remote =
-      addLibrary(env.registry, "netease-main", true, {CapabilityId::ArtworkRead});
+      addLibrary(env.registry, "remote-main", true, {CapabilityId::ArtworkRead});
   remote->artwork_bytes().handler = [](const ArtworkRef &ref, StreamIntent intent) {
     return artworkStreamFor(ref.owner, intent, "image/jpeg", 10);
   };
   const SourceRef owner{"local-main", EntityType::Album, "2"};
-  const SourceRef remote_owner{"netease-main", EntityType::Album, "b-2"};
+  const SourceRef remote_owner{"remote-main", EntityType::Album, "b-2"};
   env.links->members = {owner, remote_owner};
-  env.links->order = {"local-main", "netease-main"};
+  env.links->order = {"local-main", "remote-main"};
   env.build();
 
   const auto result = env.router->resolve_artwork_source(
       ArtworkRef{owner}, StreamIntent::OpenStream, CallContext{});
   ASSERT_TRUE(result.ok()) << result.error().message;
-  EXPECT_EQ(result.value().source.library_id, "netease-main");
+  EXPECT_EQ(result.value().source.library_id, "remote-main");
   ASSERT_EQ(result.value().attempts.size(), 2u);
   ASSERT_TRUE(result.value().attempts[0].error.has_value());
   EXPECT_EQ(*result.value().attempts[0].error, ErrorCode::ProviderUnavailable);
@@ -905,8 +905,8 @@ TEST(RouterTest, ResolveStreamInDefaultsToOwnerLibrary) {
   const SourceRef owner{"local-main", EntityType::Playlist, "pl-1"};
   env.links->has_link = true;
   env.links->members = {
-      SourceRef{"netease-main", EntityType::Playlist, "pl-9"}, owner};
-  env.links->order = {"netease-main", "local-main"};
+      SourceRef{"remote-main", EntityType::Playlist, "pl-9"}, owner};
+  env.links->order = {"remote-main", "local-main"};
   env.build();
 
   const auto result = env.router->resolve_stream_in(
@@ -932,7 +932,7 @@ TEST(RouterTest, ResolveStreamInExplicitLibraryKeepsOwnerEntity) {
     return artworkStreamFailWith(ErrorCode::Internal);
   };
   const auto remote =
-      addLibrary(env.registry, "netease-main", true, {CapabilityId::ArtworkRead});
+      addLibrary(env.registry, "remote-main", true, {CapabilityId::ArtworkRead});
   std::optional<SourceRef> seen;
   remote->artwork_bytes().handler = [&seen](const ArtworkRef &ref,
                                             StreamIntent intent) {
@@ -944,17 +944,17 @@ TEST(RouterTest, ResolveStreamInExplicitLibraryKeepsOwnerEntity) {
 
   const auto result = env.router->resolve_stream_in(
       owner, Aspect::Artwork, StreamIntent::MetadataOnly, CallContext{},
-      "netease-main");
+      "remote-main");
   ASSERT_TRUE(result.ok()) << result.error().message;
-  EXPECT_EQ(result.value().source.library_id, "netease-main");
+  EXPECT_EQ(result.value().source.library_id, "remote-main");
   EXPECT_EQ(result.value().source.entity_type, EntityType::Playlist);
   EXPECT_EQ(result.value().source.entity_id, "pl-1");
   EXPECT_FALSE(result.value().substituted);
   ASSERT_EQ(result.value().attempts.size(), 1u);
-  EXPECT_EQ(result.value().attempts[0].library_id, "netease-main");
+  EXPECT_EQ(result.value().attempts[0].library_id, "remote-main");
   EXPECT_TRUE(local->playlist_reader().calls.empty());
   ASSERT_TRUE(seen.has_value());
-  EXPECT_EQ(seen->library_id, "netease-main");
+  EXPECT_EQ(seen->library_id, "remote-main");
   EXPECT_EQ(seen->entity_id, "pl-1");
 }
 

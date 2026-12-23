@@ -12,7 +12,7 @@
 // 轻量同步 HTTP 客户端（libcurl）。
 //
 // 只覆盖本进程真实用到的两件事：
-//   1. 一次性请求（api-enhanced 的 JSON 接口）；
+//   1. 一次性请求（JSON 接口）；
 //   2. 顺序流式 GET（远端音频流）。
 // WebDAV 专用能力（PROPFIND/MOVE 等）已删除；这里不依赖 asio/OpenSSL。
 namespace http_client {

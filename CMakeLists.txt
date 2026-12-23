@@ -80,8 +80,6 @@ set(MUSICD_COMPONENT_INCLUDES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/protocol/include
   ${CMAKE_CURRENT_SOURCE_DIR}/src/playlist/include
   ${CMAKE_CURRENT_SOURCE_DIR}/src/providers/local/include
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/providers/netease/include
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/providers/netease/api/include
   ${CMAKE_CURRENT_SOURCE_DIR}/src/routing/include
   ${CMAKE_CURRENT_SOURCE_DIR}/src/cache/include
   ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/include
@@ -199,17 +197,6 @@ target_link_libraries(playlist
   PRIVATE musicd::media JsonCpp::JsonCpp
 )
 
-musicd_component(providers_netease_api providers/netease/api
-  ./src/providers/netease/api/src/transport.cpp
-  ./src/providers/netease/api/src/cookie.cpp
-  ./src/providers/netease/api/src/ids.cpp
-  ./src/providers/netease/api/src/client.cpp
-)
-target_link_libraries(providers_netease_api
-  PUBLIC musicd::core musicd::media
-  PRIVATE musicd::net CURL::libcurl JsonCpp::JsonCpp
-)
-
 musicd_component(cache cache
   ./src/cache/src/artwork_cache.cpp
   ./src/cache/src/cache_descriptor.cpp
@@ -219,20 +206,6 @@ musicd_component(cache cache
 )
 target_link_libraries(cache
   PUBLIC musicd::core musicd::io musicd::media musicd::db
-)
-
-musicd_component(providers_netease providers/netease
-  ./src/providers/netease/src/netease_library.cpp
-  ./src/providers/netease/src/lyric_parser.cpp
-)
-target_link_libraries(providers_netease
-  PUBLIC
-    musicd::core
-    musicd::io
-    musicd::media
-    musicd::cache
-    musicd::providers_netease_api
-  PRIVATE musicd::net JsonCpp::JsonCpp
 )
 
 musicd_component(routing routing
@@ -261,7 +234,6 @@ target_link_libraries(providers_local
     musicd::db
     musicd::storage
     musicd::playlist
-    musicd::providers_netease
   PRIVATE musicd::net musicd::http
 )
 
@@ -280,7 +252,6 @@ target_link_libraries(runtime
     musicd::storage
   PRIVATE
     musicd::providers_local
-    musicd::providers_netease
     musicd::playlist
     JsonCpp::JsonCpp
 )
@@ -435,8 +406,6 @@ target_link_libraries(musicd PRIVATE
   musicd::runtime
   musicd::streaming
   musicd::providers_local
-  musicd::providers_netease
-  musicd::providers_netease_api
   musicd::playlist
   musicd::cache
   musicd::routing
@@ -506,16 +475,6 @@ target_include_directories(storage_test PRIVATE
 )
 musicd_test_target(storage_test)
 
-# 跨库取流：本地曲目在 entity_link 上挂到网易云，验证 Router 的回退链。
-# 由 run_integration.sh 驱动，**不**注册进 CTest。
-add_executable(cross_library_test ./test/cross_library_test.cpp)
-target_link_libraries(cross_library_test PRIVATE musicd::core Drogon::Drogon JsonCpp::JsonCpp)
-target_include_directories(cross_library_test PRIVATE
-  ${MUSICD_COMPONENT_INCLUDES}
-  ${CMAKE_CURRENT_SOURCE_DIR}/test
-)
-musicd_test_target(cross_library_test)
-
 # 第三方门面（Subsonic / Jellyfin）字节出口：push/chunked 契约与协议信封。
 # 由 run_integration.sh 驱动，**不**注册进 CTest。
 add_executable(third_party_test ./test/third_party_test.cpp)
@@ -536,25 +495,6 @@ target_include_directories(stream_cancel_test PRIVATE
 )
 musicd_test_target(stream_cancel_test)
 
-# 网易云 PlaylistWriter：直连 fake_netease，不经过 musicd HTTP 写路由。
-add_executable(netease_playlist_write_integration
-  ./test/netease_playlist_write_integration.cpp
-)
-target_link_libraries(netease_playlist_write_integration PRIVATE
-  musicd::providers_netease
-  musicd::providers_netease_api
-  musicd::cache
-  musicd::media
-  musicd::core
-  Drogon::Drogon
-  JsonCpp::JsonCpp
-)
-target_include_directories(netease_playlist_write_integration PRIVATE
-  ${MUSICD_COMPONENT_INCLUDES}
-  ${CMAKE_CURRENT_SOURCE_DIR}/test
-)
-musicd_test_target(netease_playlist_write_integration)
-
 # 假存储服务：按实体 id 返回确定字节，并带控制端点。
 add_executable(fake_storage ./test/fake_storage.cpp)
 target_link_libraries(fake_storage PRIVATE Drogon::Drogon)
@@ -568,15 +508,6 @@ musicd_test_target(fake_storage)
 # 让集成测试在没有真实数据库的环境里也能跑。不链接 Drogon / SOCI。
 add_executable(fake_pg ./test/fake_pg/fake_pg.cpp)
 musicd_test_target(fake_pg)
-
-# 假网易云 API：只实现 musicd 会打到的端点，端口由内核分配并打印到 stdout。
-add_executable(fake_netease ./test/fake_netease.cpp)
-target_link_libraries(fake_netease PRIVATE Drogon::Drogon)
-target_include_directories(fake_netease PRIVATE
-  ${MUSICD_COMPONENT_INCLUDES}
-  ${CMAKE_CURRENT_SOURCE_DIR}/test
-)
-musicd_test_target(fake_netease)
 
 # 夹具写入/清理：直接连中央库，复用 config/db/schema/storage。
 add_executable(test_fixture ./test/test_fixture.cpp)
