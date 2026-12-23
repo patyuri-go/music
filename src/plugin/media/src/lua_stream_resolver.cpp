@@ -4,6 +4,8 @@
 #include "plugin/byte_io.h"
 
 #include <exception>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -15,6 +17,40 @@ using namespace media_library;
 using namespace lua_domain_convert;
 
 constexpr const char *kCapability = "stream_resolve";
+
+struct StreamResolveCallState {
+  std::mutex mutex;
+  bool abort_requested = false;
+  ResolvedStream resolved;
+  std::optional<Error> script_error;
+  std::optional<Error> call_error;
+
+  void set_stream(std::unique_ptr<io::IByteReader> stream) {
+    std::lock_guard<std::mutex> lock(mutex);
+    resolved.stream = std::move(stream);
+    if (abort_requested && resolved.stream) {
+      resolved.stream->abort();
+    }
+  }
+
+  io::IByteReader *stream_ptr() {
+    std::lock_guard<std::mutex> lock(mutex);
+    return resolved.stream.get();
+  }
+
+  void request_abort() {
+    std::lock_guard<std::mutex> lock(mutex);
+    abort_requested = true;
+    if (resolved.stream) {
+      resolved.stream->abort();
+    }
+  }
+
+  ResolvedStream take_resolved() {
+    std::lock_guard<std::mutex> lock(mutex);
+    return std::move(resolved);
+  }
+};
 
 StreamMetadata build_metadata(const StreamMetadataFields &fields,
                               const TrackRef &ref,
@@ -68,30 +104,27 @@ LuaStreamResolver::resolve_playback(const TrackRef &ref, StreamIntent intent,
         annotate(Error::make(ErrorCode::InvalidRequest, invalid)));
   }
 
-  ResolvedStream resolved;
-  std::optional<Error> script_error;
-  std::optional<Error> call_error;
+  auto call_state = std::make_shared<StreamResolveCallState>();
   std::string error;
   const LuaCallStatus status = executor_->call_lua(
-      [this, &ref, intent, &ctx](sol::state_view lua) -> int {
-        if (!callbacks_ || !callbacks_->resolve_playback.valid()) {
+      [callbacks = callbacks_, ref, intent, ctx](sol::state_view lua) -> int {
+        if (!callbacks || !callbacks->resolve_playback.valid()) {
           return -1;
         }
-        sol::stack::push(lua, callbacks_->resolve_playback);
+        sol::stack::push(lua, callbacks->resolve_playback);
         sol::stack::push(lua, make_ref_table(lua, ref));
         sol::stack::push(lua, std::string(stream_intent_name(intent)));
         sol::stack::push(lua, make_ctx_table(lua, ctx));
         return 3;
       },
-      [&ref, intent, &resolved, &script_error,
-       &call_error](sol::state_view lua, int result_count,
-                    std::string &read_error) {
+      [call_state, ref, intent](sol::state_view lua, int result_count,
+                                std::string &read_error) {
         std::optional<sol::object> value;
         if (!read_call_result(lua, result_count, "resolve_playback",
-                              script_error, value, read_error)) {
+                              call_state->script_error, value, read_error)) {
           return false;
         }
-        if (script_error.has_value()) {
+        if (call_state->script_error.has_value()) {
           return true;
         }
         if (!value.has_value() ||
@@ -110,25 +143,31 @@ LuaStreamResolver::resolve_playback(const TrackRef &ref, StreamIntent intent,
 
         if (intent == StreamIntent::MetadataOnly) {
           if (!is_nil(reader_object)) {
-            call_error = Error::make(
+            call_state->call_error = Error::make(
                 ErrorCode::InvalidRequest,
                 "metadata_only 不能返回 reader");
             return true;
           }
-          resolved.metadata = build_metadata(fields, ref, nullptr);
+          call_state->resolved.metadata =
+              build_metadata(fields, ref, nullptr);
           return true;
         }
 
         auto taken = take_byte_reader(reader_object);
         if (!taken.ok()) {
-          call_error = taken.error();
+          call_state->call_error = taken.error();
           return true;
         }
-        std::unique_ptr<io::IByteReader> reader =
-            std::move(taken).value();
-        io::IStreamMetadata *metadata = io::as_stream_metadata(reader.get());
+        call_state->set_stream(std::move(taken).value());
+        io::IByteReader *stream = call_state->stream_ptr();
+        if (stream == nullptr) {
+          call_state->call_error =
+              Error::make(ErrorCode::Internal, "音频 reader 已失效");
+          return true;
+        }
+        io::IStreamMetadata *metadata = io::as_stream_metadata(stream);
         if (metadata == nullptr) {
-          call_error = Error::make(
+          call_state->call_error = Error::make(
               ErrorCode::Internal,
               "open_stream 的 reader 必须实现流元数据能力");
           return true;
@@ -137,69 +176,66 @@ LuaStreamResolver::resolve_playback(const TrackRef &ref, StreamIntent intent,
         try {
           prepared = metadata->prepare();
         } catch (const std::exception &exception) {
-          call_error = Error::make(ErrorCode::Internal, exception.what());
+          call_state->call_error =
+              Error::make(ErrorCode::Internal, exception.what());
           return true;
         } catch (...) {
-          call_error = Error::make(ErrorCode::Internal,
-                                   "准备流元数据异常");
+          call_state->call_error =
+              Error::make(ErrorCode::Internal, "准备流元数据异常");
           return true;
         }
         if (!prepared.ok()) {
-          call_error = prepared.error();
+          call_state->call_error = prepared.error();
           return true;
         }
         io::StreamInfo info;
         try {
           info = metadata->info();
         } catch (const std::exception &exception) {
-          call_error =
+          call_state->call_error =
               Error::make(ErrorCode::Internal, exception.what());
           return true;
         } catch (...) {
-          call_error = Error::make(ErrorCode::Internal,
-                                   "读取 reader 元数据异常");
+          call_state->call_error = Error::make(
+              ErrorCode::Internal, "读取 reader 元数据异常");
           return true;
         }
         StreamMetadata stream_metadata =
             build_metadata(fields, ref, &info);
         if (stream_metadata.seekable &&
-            io::as_seekable(reader.get()) == nullptr) {
-          call_error = Error::make(
+            io::as_seekable(stream) == nullptr) {
+          call_state->call_error = Error::make(
               ErrorCode::Internal,
               "metadata.seekable 为 true，但 reader 不支持 seek");
           return true;
         }
-        resolved.metadata = std::move(stream_metadata);
-        resolved.stream = std::move(reader);
+        call_state->resolved.metadata = std::move(stream_metadata);
         return true;
       },
-      [&ctx]() { return ctx.stopped(); }, error);
+      ctx.cancel, error);
 
-  auto close_result = [&resolved]() {
-    if (resolved.stream) {
-      resolved.stream->abort();
-    }
-  };
   if (status == LuaCallStatus::Stopped) {
-    close_result();
+    call_state->request_abort();
     return Result<ResolvedStream>::failure(
         annotate(stopped_error(ctx)));
   }
   if (status == LuaCallStatus::Error) {
-    close_result();
+    call_state->request_abort();
     return Result<ResolvedStream>::failure(annotate(Error::make(
         ErrorCode::Internal,
         error.empty() ? "Lua resolve_playback 调用失败" : error)));
   }
-  if (script_error.has_value()) {
-    close_result();
-    return Result<ResolvedStream>::failure(annotate(*script_error));
+  if (call_state->script_error.has_value()) {
+    call_state->request_abort();
+    return Result<ResolvedStream>::failure(
+        annotate(*call_state->script_error));
   }
-  if (call_error.has_value()) {
-    close_result();
-    return Result<ResolvedStream>::failure(annotate(*call_error));
+  if (call_state->call_error.has_value()) {
+    call_state->request_abort();
+    return Result<ResolvedStream>::failure(
+        annotate(*call_state->call_error));
   }
-  return Result<ResolvedStream>::success(std::move(resolved));
+  return Result<ResolvedStream>::success(call_state->take_resolved());
 }
 
 } // namespace musicd::plugin

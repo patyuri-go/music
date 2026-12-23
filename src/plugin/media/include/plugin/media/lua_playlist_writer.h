@@ -62,9 +62,9 @@ private:
 
   std::optional<media_library::Error>
   invoke(CallbackMember callback, const char *method,
-         const std::function<int(sol::state_view)> &push_args,
-         const media_library::PlaylistRef *expected_ref, bool expect_bool,
-         const media_library::CallContext &ctx,
+         std::function<int(sol::state_view)> push_args,
+         std::optional<media_library::PlaylistRef> expected_ref,
+         bool expect_bool, const media_library::CallContext &ctx,
          media_library::Playlist &playlist);
 
   std::string library_id_;

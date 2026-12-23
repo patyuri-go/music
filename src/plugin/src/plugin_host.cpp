@@ -548,6 +548,7 @@ struct LuaCall {
   bool done = false;
   LuaCallStatus status = LuaCallStatus::Error;
   std::string error;
+  std::shared_ptr<RequestCancel> cancel;
 };
 
 // 后台协程的取消标记与句柄共享；cancel() 可重复调用。
@@ -625,7 +626,7 @@ public:
       const std::function<int(sol::state_view)> &push_call,
       const std::function<bool(sol::state_view, int, std::string &)>
           &read_results,
-      const std::function<bool()> &should_stop, std::string &error) override;
+      std::shared_ptr<RequestCancel> cancel, std::string &error) override;
 
 private:
   std::shared_ptr<ExecutorState> state_;
@@ -729,7 +730,7 @@ private:
     // 仅 call_lua 创建的协程使用；setup/close 协程这三个字段为空。
     std::shared_ptr<LuaCall> lua_call;
     std::function<bool(sol::state_view, int, std::string &)> read_results;
-    std::function<bool()> should_stop;
+    std::shared_ptr<RequestCancel> cancel;
   };
 
   PluginModuleContext context() const {
@@ -883,8 +884,8 @@ private:
     }
     // 被动取消：已经等待完成一次后，调用方若已放弃，不再挂起新的等待。
     // 正在等待的那一次仍会收到真实结果，脚本有机会检查 ctx.cancelled()。
-    if (current_->lua_call && current_->should_stop &&
-        current_->should_stop()) {
+    if (current_->lua_call && current_->cancel &&
+        current_->cancel->should_stop()) {
       // 不再挂起新的等待；对象交给调用收尾统一取消。
       current_->tracked.push_back(std::move(awaitable));
       return luaL_error(current_->co, "插件调用已取消");
@@ -949,7 +950,7 @@ private:
     active_calls_.erase(&call);
     std::string error;
     LuaCallStatus status = LuaCallStatus::Ok;
-    if (call.should_stop && call.should_stop()) {
+    if (call.cancel && call.cancel->should_stop()) {
       status = LuaCallStatus::Stopped;
     } else if (call.failed) {
       status = LuaCallStatus::Error;
@@ -970,8 +971,8 @@ private:
         error = "读取 Lua 返回值时抛出未知异常";
       }
       // 转换期间调用方也可能放弃；此时成功结果不再返回。
-      if (status == LuaCallStatus::Ok && call.should_stop &&
-          call.should_stop()) {
+      if (status == LuaCallStatus::Ok && call.cancel &&
+          call.cancel->should_stop()) {
         status = LuaCallStatus::Stopped;
         error.clear();
       }
@@ -983,7 +984,7 @@ private:
     finish_lua_call(executor_state_, call.lua_call, status, std::move(error));
     call.lua_call.reset();
     call.read_results = nullptr;
-    call.should_stop = nullptr;
+    call.cancel.reset();
   }
 
   void resume_coroutine(Coroutine &call) {
@@ -1052,8 +1053,7 @@ private:
       const std::shared_ptr<LuaCall> &call,
       const std::function<int(sol::state_view)> &push_call,
       const std::function<bool(sol::state_view, int, std::string &)>
-          &read_results,
-      const std::function<bool()> &should_stop) {
+          &read_results) {
     if (!call || call->done) {
       return;
     }
@@ -1062,7 +1062,7 @@ private:
                       "插件已关闭");
       return;
     }
-    if (should_stop && should_stop()) {
+    if (call->cancel && call->cancel->should_stop()) {
       finish_lua_call(executor_state_, call, LuaCallStatus::Stopped, {});
       return;
     }
@@ -1070,7 +1070,7 @@ private:
     Coroutine *coroutine = new_coroutine();
     coroutine->lua_call = call;
     coroutine->read_results = read_results;
-    coroutine->should_stop = should_stop;
+    coroutine->cancel = call->cancel;
 
     int nargs = 0;
     try {
@@ -1207,7 +1207,7 @@ private:
         call->lua_call.reset();
       }
       call->read_results = nullptr;
-      call->should_stop = nullptr;
+      call->cancel.reset();
     }
     active_calls_.clear();
   }
@@ -1732,63 +1732,95 @@ LuaCallStatus Executor::call_lua(
     const std::function<int(sol::state_view)> &push_call,
     const std::function<bool(sol::state_view, int, std::string &)>
         &read_results,
-    const std::function<bool()> &should_stop, std::string &error) {
+    std::shared_ptr<RequestCancel> cancel, std::string &error) {
   error.clear();
   if (!push_call) {
     error = "call_lua 需要构造参数的回调";
     return LuaCallStatus::Error;
   }
-  if (should_stop && should_stop()) {
+  if (cancel && cancel->should_stop()) {
     return LuaCallStatus::Stopped;
   }
 
   auto call = std::make_shared<LuaCall>();
+  call->cancel = cancel;
+
+  // 在把任务交给 runner 之前订阅取消；回调只负责唤醒这里的条件变量。
+  // 回调可能加锁 state_->mutex，因此必须在函数结束前（等待锁已释放后）
+  // 才销毁订阅句柄。
+  RequestCancel::Subscription subscription;
+  if (cancel) {
+    subscription = cancel->on_cancel([state = state_]() {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      state->cv.notify_all();
+    });
+  }
+
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
     if (state_->finished.load(std::memory_order_relaxed)) {
       error = "插件已关闭";
       return LuaCallStatus::Stopped;
     }
+    if (cancel && cancel->stopped()) {
+      error = "调用已取消";
+      return LuaCallStatus::Stopped;
+    }
     state_->calls.push_back(call);
     state_->inbox.push_back(
-        [state = state_, call, push_call, read_results, should_stop]() {
+        [state = state_, call, push_call, read_results]() {
           Runner *runner = state->runner.load(std::memory_order_acquire);
           if (runner == nullptr) {
             finish_lua_call(state, call, LuaCallStatus::Stopped, "插件已关闭");
             return;
           }
-          runner->start_call(call, push_call, read_results, should_stop);
+          runner->start_call(call, push_call, read_results);
         });
   }
   state_->cv.notify_all();
 
-  // 定时轮询取消信号：调用方（HTTP worker）在插件 action 超时或断连后
-  // 必须能停止等待。runner 之后仍会正常完成该协程，迟到结果由
-  // finalize_call 按 should_stop 丢弃，这里只提前返回。
-  std::unique_lock<std::mutex> lock(state_->mutex);
-  bool stop_seen = false;
-  std::chrono::steady_clock::time_point stop_deadline;
-  while (!call->done) {
-    if (should_stop && should_stop()) {
-      const auto now = std::chrono::steady_clock::now();
-      if (!stop_seen) {
-        stop_seen = true;
-        // 留一个很短的窗口让 runner 在检查点观察到取消并结束协程；
-        // 协程卡在纯 Lua 循环时窗口到期即返回，不阻塞池 worker。
-        stop_deadline = now + std::chrono::milliseconds(100);
-      }
-      if (now >= stop_deadline) {
+  LuaCallStatus status = LuaCallStatus::Error;
+  {
+    std::unique_lock<std::mutex> lock(state_->mutex);
+    for (;;) {
+      if (cancel && cancel->stopped()) {
+        status = LuaCallStatus::Stopped;
         error = "调用已取消";
-        return LuaCallStatus::Stopped;
+        break;
       }
-      state_->cv.wait_for(lock, std::chrono::milliseconds(10));
-    } else {
-      stop_seen = false;
-      state_->cv.wait_for(lock, std::chrono::milliseconds(20));
+      if (call->done) {
+        status = call->status;
+        error = call->error;
+        break;
+      }
+      if (!cancel) {
+        state_->cv.wait(lock, [&call] { return call->done; });
+        continue;
+      }
+      const auto deadline = cancel->deadline();
+      if (!deadline.has_value()) {
+        state_->cv.wait(lock, [&call, &cancel] {
+          return call->done || cancel->stopped();
+        });
+        continue;
+      }
+      const auto deadline_time = std::chrono::steady_clock::time_point(
+          std::chrono::milliseconds(*deadline));
+      const bool signaled = state_->cv.wait_until(
+          lock, deadline_time,
+          [&call, &cancel] { return call->done || cancel->stopped(); });
+      if (!signaled) {
+        // should_stop() 可能把到期落成 Deadline 并同步触发取消回调；
+        // 回调会尝试锁 state_->mutex，所以必须先在锁外调用。
+        lock.unlock();
+        cancel->should_stop();
+        lock.lock();
+      }
     }
   }
-  error = call->error;
-  return call->status;
+  // subscription 在这里之后析构；此时 state_->mutex 已释放，即使取消回调
+  // 正在另一个线程执行也可以安全等待其返回。
+  return status;
 }
 
 } // namespace

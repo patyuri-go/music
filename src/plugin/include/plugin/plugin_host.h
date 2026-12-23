@@ -2,6 +2,7 @@
 #define PLUGIN_PLUGIN_HOST_H
 
 #include "core/error.h"
+#include "core/request_cancel.h"
 
 #include <json/json.h>
 #include <sol/sol.hpp>
@@ -78,8 +79,8 @@ public:
   //   返回参数个数；返回负数表示无法构造调用。
   // - read_results：调用结束后在同一协程栈上执行，result_count 为返回值
   //   个数；返回 false 表示结果非法，error 写入原因。
-  // - should_stop：只查询调用方的取消状态，返回 true 表示调用方已放弃。
-  //   为空表示不可取消。核心不解释其含义。
+  // - cancel：取消令牌；为空表示不可取消。取消到达时本函数立即返回 Stopped，
+  //   且 runner 在 finalize 时跳过 read_results。
   //
   // 返回 Stopped 表示调用方已放弃或插件已关闭；此时结果不可用。
   // 调用方不能在 runner 线程上调用本函数（会等待自己）。
@@ -87,7 +88,7 @@ public:
       const std::function<int(sol::state_view)> &push_call,
       const std::function<bool(sol::state_view, int, std::string &)>
           &read_results,
-      const std::function<bool()> &should_stop, std::string &error) = 0;
+      std::shared_ptr<RequestCancel> cancel, std::string &error) = 0;
 };
 
 // 单个插件的扩展上下文。install/commit/discard 都在该插件的 runner

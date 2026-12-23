@@ -255,16 +255,11 @@ make_action_task(std::shared_ptr<CommittedState> committed,
       return true;
     };
 
-    auto should_stop = [cancel, executor = committed->executor]() {
-      return (executor && !executor->alive()) ||
-             (cancel && cancel->should_stop());
-    };
-
     std::string call_error;
     LuaCallStatus status = LuaCallStatus::Error;
     try {
-      status = committed->executor->call_lua(push_call, read_results,
-                                             should_stop, call_error);
+      status = committed->executor->call_lua(push_call, read_results, cancel,
+                                             call_error);
     } catch (const std::exception &exception) {
       call_error = exception.what();
       status = LuaCallStatus::Error;

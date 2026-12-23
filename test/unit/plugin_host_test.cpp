@@ -460,7 +460,7 @@ musicd::plugin::LuaCallStatus invoke_callback(
     const std::shared_ptr<CallState> &state,
     const std::function<void(sol::state_view)> &push_args, int arg_count,
     const std::function<bool(sol::state_view, int, std::string &)> &read_results,
-    const std::function<bool()> &should_stop, std::string &error) {
+    std::shared_ptr<musicd::RequestCancel> cancel, std::string &error) {
   auto push = [state, push_args, arg_count](sol::state_view lua) {
     if (!state || !state->callback.valid()) {
       return -1;
@@ -471,7 +471,7 @@ musicd::plugin::LuaCallStatus invoke_callback(
     }
     return arg_count;
   };
-  return state->executor->call_lua(push, read_results, should_stop, error);
+  return state->executor->call_lua(push, read_results, std::move(cancel), error);
 }
 
 bool wait_for_awaitable(const std::shared_ptr<CallLuaModule> &module,
@@ -1434,35 +1434,97 @@ end)
   auto state = module->state_for("demo-id");
   ASSERT_NE(state, nullptr);
 
-  std::atomic<bool> cancelled{false};
+  auto cancel = std::make_shared<musicd::RequestCancel>();
   std::atomic<bool> finished{false};
   auto status = musicd::plugin::LuaCallStatus::Ok;
   std::string error;
-  std::atomic<bool> read_called{false};
+  auto read_called = std::make_shared<std::atomic<bool>>(false);
   std::thread worker([&]() {
     status = invoke_callback(
         state, {}, 0,
-        [&](sol::state_view, int, std::string &) {
-          read_called.store(true);
+        [read_called](sol::state_view, int, std::string &) {
+          read_called->store(true);
           return true;
         },
-        [&]() { return cancelled.load(); }, error);
+        cancel, error);
     finished.store(true);
   });
 
   ASSERT_TRUE(wait_for_awaitable(module, "demo-id", 0));
-  cancelled.store(true);
-  module->awaitable_for("demo-id", 0)->complete();
-  state->executor->post([] {});
+  cancel->cancel(musicd::StopReason::ClientGone);
   worker.join();
-
   EXPECT_TRUE(finished.load());
   EXPECT_EQ(status, musicd::plugin::LuaCallStatus::Stopped);
-  EXPECT_FALSE(read_called.load());
+  EXPECT_FALSE(read_called->load());
+
+  // 取消后不再等待仍在挂起的 awaitable 才返回；让它完成并驱动 runner
+  // 继续执行，验证下一次 await 被拒绝、结果不会被读取。
+  module->awaitable_for("demo-id", 0)->complete();
+  state->executor->post([] {});
+  for (int i = 0; i < 200; ++i) {
+    auto second = module->awaitable_for("demo-id", 1);
+    if (second && second->cancelled()) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
   // 第二次 await 在已取消状态下被拒绝并取消等待对象，不挂起。
   auto second = module->awaitable_for("demo-id", 1);
   ASSERT_NE(second, nullptr);
   EXPECT_TRUE(second->cancelled());
+  EXPECT_FALSE(read_called->load());
+}
+
+TEST(PluginHostTest, CallLuaStopsWhenDeadlineExpires) {
+  TempTree tree;
+  tree.add_plugin("demo", "demo-id", R"(
+host.set_callback(function()
+  return host.wait_on_slot()
+end)
+)");
+  auto module = std::make_shared<CallLuaModule>();
+  PluginHost host(options_for(tree, {module}));
+  auto loaded = host.load_all();
+  ASSERT_TRUE(loaded.ok()) << (loaded.ok() ? "" : loaded.error().message);
+  auto state = module->state_for("demo-id");
+  ASSERT_NE(state, nullptr);
+
+  auto cancel = std::make_shared<musicd::RequestCancel>(
+      musicd::monotonic_ms() + 50);
+  std::atomic<bool> finished{false};
+  auto status = musicd::plugin::LuaCallStatus::Ok;
+  std::string error;
+  auto read_called = std::make_shared<std::atomic<bool>>(false);
+  std::thread worker([&]() {
+    status = invoke_callback(
+        state, {}, 0,
+        [read_called](sol::state_view, int, std::string &) {
+          read_called->store(true);
+          return true;
+        },
+        cancel, error);
+    finished.store(true);
+  });
+
+  ASSERT_TRUE(wait_for_awaitable(module, "demo-id", 0));
+  for (int i = 0; i < 200 && !finished.load(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  const bool finished_in_time = finished.load();
+  EXPECT_TRUE(finished_in_time);
+  if (!finished_in_time) {
+    module->awaitable_for("demo-id", 0)->complete();
+    state->executor->post([] {});
+  }
+  worker.join();
+
+  EXPECT_EQ(status, musicd::plugin::LuaCallStatus::Stopped);
+  EXPECT_EQ(error, "调用已取消");
+  EXPECT_EQ(cancel->reason(), musicd::StopReason::Deadline);
+  EXPECT_FALSE(read_called->load());
+
+  module->awaitable_for("demo-id", 0)->complete();
+  state->executor->post([] {});
 }
 
 TEST(PluginHostTest, CallLuaWakesAsStoppedWhenPluginCloses) {

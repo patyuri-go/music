@@ -2,6 +2,7 @@
 
 #include "lua_domain_convert.h"
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -14,6 +15,18 @@ using namespace lua_domain_convert;
 namespace {
 
 constexpr const char *kCapability = "playlist_read";
+
+struct PlaylistsCallState {
+  PageRequest page;
+  Page<Playlist> playlists;
+  std::optional<Error> script_error;
+};
+
+struct PlaylistCallState {
+  PlaylistRef ref;
+  Playlist playlist;
+  std::optional<Error> script_error;
+};
 
 } // namespace
 
@@ -36,39 +49,40 @@ LuaPlaylistReader::list_playlists(const PageRequest &page,
     return Result<Page<Playlist>>::failure(annotate(ctx.stop_error()));
   }
 
-  Page<Playlist> playlists;
-  std::optional<Error> script_error;
+  auto call_state = std::make_shared<PlaylistsCallState>();
+  call_state->page = page;
   std::string error;
   const LuaCallStatus status = executor_->call_lua(
-      [this, &page, &ctx](sol::state_view lua) -> int {
-        if (!callbacks_ || !callbacks_->list_playlists.valid()) {
+      [callbacks = callbacks_, call_state,
+       ctx](sol::state_view lua) -> int {
+        if (!callbacks || !callbacks->list_playlists.valid()) {
           return -1;
         }
-        sol::stack::push(lua, callbacks_->list_playlists);
-        sol::stack::push(lua, make_page_table(lua, page));
+        sol::stack::push(lua, callbacks->list_playlists);
+        sol::stack::push(lua, make_page_table(lua, call_state->page));
         sol::stack::push(lua, make_ctx_table(lua, ctx));
         return 2;
       },
-      [this, &playlists, &script_error](sol::state_view lua,
-                                        int result_count,
-                                        std::string &read_error) {
+      [call_state, library_id = library_id_](sol::state_view lua,
+                                             int result_count,
+                                             std::string &read_error) {
         std::optional<sol::object> value;
         if (!read_call_result(lua, result_count, "list_playlists",
-                              script_error, value, read_error)) {
+                              call_state->script_error, value, read_error)) {
           return false;
         }
-        if (script_error.has_value()) {
+        if (call_state->script_error.has_value()) {
           return true;
         }
         return read_page<Playlist>(
             *value, "list_playlists",
-            [this](const sol::object &item, Playlist &out,
-                   std::string &item_error) {
-              return read_playlist(item, library_id_, out, item_error);
+            [library_id](const sol::object &item, Playlist &out,
+                         std::string &item_error) {
+              return read_playlist(item, library_id, out, item_error);
             },
-            playlists, read_error);
+            call_state->playlists, read_error);
       },
-      [&ctx]() { return ctx.stopped(); }, error);
+      ctx.cancel, error);
 
   if (status == LuaCallStatus::Stopped) {
     return Result<Page<Playlist>>::failure(annotate(stopped_error(ctx)));
@@ -78,10 +92,11 @@ LuaPlaylistReader::list_playlists(const PageRequest &page,
         Error::make(ErrorCode::Internal,
                     error.empty() ? "Lua list_playlists 调用失败" : error)));
   }
-  if (script_error.has_value()) {
-    return Result<Page<Playlist>>::failure(annotate(*script_error));
+  if (call_state->script_error.has_value()) {
+    return Result<Page<Playlist>>::failure(
+        annotate(*call_state->script_error));
   }
-  return Result<Page<Playlist>>::success(std::move(playlists));
+  return Result<Page<Playlist>>::success(std::move(call_state->playlists));
 }
 
 Result<Playlist> LuaPlaylistReader::get_playlist(const PlaylistRef &ref,
@@ -97,39 +112,41 @@ Result<Playlist> LuaPlaylistReader::get_playlist(const PlaylistRef &ref,
         annotate(Error::make(ErrorCode::InvalidRequest, invalid)));
   }
 
-  Playlist playlist;
-  std::optional<Error> script_error;
+  auto call_state = std::make_shared<PlaylistCallState>();
+  call_state->ref = ref;
   std::string error;
   const LuaCallStatus status = executor_->call_lua(
-      [this, &ref, &ctx](sol::state_view lua) -> int {
-        if (!callbacks_ || !callbacks_->get_playlist.valid()) {
+      [callbacks = callbacks_, call_state,
+       ctx](sol::state_view lua) -> int {
+        if (!callbacks || !callbacks->get_playlist.valid()) {
           return -1;
         }
-        sol::stack::push(lua, callbacks_->get_playlist);
-        sol::stack::push(lua, make_ref_table(lua, ref));
+        sol::stack::push(lua, callbacks->get_playlist);
+        sol::stack::push(lua, make_ref_table(lua, call_state->ref));
         sol::stack::push(lua, make_ctx_table(lua, ctx));
         return 2;
       },
-      [this, &ref, &playlist, &script_error](sol::state_view lua,
+      [call_state, library_id = library_id_](sol::state_view lua,
                                              int result_count,
                                              std::string &read_error) {
         std::optional<sol::object> value;
-        if (!read_call_result(lua, result_count, "get_playlist", script_error,
-                              value, read_error)) {
+        if (!read_call_result(lua, result_count, "get_playlist",
+                              call_state->script_error, value, read_error)) {
           return false;
         }
-        if (script_error.has_value()) {
+        if (call_state->script_error.has_value()) {
           return true;
         }
-        if (!read_playlist(*value, library_id_, playlist, read_error)) {
+        if (!read_playlist(*value, library_id, call_state->playlist,
+                           read_error)) {
           return false;
         }
-        if (!(playlist.ref == ref)) {
+        if (!(call_state->playlist.ref == call_state->ref)) {
           return fail(read_error, "get_playlist 返回的 ref 与请求不一致");
         }
         return true;
       },
-      [&ctx]() { return ctx.stopped(); }, error);
+      ctx.cancel, error);
 
   if (status == LuaCallStatus::Stopped) {
     return Result<Playlist>::failure(annotate(stopped_error(ctx)));
@@ -139,10 +156,10 @@ Result<Playlist> LuaPlaylistReader::get_playlist(const PlaylistRef &ref,
         ErrorCode::Internal,
         error.empty() ? "Lua get_playlist 调用失败" : error)));
   }
-  if (script_error.has_value()) {
-    return Result<Playlist>::failure(annotate(*script_error));
+  if (call_state->script_error.has_value()) {
+    return Result<Playlist>::failure(annotate(*call_state->script_error));
   }
-  return Result<Playlist>::success(std::move(playlist));
+  return Result<Playlist>::success(std::move(call_state->playlist));
 }
 
 } // namespace musicd::plugin

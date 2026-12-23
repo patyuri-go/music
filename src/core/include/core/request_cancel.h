@@ -2,9 +2,9 @@
 #define CORE_REQUEST_CANCEL_H
 
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 
 namespace musicd {
@@ -14,8 +14,8 @@ using CancelHook = std::function<bool()>;
 
 // 请求为什么停止。None 表示仍在进行。
 //
-// 取消令牌只表达「是否放弃」和「为什么放弃」，不负责执行回调：
-// 每个耗时路径在检查点读取它，自己决定如何退出。
+// 取消令牌表达「是否放弃」和「为什么放弃」，并允许等待方订阅首次取消，
+// 以便从阻塞等待中被唤醒（而不是轮询）。每个耗时路径仍由自己决定如何退出。
 enum class StopReason { None, ClientGone, Deadline };
 
 std::int64_t monotonic_ms();
@@ -28,45 +28,54 @@ std::int64_t monotonic_ms();
 //   不保护任何数据；
 // * deadline 只向前：可以重新起算（arm_deadline / refresh_deadline），但不会
 //   被缩短；`should_stop()` 在过期时惰性转成 Deadline，这样没有定时器的阻塞段
-//   也能在检查点发现超时。
+//   也能在检查点发现超时；
+// * 首次取消会通知已注册的 on_cancel 回调，回调异常被吞掉，不传播给 cancel 调用方。
 class RequestCancel {
+private:
+  struct Entry;
+  struct State;
+
 public:
-  explicit RequestCancel(std::optional<std::int64_t> deadline_ms = std::nullopt)
-      : deadline_(deadline_ms.value_or(kNoDeadline)) {
-    if (deadline_ms.has_value()) {
-      const std::int64_t remaining = *deadline_ms - monotonic_ms();
-      budget_.store(remaining > 0 ? remaining : 0, std::memory_order_relaxed);
-    }
-  }
+  // on_cancel 返回的 move-only RAII 订阅句柄。析构/重置时自动注销；
+  // 若回调已经在另一个线程执行，会等待它返回后才结束。
+  class Subscription {
+  public:
+    Subscription();
+    Subscription(Subscription &&other) noexcept;
+    Subscription &operator=(Subscription &&other) noexcept;
+    Subscription(const Subscription &) = delete;
+    Subscription &operator=(const Subscription &) = delete;
+    ~Subscription();
 
-  // 返回是否由本次调用置位。幂等。
-  bool cancel(StopReason why) const noexcept {
-    if (why == StopReason::None) {
-      return false;
-    }
-    StopReason expected = StopReason::None;
-    return reason_.compare_exchange_strong(expected, why,
-                                           std::memory_order_relaxed);
-  }
+    void reset() noexcept;
+    explicit operator bool() const noexcept;
 
-  StopReason reason() const noexcept {
-    return reason_.load(std::memory_order_relaxed);
-  }
+  private:
+    friend class RequestCancel;
 
-  bool stopped() const noexcept { return reason() != StopReason::None; }
+    Subscription(std::weak_ptr<State> state, std::shared_ptr<Entry> entry) noexcept;
 
-  std::optional<std::int64_t> deadline() const noexcept {
-    const std::int64_t value = deadline_.load(std::memory_order_relaxed);
-    if (value == kNoDeadline) {
-      return std::nullopt;
-    }
-    return value;
-  }
+    std::weak_ptr<State> state_;
+    std::shared_ptr<Entry> entry_;
+  };
 
-  bool expired() const noexcept {
-    const std::int64_t value = deadline_.load(std::memory_order_relaxed);
-    return value != kNoDeadline && monotonic_ms() >= value;
-  }
+  explicit RequestCancel(std::optional<std::int64_t> deadline_ms = std::nullopt);
+  ~RequestCancel();
+  RequestCancel(const RequestCancel &) = delete;
+  RequestCancel &operator=(const RequestCancel &) = delete;
+
+  // 返回是否由本次调用置位。幂等。首次置位时在释放内部锁后逐个执行订阅回调；
+  // 回调异常被吞掉，保证本函数 noexcept。
+  bool cancel(StopReason why) const noexcept;
+
+  // 注册首次取消通知。回调在注册线程（若已取消）或触发 cancel 的线程上执行；
+  // 注册时若已取消，立即同步调用一次并返回空句柄。
+  Subscription on_cancel(std::function<void()> callback) const;
+
+  StopReason reason() const noexcept;
+  bool stopped() const noexcept;
+  std::optional<std::int64_t> deadline() const noexcept;
+  bool expired() const noexcept;
 
   // 从当前时刻重新起算一个执行预算：deadline = now + budget_ms。
   //
@@ -76,69 +85,35 @@ public:
   //
   // 只向前：新 deadline 不早于现有 deadline。已取消（stopped）、budget_ms <= 0
   // 或本次不产生更晚的 deadline 时返回 false 且不改动任何状态。
-  bool arm_deadline(std::int64_t budget_ms) noexcept {
-    if (budget_ms <= 0 || stopped()) {
-      return false;
-    }
-    const std::int64_t target = monotonic_ms() + budget_ms;
-    const std::int64_t current = deadline_.load(std::memory_order_relaxed);
-    if (current != kNoDeadline && target <= current) {
-      return false;
-    }
-    budget_.store(budget_ms, std::memory_order_relaxed);
-    deadline_.store(target, std::memory_order_relaxed);
-    return true;
-  }
+  bool arm_deadline(std::int64_t budget_ms) noexcept;
 
   // 用上次 arm_deadline 记下的预算再刷一次起点。没有预算或无法向后推返回 false。
-  bool refresh_deadline() noexcept {
-    const std::int64_t budget = budget_.load(std::memory_order_relaxed);
-    if (budget == kNoBudget) {
-      return false;
-    }
-    return arm_deadline(budget);
-  }
+  bool refresh_deadline() noexcept;
 
   // 清除截止时间：用于「setup 已完成、响应已提交」的切点。
   //
   // 单向操作：只能清除，不能延长或改期。清除后即使之前设过 deadline，
   // 也不再因时间推进而转成 Deadline —— 长音频不会被 setup 预算截断。
   // 预算一并清掉，之后 refresh_deadline() 变成 no-op。
-  void clear_deadline() noexcept {
-    deadline_.store(kNoDeadline, std::memory_order_relaxed);
-    budget_.store(kNoBudget, std::memory_order_relaxed);
-  }
+  void clear_deadline() noexcept;
 
   // 统一检查点：先看已取消，再懒判截止时间。
-  bool should_stop() const noexcept {
-    if (stopped()) {
-      return true;
-    }
-    if (expired()) {
-      cancel(StopReason::Deadline);
-      return true;
-    }
-    return false;
-  }
+  bool should_stop() const noexcept;
 
 private:
-  static constexpr std::int64_t kNoDeadline = -1;
-  static constexpr std::int64_t kNoBudget = -1;
+  void dispatch_cancelled() const noexcept;
 
   // 逻辑上只写一次；用 mutable 让 const 上下文（CallContext 的 const 引用）
   // 也能做惰性 deadline 判定。
-  mutable std::atomic<StopReason> reason_{StopReason::None};
+  mutable std::atomic<StopReason> reason_;
   // -1 表示无截止时间；只向前推进，不能缩短。
   std::atomic<std::int64_t> deadline_;
   // 上次设 deadline 用的预算（毫秒），供 refresh_deadline() 复用；-1 表示未设定。
-  std::atomic<std::int64_t> budget_{kNoBudget};
+  std::atomic<std::int64_t> budget_;
+  // 订阅表；Subscription 只保留 weak_ptr，取消发生时先摘出条目再调用回调，
+  // 避免持内部锁重入。
+  std::shared_ptr<State> state_;
 };
-
-inline std::int64_t monotonic_ms() {
-  return std::chrono::duration_cast<std::chrono::milliseconds>(
-             std::chrono::steady_clock::now().time_since_epoch())
-      .count();
-}
 
 } // namespace musicd
 

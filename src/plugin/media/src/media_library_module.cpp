@@ -261,6 +261,11 @@ struct MediaPendingImageOpen final : PluginAwaitable {
     return executor_;
   }
 
+  const std::shared_ptr<media_library::RequestCancel> &
+  cancel_token() const noexcept {
+    return cancel_token_;
+  }
+
   bool is_cancelled() const noexcept {
     return cancelled_.load(std::memory_order_acquire);
   }
@@ -319,6 +324,9 @@ struct MediaPendingImageOpen final : PluginAwaitable {
 
   void cancel() noexcept override {
     try {
+      if (cancel_token_) {
+        cancel_token_->cancel(media_library::StopReason::ClientGone);
+      }
       std::unique_ptr<io::IByteReader> to_close;
       bool notify = false;
       {
@@ -410,6 +418,8 @@ private:
   }
 
   std::shared_ptr<PluginExecutor> executor_;
+  std::shared_ptr<media_library::RequestCancel> cancel_token_ =
+      std::make_shared<media_library::RequestCancel>();
   ByteIoSubmit reader_submit_;
   std::mutex mutex_;
   std::atomic<bool> ready_{false};
@@ -446,6 +456,8 @@ struct MediaImageCacheState final
   std::shared_ptr<musicd::ITaskPool> byte_pool;
   lua_State *lua = nullptr;
   std::string plugin_id;
+  std::shared_ptr<media_library::RequestCancel> shutdown_cancel =
+      std::make_shared<media_library::RequestCancel>();
 
   std::mutex mutex;
   std::unordered_set<std::string> allowed_library_ids;
@@ -506,6 +518,9 @@ struct MediaImageCacheState final
       closed = true;
       closed_flag.store(true, std::memory_order_release);
       copy.swap(pending);
+    }
+    if (shutdown_cancel) {
+      shutdown_cancel->cancel(media_library::StopReason::ClientGone);
     }
     for (const auto &weak : copy) {
       if (auto pending_open = weak.lock()) {
@@ -575,9 +590,12 @@ struct ImageSourceProvider {
           LuaFailure{"invalid_request", "source 回调已释放", false});
     }
 
-    std::unique_ptr<io::IByteReader> reader;
-    bool source_ok = false;
-    LuaFailure source_failure;
+    struct SourceCallState {
+      std::unique_ptr<io::IByteReader> reader;
+      bool source_ok = false;
+      LuaFailure source_failure;
+    };
+    auto source_result = std::make_shared<SourceCallState>();
     std::string call_error;
 
     auto push_call = [ref, descriptor = request->descriptor,
@@ -590,25 +608,26 @@ struct ImageSourceProvider {
       return 1;
     };
 
-    auto read_results = [&reader, &source_ok, &source_failure,
-                         &call_error](sol::state_view view, int result_count,
-                                      std::string &) {
+    auto read_results = [source_result](sol::state_view view,
+                                        int result_count, std::string &) {
       if (result_count <= 0) {
-        source_failure = LuaFailure{"invalid_request",
-                                    "source 没有返回值", false};
+        source_result->source_failure = LuaFailure{
+            "invalid_request", "source 没有返回值", false};
         return true;
       }
       const sol::object first = sol::stack::get<sol::object>(view, 1);
       if (first.get_type() == sol::type::lua_nil) {
         if (result_count < 2) {
-          source_failure = LuaFailure{"invalid_request",
-                                      "source 返回 nil 但没有错误信息", false};
+          source_result->source_failure =
+              LuaFailure{"invalid_request",
+                         "source 返回 nil 但没有错误信息", false};
           return true;
         }
         std::string parse_error;
-        if (!read_lua_failure(sol::stack::get<sol::object>(view, 2),
-                              source_failure, parse_error)) {
-          source_failure =
+        if (!read_lua_failure(
+                sol::stack::get<sol::object>(view, 2),
+                source_result->source_failure, parse_error)) {
+          source_result->source_failure =
               LuaFailure{"invalid_request", parse_error, false};
         }
         return true;
@@ -617,24 +636,20 @@ struct ImageSourceProvider {
       auto taken = take_byte_reader(first);
       if (!taken.ok()) {
         const Error &error = taken.error();
-        source_failure = LuaFailure{std::string(error_code_name(error.code)),
-                                    error.message, error.retryable};
+        source_result->source_failure =
+            LuaFailure{std::string(error_code_name(error.code)),
+                       error.message, error.retryable};
         return true;
       }
-      reader = std::move(taken).value();
-      source_ok = true;
+      source_result->reader = std::move(taken).value();
+      source_result->source_ok = true;
       return true;
-    };
-
-    const auto should_stop = [state = state, pending = pending]() {
-      return pending->is_cancelled() || state->is_closed() ||
-             !state->executor || !state->executor->alive();
     };
 
     LuaCallStatus status = LuaCallStatus::Error;
     try {
-      status = state->executor->call_lua(push_call, read_results, should_stop,
-                                         call_error);
+      status = state->executor->call_lua(push_call, read_results,
+                                         pending->cancel_token(), call_error);
     } catch (...) {
       call_error = "调用 source 失败";
     }
@@ -650,28 +665,31 @@ struct ImageSourceProvider {
           "internal", call_error.empty() ? "调用 source 失败" : call_error,
           false});
     }
-    if (!source_ok) {
-      return finish_failure(std::move(source_failure));
+    if (!source_result->source_ok) {
+      return finish_failure(std::move(source_result->source_failure));
     }
-    if (!reader) {
+    if (!source_result->reader) {
       return finish_failure(LuaFailure{"provider_unavailable",
                                        "source 没有返回 reader", false});
     }
     return Result<std::unique_ptr<io::IByteReader>>::success(
-        std::move(reader));
+        std::move(source_result->reader));
   }
 };
 
 media_library::CacheValidation
 validate_image_cache(const std::shared_ptr<MediaImageCacheState> &state,
                      const std::shared_ptr<ImageCacheOpenRequest> &request) {
-  media_library::CacheValidation out;
+  struct ValidateCallState {
+    media_library::CacheValidation value;
+  };
+  auto validate_result = std::make_shared<ValidateCallState>();
   if (state->is_closed()) {
-    return out;
+    return validate_result->value;
   }
   const int ref = request->take_validate_ref();
   if (ref == LUA_NOREF || ref == LUA_REFNIL) {
-    return out;
+    return validate_result->value;
   }
 
   auto push_call = [ref, descriptor = request->descriptor,
@@ -683,8 +701,9 @@ validate_image_cache(const std::shared_ptr<MediaImageCacheState> &state,
     return 1;
   };
 
-  auto read_results = [&out](sol::state_view view, int result_count,
-                             std::string &) {
+  auto read_results = [validate_result](sol::state_view view,
+                                        int result_count, std::string &) {
+    auto &out = validate_result->value;
     out.ok = false;
     out.changed = false;
     out.etag.clear();
@@ -712,26 +731,19 @@ validate_image_cache(const std::shared_ptr<MediaImageCacheState> &state,
     return true;
   };
 
-  const auto should_stop = [state]() {
-    return state->is_closed() || !state->executor ||
-           !state->executor->alive();
-  };
-
   std::string call_error;
   LuaCallStatus status = LuaCallStatus::Error;
   try {
-    status = state->executor->call_lua(push_call, read_results, should_stop,
-                                       call_error);
+    status = state->executor->call_lua(push_call, read_results,
+                                       state->shutdown_cancel, call_error);
   } catch (...) {
     call_error = "调用 validate 失败";
   }
   state->release_ref(ref);
   if (status != LuaCallStatus::Ok) {
-    out.ok = false;
-    out.changed = false;
-    out.etag.clear();
+    return media_library::CacheValidation{};
   }
-  return out;
+  return std::move(validate_result->value);
 }
 
 void run_image_cache_open(const std::shared_ptr<MediaImageCacheState> &state,

@@ -107,6 +107,7 @@ musicd_component(core core
   ./src/core/src/json_util.cpp
   ./src/core/src/lua_enums.cpp
   ./src/core/src/mime.cpp
+  ./src/core/src/request_cancel.cpp
   ./src/core/src/task_pool.cpp
 )
 target_link_libraries(core

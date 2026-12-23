@@ -3,6 +3,7 @@
 #include "lua_domain_convert.h"
 
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -16,6 +17,11 @@ using namespace lua_domain_convert;
 namespace {
 
 constexpr const char *kCapability = "playlist_write";
+
+struct PlaylistWriteCallState {
+  Playlist playlist;
+  std::optional<Error> script_error;
+};
 
 bool valid_playlist_ref(const std::string &library_id,
                         const SourceRef &ref) {
@@ -94,65 +100,72 @@ Error LuaPlaylistWriter::annotate(Error error) const {
 
 std::optional<Error>
 LuaPlaylistWriter::invoke(CallbackMember callback, const char *method,
-                          const std::function<int(sol::state_view)> &push_args,
-                          const PlaylistRef *expected_ref, bool expect_bool,
-                          const CallContext &ctx, Playlist &playlist) {
+                          std::function<int(sol::state_view)> push_args,
+                          std::optional<PlaylistRef> expected_ref,
+                          bool expect_bool, const CallContext &ctx,
+                          Playlist &playlist) {
   if (ctx.stopped()) {
     return annotate(ctx.stop_error());
   }
 
-  std::optional<Error> script_error;
+  auto call_state = std::make_shared<PlaylistWriteCallState>();
+  std::string method_name(method);
   std::string error;
   const LuaCallStatus status = executor_->call_lua(
-      [this, callback, &push_args, &ctx](sol::state_view lua) -> int {
-        if (!callbacks_ || !(callbacks_.get()->*callback).valid()) {
+      [callbacks = callbacks_, callback, push_args = std::move(push_args),
+       ctx](sol::state_view lua) -> int {
+        if (!callbacks || !(callbacks.get()->*callback).valid()) {
           return -1;
         }
-        sol::stack::push(lua, callbacks_.get()->*callback);
+        sol::stack::push(lua, callbacks.get()->*callback);
         const int argc = push_args(lua);
         sol::stack::push(lua, make_ctx_table(lua, ctx));
         return argc + 1;
       },
-      [this, method, expected_ref, expect_bool, &playlist, &script_error](
-          sol::state_view lua, int result_count, std::string &read_error) {
+      [call_state, method_name, library_id = library_id_, expected_ref,
+       expect_bool](sol::state_view lua, int result_count,
+                    std::string &read_error) {
+        auto &script_error = call_state->script_error;
+        auto &result_playlist = call_state->playlist;
         if (expect_bool) {
           if (result_count <= 0) {
-            fail(read_error, std::string(method) + " 没有返回值");
+            fail(read_error, method_name + " 没有返回值");
             return false;
           }
           const sol::object first = sol::stack::get<sol::object>(lua, 1);
           if (is_nil(first)) {
             std::optional<sol::object> value;
-            return read_call_result(lua, result_count, method, script_error,
-                                    value, read_error);
+            return read_call_result(lua, result_count, method_name.c_str(),
+                                    script_error, value, read_error);
           }
           if (first.get_type() == sol::type::boolean && first.as<bool>()) {
             return true;
           }
           script_error = Error::make(
               ErrorCode::InvalidRequest,
-              std::string(method) + " 必须返回 true 或 nil, err");
+              method_name + " 必须返回 true 或 nil, err");
           return true;
         }
         std::optional<sol::object> value;
-        if (!read_call_result(lua, result_count, method, script_error, value,
-                              read_error)) {
+        if (!read_call_result(lua, result_count, method_name.c_str(),
+                              script_error, value, read_error)) {
           return false;
         }
         if (script_error.has_value()) {
           return true;
         }
-        if (!read_playlist(*value, library_id_, playlist, read_error)) {
+        if (!read_playlist(*value, library_id, result_playlist, read_error)) {
           return false;
         }
-        if (expected_ref != nullptr && !(playlist.ref == *expected_ref)) {
+        if (expected_ref.has_value() &&
+            !(result_playlist.ref == *expected_ref)) {
           script_error = Error::make(
               ErrorCode::InvalidRequest,
-              std::string(method) + " 返回的 ref 与请求不一致");
+              method_name + " 返回的 ref 与请求不一致");
         }
         return true;
       },
-      [&ctx]() { return ctx.stopped(); }, error);
+      ctx.cancel, error);
 
   if (status == LuaCallStatus::Stopped) {
     return annotate(stopped_error(ctx));
@@ -162,9 +175,10 @@ LuaPlaylistWriter::invoke(CallbackMember callback, const char *method,
         ErrorCode::Internal,
         error.empty() ? std::string("Lua ") + method + " 调用失败" : error));
   }
-  if (script_error.has_value()) {
-    return annotate(*script_error);
+  if (call_state->script_error.has_value()) {
+    return annotate(*call_state->script_error);
   }
+  playlist = std::move(call_state->playlist);
   return std::nullopt;
 }
 
@@ -183,7 +197,7 @@ LuaPlaylistWriter::create_playlist(const std::string &name,
         sol::stack::push(lua, description);
         return 2;
       },
-      nullptr, false, ctx, playlist);
+      std::nullopt, false, ctx, playlist);
   if (error.has_value()) {
     return Result<Playlist>::failure(*error);
   }
@@ -208,7 +222,7 @@ LuaPlaylistWriter::rename_playlist(const PlaylistRef &ref,
         sol::stack::push(lua, name);
         return 2;
       },
-      &ref, false, ctx, playlist);
+      std::optional<PlaylistRef>(ref), false, ctx, playlist);
   if (error.has_value()) {
     return Result<Playlist>::failure(*error);
   }
@@ -234,7 +248,7 @@ LuaPlaylistWriter::update_description(const PlaylistRef &ref,
         sol::stack::push(lua, description);
         return 2;
       },
-      &ref, false, ctx, playlist);
+      std::optional<PlaylistRef>(ref), false, ctx, playlist);
   if (error.has_value()) {
     return Result<Playlist>::failure(*error);
   }
@@ -256,7 +270,7 @@ Status LuaPlaylistWriter::delete_playlist(const PlaylistRef &ref,
         sol::stack::push(lua, make_ref_table(lua, ref));
         return 1;
       },
-      nullptr, true, ctx, unused);
+      std::nullopt, true, ctx, unused);
   if (error.has_value()) {
     return Status::failure(*error);
   }
@@ -300,7 +314,7 @@ LuaPlaylistWriter::add_tracks(const PlaylistRef &ref,
         }
         return 3;
       },
-      &ref, false, ctx, playlist);
+      std::optional<PlaylistRef>(ref), false, ctx, playlist);
   if (error.has_value()) {
     return Result<Playlist>::failure(*error);
   }
@@ -340,7 +354,7 @@ LuaPlaylistWriter::remove_tracks(const PlaylistRef &ref,
         sol::stack::push(lua, make_index_array_table(lua, lua_indices));
         return 2;
       },
-      &ref, false, ctx, playlist);
+      std::optional<PlaylistRef>(ref), false, ctx, playlist);
   if (error.has_value()) {
     return Result<Playlist>::failure(*error);
   }
@@ -371,7 +385,7 @@ LuaPlaylistWriter::move_track(const PlaylistRef &ref, std::size_t from,
         sol::stack::push(lua, lua_to);
         return 3;
       },
-      &ref, false, ctx, playlist);
+      std::optional<PlaylistRef>(ref), false, ctx, playlist);
   if (error.has_value()) {
     return Result<Playlist>::failure(*error);
   }
@@ -394,7 +408,7 @@ LuaPlaylistWriter::clear_playlist(const PlaylistRef &ref,
         sol::stack::push(lua, make_ref_table(lua, ref));
         return 1;
       },
-      &ref, false, ctx, playlist);
+      std::optional<PlaylistRef>(ref), false, ctx, playlist);
   if (error.has_value()) {
     return Result<Playlist>::failure(*error);
   }

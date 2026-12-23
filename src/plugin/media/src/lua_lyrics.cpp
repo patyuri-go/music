@@ -2,6 +2,7 @@
 
 #include "lua_domain_convert.h"
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -13,6 +14,13 @@ using namespace media_library;
 using namespace lua_domain_convert;
 
 constexpr const char *kCapability = "lyrics_read";
+
+struct LyricsCallState {
+  TrackRef ref;
+  Lyrics lyrics;
+  std::optional<Error> script_error;
+  std::optional<Error> call_error;
+};
 
 } // namespace
 
@@ -41,45 +49,46 @@ Result<Lyrics> LuaLyrics::get_lyrics(const TrackRef &ref,
         annotate(Error::make(ErrorCode::InvalidRequest, invalid)));
   }
 
-  Lyrics lyrics;
-  std::optional<Error> script_error;
-  std::optional<Error> call_error;
+  auto call_state = std::make_shared<LyricsCallState>();
+  call_state->ref = ref;
   std::string error;
   const LuaCallStatus status = executor_->call_lua(
-      [this, &ref, &ctx](sol::state_view lua) -> int {
-        if (!callbacks_ || !callbacks_->get_lyrics.valid()) {
+      [callbacks = callbacks_, call_state,
+       ctx](sol::state_view lua) -> int {
+        if (!callbacks || !callbacks->get_lyrics.valid()) {
           return -1;
         }
-        sol::stack::push(lua, callbacks_->get_lyrics);
-        sol::stack::push(lua, make_ref_table(lua, ref));
+        sol::stack::push(lua, callbacks->get_lyrics);
+        sol::stack::push(lua, make_ref_table(lua, call_state->ref));
         sol::stack::push(lua, make_ctx_table(lua, ctx));
         return 2;
       },
-      [&ref, &lyrics, &script_error,
-       &call_error](sol::state_view lua, int result_count,
-                    std::string &read_error) {
+      [call_state](sol::state_view lua, int result_count,
+                   std::string &read_error) {
         std::optional<sol::object> value;
-        if (!read_call_result(lua, result_count, "get_lyrics", script_error,
-                              value, read_error)) {
-          call_error = Error::make(ErrorCode::InvalidRequest, read_error);
+        if (!read_call_result(lua, result_count, "get_lyrics",
+                              call_state->script_error, value, read_error)) {
+          call_state->call_error =
+              Error::make(ErrorCode::InvalidRequest, read_error);
           return true;
         }
-        if (script_error.has_value()) {
+        if (call_state->script_error.has_value()) {
           return true;
         }
         if (!value.has_value() || value->get_type() != sol::type::table) {
-          call_error = Error::make(ErrorCode::InvalidRequest,
-                                   "get_lyrics 未返回结果表");
+          call_state->call_error = Error::make(
+              ErrorCode::InvalidRequest, "get_lyrics 未返回结果表");
           return true;
         }
-        if (!read_lyrics(*value, lyrics, read_error)) {
-          call_error = Error::make(ErrorCode::InvalidRequest, read_error);
+        if (!read_lyrics(*value, call_state->lyrics, read_error)) {
+          call_state->call_error =
+              Error::make(ErrorCode::InvalidRequest, read_error);
           return true;
         }
-        lyrics.track = ref;
+        call_state->lyrics.track = call_state->ref;
         return true;
       },
-      [&ctx]() { return ctx.stopped(); }, error);
+      ctx.cancel, error);
 
   if (status == LuaCallStatus::Stopped) {
     return Result<Lyrics>::failure(annotate(stopped_error(ctx)));
@@ -89,13 +98,13 @@ Result<Lyrics> LuaLyrics::get_lyrics(const TrackRef &ref,
         ErrorCode::Internal,
         error.empty() ? "Lua get_lyrics 调用失败" : error)));
   }
-  if (script_error.has_value()) {
-    return Result<Lyrics>::failure(annotate(*script_error));
+  if (call_state->script_error.has_value()) {
+    return Result<Lyrics>::failure(annotate(*call_state->script_error));
   }
-  if (call_error.has_value()) {
-    return Result<Lyrics>::failure(annotate(*call_error));
+  if (call_state->call_error.has_value()) {
+    return Result<Lyrics>::failure(annotate(*call_state->call_error));
   }
-  return Result<Lyrics>::success(std::move(lyrics));
+  return Result<Lyrics>::success(std::move(call_state->lyrics));
 }
 
 } // namespace musicd::plugin
