@@ -49,21 +49,6 @@ std::string fixtureEnv(const char *key) {
   return std::string{value};
 }
 
-// fake_netease 的端点命中计数：用来证明歌单封面与普通封面一样进图片缓存。
-Json::Value neteaseStats(int port) {
-  const Response r =
-      test_http::httpRequest("127.0.0.1", port, "GET", "/__control/stats");
-  return json_util::parseOrNull(r.body);
-}
-
-int pathCount(const Json::Value &stats, const char *path) {
-  if (!stats.isObject() || !stats.isMember("paths") ||
-      !stats["paths"].isObject()) {
-    return 0;
-  }
-  return stats["paths"][path].asInt();
-}
-
 } // namespace
 
 int main(int argc, char **argv) {
@@ -108,21 +93,6 @@ int main(int argc, char **argv) {
 
   r = test_http::httpRequest(host, port, "GET", "/api/playlists");
   check(r.status == 200, "GET /api/playlists -> 200");
-
-  // 显式 library_id 走总管的单源列表，响应形态与聚合模式区分开。
-  r = test_http::httpRequest(
-      host, port, "GET", "/api/v1/playlists?library_id=netease-main");
-  check(r.status == 200,
-        "GET /api/v1/playlists?library_id=netease-main -> 200（实际 " +
-            std::to_string(r.status) + "）");
-  {
-    auto j = json_util::parseOrNull(r.body);
-    check(!j.isNull() && j["mode"].asString() == "single",
-          "显式 library_id -> mode=single");
-    check(!j.isNull() && j.isMember("value") &&
-              j["value"]["items"].isArray(),
-          "单源列表返回 items 数组");
-  }
 
   r = test_http::httpRequest(host, port, "POST", "/api/playlists/" + pl_id +
                                                    "/songs",
@@ -245,7 +215,7 @@ int main(int argc, char **argv) {
   }
 
   std::cout << "\n== v1 歌单封面 ==\n";
-  // 本地歌单没有封面：单源解析到本地库即 NotFound，不跨库借用网易云封面。
+  // 本地歌单没有封面：单源解析到本地库即 NotFound。
   std::string local_art_id;
   r = test_http::httpRequest(host, port, "POST", "/api/playlists",
                              "{\"name\":\"" + fixture::kPrefix +
@@ -264,87 +234,6 @@ int main(int argc, char **argv) {
                                "/api/playlists/" + local_art_id);
     check(r.status == 200, "清理本地封面测试歌单");
   }
-
-  const int netease_port =
-      std::atoi(fixtureEnv(fixture::kEnvNeteasePort).c_str());
-  const std::string netease_ref =
-      "netease-main:playlist:" + fixture::kNeteasePlaylistId;
-  const std::string netease_url =
-      "/api/v1/playlists/" + netease_ref + "/artwork";
-
-  const Json::Value before = neteaseStats(netease_port);
-  r = test_http::httpRequest(host, port, "GET", netease_url);
-  check(r.status == 200,
-        "网易云歌单 v1 artwork -> 200（实际 " + std::to_string(r.status) + "）");
-  check(r.body.size() ==
-            static_cast<std::size_t>(fixture::kNeteasePlaylistCoverSize),
-        "网易云歌单封面字节数 = " +
-            std::to_string(fixture::kNeteasePlaylistCoverSize) + "（实际 " +
-            std::to_string(r.body.size()) + "）");
-  check(r.header("x-musicd-origin") == "netease-main",
-        "X-Musicd-Origin = netease-main（实际 " + r.header("x-musicd-origin") +
-            "）");
-  const std::string playlist_etag = r.header("etag");
-  check(!playlist_etag.empty(),
-        "网易云歌单封面带 ETag（实际 " + playlist_etag + "）");
-
-  const int first_count =
-      pathCount(neteaseStats(netease_port), "/playlist/detail");
-  check(first_count == pathCount(before, "/playlist/detail") + 1,
-        "首次请求恰好请求一次 /playlist/detail（实际 " +
-            std::to_string(first_count) + "）");
-
-  // 歌单封面也进图片缓存：第二次命中缓存，不再问平台。
-  r = test_http::httpRequest(host, port, "GET", netease_url);
-  check(r.status == 200 && r.body.size() ==
-                               static_cast<std::size_t>(
-                                   fixture::kNeteasePlaylistCoverSize),
-        "第二次请求仍出完整封面");
-  check(r.header("etag") == playlist_etag,
-        "缓存命中沿用同一 ETag（实际 " + r.header("etag") + "）");
-  const int second_count =
-      pathCount(neteaseStats(netease_port), "/playlist/detail");
-  check(second_count == first_count,
-        "第二次请求命中缓存，不再打 /playlist/detail（实际 " +
-            std::to_string(second_count) + "）");
-
-  // 条件请求在图片缓存路口直接 304，不需要读字节。
-  r = test_http::httpRequest(host, port, "GET", netease_url, "",
-                             {"If-None-Match: " + playlist_etag});
-  check(r.status == 304, "歌单封面 If-None-Match 命中 -> 304（实际 " +
-                             std::to_string(r.status) + "）");
-
-  // HEAD 只要元数据，不应请求平台。
-  r = test_http::httpRequest(host, port, "HEAD", netease_url);
-  check(r.status == 200, "HEAD v1 artwork -> 200（实际 " +
-                             std::to_string(r.status) + "）");
-  check(r.body.empty(), "HEAD v1 artwork 无 body");
-  check(pathCount(neteaseStats(netease_port), "/playlist/detail") ==
-            second_count,
-        "HEAD 元数据不请求 /playlist/detail");
-
-  // Range 走远端流：由 HTTP 流按本地语义切分。
-  r = test_http::httpRequest(host, port, "GET", netease_url, "",
-                             {"Range: bytes=0-99"});
-  check(r.status == 206, "Range v1 artwork -> 206（实际 " +
-                             std::to_string(r.status) + "）");
-  check(r.body.size() == 100, "Range v1 artwork 返回 100 字节（实际 " +
-                                  std::to_string(r.body.size()) + "）");
-
-  // 无封面：NotFound（404），不做兜底。
-  r = test_http::httpRequest(host, port, "GET",
-                             "/api/v1/playlists/netease-main:playlist:" +
-                                 fixture::kNeteasePlaylistNoCoverId +
-                                 "/artwork");
-  check(r.status == 404, "无 coverImgUrl 的歌单 -> 404（实际 " +
-                             std::to_string(r.status) + "）");
-
-  // detail 失败：ProviderUnavailable（503），不是「无图」。
-  r = test_http::httpRequest(host, port, "GET",
-                             "/api/v1/playlists/netease-main:playlist:" +
-                                 fixture::kNeteasePlaylistFailId + "/artwork");
-  check(r.status == 503, "playlist/detail 失败 -> 503（实际 " +
-                             std::to_string(r.status) + "）");
 
   std::cout << "\n== 专辑时长 ==\n";
   {

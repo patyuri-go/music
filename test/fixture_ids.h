@@ -41,7 +41,7 @@ inline const std::string kTrackPlainTitle = "__fixture__ Track Plain";
 inline const std::string kTrackPlainEntity =
     "22222222-0000-4000-8000-000000000002";
 
-// 本地没有实体、但连到网易云的多来源链接上（跨库取流的主用例）。
+// 本地没有实体的曲目。
 inline const std::string kTrackNullTitle = "__fixture__ Track No Entity";
 inline const std::string kTrackNullEntity; // empty => no local entity
 
@@ -91,53 +91,6 @@ inline const char *kEnvTrackNullId = "FIXTURE_TRACK_NULL_ID";
 inline const char *kEnvTrackNullRef = "FIXTURE_TRACK_NULL_REF";
 inline const char *kEnvTrackUnlinkedNullId = "FIXTURE_TRACK_UNLINKED_NULL_ID";
 inline const char *kEnvTrackUnlinkedNullRef = "FIXTURE_TRACK_UNLINKED_NULL_REF";
-
-// ---- 假网易云 API 的固定 id ----
-// fake_netease 与 cross_library_test 共用，避免两侧对不上。
-inline const std::string kNeteaseLibraryId = "netease-main";
-inline const std::string kNeteaseSongId = "186016";        // 正常可播放（12 号的链接）
-inline const std::string kNeteaseBlockedSongId = "186017"; // fee == 4，版权不可用
-// 10 号（本地有实体）那条链接指向的 id：用来验证「本地解析成功但存储读不到
-// 字节」时会不会换源。长度与另外两份都不同，测试据此判断拿到的是哪一份。
-inline const std::string kNeteaseEntitySongId = "186018";
-
-// 假网易云返回的音频字节：长度刻意避开本地 wav 的 1 MiB，
-// 前 4 字节是 magic，其余按固定公式填充，测试端用同一个函数核对。
-inline std::string neteaseAudioBytes(std::int64_t size, unsigned seed,
-                                    const char *magic) {
-  std::string out(static_cast<std::size_t>(size), '\0');
-  for (std::size_t i = 0; i < out.size(); ++i) {
-    out[i] = static_cast<char>((i * 31 + seed * 17 + 7) % 251);
-  }
-  for (std::size_t i = 0; i < 4 && i < out.size(); ++i) {
-    out[i] = magic[i];
-  }
-  return out;
-}
-
-inline constexpr std::int64_t kNeteaseAudioSize = 131072;
-inline std::string kNeteaseAudioBytes() {
-  return neteaseAudioBytes(kNeteaseAudioSize, 5, "FNE1");
-}
-
-inline constexpr std::int64_t kNeteaseEntityAudioSize = 131079;
-inline std::string kNeteaseEntityAudioBytes() {
-  return neteaseAudioBytes(kNeteaseEntityAudioSize, 6, "FNE2");
-}
-
-// ---- 网易云歌单封面（集成测试） ----
-inline const std::string kNeteasePlaylistId = "3571089302";
-inline const std::string kNeteasePlaylistNoCoverId = "3571089303";
-inline const std::string kNeteasePlaylistFailId = "3571089304";
-
-inline constexpr std::int64_t kNeteasePlaylistCoverSize = 8192;
-inline std::string kNeteasePlaylistCoverBytes() {
-  // JPEG magic + 固定公式填充，测试端用同一函数核对字节。
-  return neteaseAudioBytes(kNeteasePlaylistCoverSize, 11, "\xFF\xD8\xFF\xE0");
-}
-
-// 集成 harness 额外导出的端口，供测试直接查 fake_netease 的计数。
-inline const char *kEnvNeteasePort = "FIXTURE_NETEASE_PORT";
 
 } // namespace fixture
 

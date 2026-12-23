@@ -2,7 +2,7 @@
 // 上游连接，且后续请求仍能拿到完整字节。
 //
 // 用法：build/bin/test/stream_cancel_test [host] [port] [storage_port]
-// 依赖 run_integration.sh 导出的夹具环境变量、假 PostgreSQL、假存储与假网易云。
+// 依赖 run_integration.sh 导出的夹具环境变量、假 PostgreSQL 与假存储。
 // 退出码 0 表示全部通过。
 
 #include "fixture_ids.h"
@@ -114,33 +114,12 @@ int main(int argc, char **argv) {
     cfg.storage_port = std::atoi(argv[3]);
   }
 
-  // 12 号曲目：本地无实体，取流会走到网易云（chunked、无 Content-Length）。
-  const std::string remote_stream_ref = requireEnv("FIXTURE_TRACK_NULL_REF");
   // 10 号曲目：本地有实体，取流直接读假存储（有 Content-Length）。
   const std::string local_stream_ref = requireEnv("FIXTURE_TRACK_ROLE_REF");
 
   // 默认音频池 4 个 worker；多断几条，若 worker 泄漏，后续完整请求会卡住
   // 直到 recv 超时，而不是正常返回。
   constexpr int kAbandonRounds = 6;
-
-  std::cout << "== 远端流提前断开 ==\n";
-  for (int i = 0; i < kAbandonRounds; ++i) {
-    const Response partial =
-        getPartial(cfg, "/api/v1/tracks/" + remote_stream_ref + "/stream",
-                   4096);
-    check(partial.status == 200,
-          "第 " + std::to_string(i + 1) + " 次读到一半断开 -> 200（实际 " +
-              std::to_string(partial.status) + "）");
-  }
-  // 断连后立刻再取一次完整流：worker 若没释放，这里会排在池里直到超时。
-  const Response remote_full =
-      get(cfg, "/api/v1/tracks/" + remote_stream_ref + "/stream");
-  check(remote_full.status == 200,
-        "断连后完整取流 -> 200（实际 " + std::to_string(remote_full.status) +
-            "）");
-  check(remote_full.body == fixture::kNeteaseAudioBytes(),
-        "断连后完整取流字节正确（" + std::to_string(remote_full.body.size()) +
-            " 字节）");
 
   std::cout << "\n== 本地流提前断开 ==\n";
   for (int i = 0; i < kAbandonRounds; ++i) {
